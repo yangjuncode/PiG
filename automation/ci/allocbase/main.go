@@ -9,6 +9,7 @@
 //
 // Run it with `make alloc-baseline`. -update rewrites the baseline from a run, -packages limits the run.
 // 中文导读：CI 分配基线：main。
+// Run it with `make alloc-baseline`. -update rewrites the baseline from a run, -packages limits the run, and -changed-since <ref> limits it to the packages a change since <ref> touches or imports (`make alloc-baseline-changed`, the pull request's form of the nightly: same settings, same verdict, only for those packages; nothing selected is nothing to measure and exit 0).
 package main
 
 import (
@@ -28,7 +29,7 @@ import (
 )
 
 // packages are the hot paths whose benchmarks the baseline covers.
-var packages = []string{"./agent", "./ai", "./coding", "./coding/cli", "./coding/extension/host/inproc", "./coding/extension/host/subprocess", "./internal/codingagent", "./internal/sessionentry", "./tui", "./tui/widthx"}
+var packages = []string{"./agent", "./ai", "./ai/providers/bedrock", "./coding", "./coding/cli", "./coding/extension/host/inproc", "./coding/extension/host/subprocess", "./internal/codingagent", "./internal/sessionentry", "./tui", "./tui/widthx"}
 
 // skipped benchmarks fail when run more than once, so they have no stable count to ratchet. Each names the reason.
 var skipped = map[string]string{}
@@ -43,6 +44,15 @@ func (e entry) key() string { return e.Package + " " + e.Benchmark }
 
 type baselineFile struct {
 	Benchmark []entry `toml:"benchmark"`
+}
+
+// loadBaseline reads the baseline at path. A missing file is an empty baseline: every benchmark then has no entry and fails.
+func loadBaseline(path string) (baselineFile, error) {
+	var baseline baselineFile
+	if _, err := toml.DecodeFile(path, &baseline); err != nil && !os.IsNotExist(err) {
+		return baselineFile{}, fmt.Errorf("read baseline %s: %w", path, err)
+	}
+	return baseline, nil
 }
 
 // resultLine reads one result line. run sets GOMAXPROCS=1, so go test prints no -N processor suffix and a name ending in -<digits> is a sub-benchmark's own name (BenchmarkToolArgumentValidation/edits-1000), which must stay whole.
@@ -110,6 +120,7 @@ func run(root string, pkgs []string, benchtime string) ([]entry, error) {
 			slices.Sort(names)
 			args = append(args, "-skip", strings.Join(names, "|"))
 		}
+		//nolint:gosec // G204 (class a): program is literal go; args are fixed test flags, -benchtime from its flag, and the package from -packages or the default list (the skipped map is empty).
 		command := exec.Command("go", append(args, pkg)...)
 		command.Dir = root
 		command.Env = append(os.Environ(), "GOMAXPROCS=1")
@@ -129,6 +140,8 @@ func main() {
 	update := flag.Bool("update", false, "rewrite the baseline from this run")
 	only := flag.String("packages", "", "comma-separated packages to run instead of the default set")
 	benchtime := flag.String("benchtime", "5x", "go test -benchtime")
+	changedSince := flag.String("changed-since", "", "git ref: run only the hot packages a change since the merge base of HEAD and the ref makes the run measure (a changed benchmark file, baseline row or non-test file, and the packages importing one); exclusive with -packages")
+	committed := flag.Bool("committed", false, "with -changed-since, read the commits since the merge base only, not the index, the working tree or untracked files")
 	flag.Parse()
 	abs, err := filepath.Abs(*root)
 	if err != nil {
@@ -138,17 +151,36 @@ func main() {
 	if *baselinePath == "" {
 		*baselinePath = filepath.Join(abs, "automation", "ci", "allocbase", "baseline.toml")
 	}
-	pkgs := packages
-	if *only != "" {
-		pkgs = strings.Split(*only, ",")
-	}
-	found, err := run(abs, pkgs, *benchtime)
+	baseline, err := loadBaseline(*baselinePath)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "alloc-baseline:", err)
 		os.Exit(2)
 	}
-	var baseline baselineFile
-	if _, err := toml.DecodeFile(*baselinePath, &baseline); err != nil && !os.IsNotExist(err) {
+	pkgs := packages
+	switch {
+	case *only != "" && *changedSince != "":
+		fmt.Fprintln(os.Stderr, "alloc-baseline: -packages and -changed-since are exclusive")
+		os.Exit(2)
+	case *only != "":
+		pkgs = strings.Split(*only, ",")
+	case *changedSince != "":
+		selection, files, err := changedPackages(abs, *changedSince, *committed, packages, baseline.Benchmark)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "alloc-baseline:", err)
+			os.Exit(2)
+		}
+		if len(selection) == 0 {
+			fmt.Printf("alloc-baseline-changed: no hot package changed or imports a changed package (%d changed files); nothing to measure\n", files)
+			return
+		}
+		pkgs = nil
+		for _, chosen := range selection {
+			fmt.Println("alloc-baseline-changed: measuring", chosen.describe())
+			pkgs = append(pkgs, chosen.Package)
+		}
+	}
+	found, err := run(abs, pkgs, *benchtime)
+	if err != nil {
 		fmt.Fprintln(os.Stderr, "alloc-baseline:", err)
 		os.Exit(2)
 	}

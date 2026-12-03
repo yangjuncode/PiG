@@ -6,7 +6,7 @@ import { basename, join, resolve } from "path";
 import { createInterface } from "readline";
 import { StringDecoder } from "string_decoder";
 import { APP_NAME, getAgentDir as getDefaultAgentDir, getSessionsDir } from "../config.js";
-import { normalizePath, resolvePath } from "../utils/paths.js";
+import { normalizePath, pathsEqual, resolvePath } from "../utils/paths.js";
 import { createBranchSummaryMessage, createCompactionSummaryMessage, createCustomMessage, } from "./messages.js";
 export const CURRENT_SESSION_VERSION = 3;
 function createSessionId() {
@@ -224,7 +224,9 @@ export function buildContextEntries(entries, leafId, byId) {
             contextEntries.push(entry);
         }
     }
-    contextEntries.push(...path.slice(compactionIdx + 1));
+    for (let i = compactionIdx + 1; i < path.length; i++) {
+        contextEntries.push(path[i]);
+    }
     return contextEntries;
 }
 /**
@@ -232,7 +234,8 @@ export function buildContextEntries(entries, leafId, byId) {
  * If leafId is provided, walks from that entry to root.
  * Handles compaction and branch summaries along the path.
  */
-function projectContextEntry(entry, edit) {
+/** Project one entry into model-visible messages, applying its latest context edit if any. */
+export function projectContextEntry(entry, edit) {
     const messages = sessionEntryToContextMessages(entry);
     if (!edit)
         return messages;
@@ -336,17 +339,19 @@ export function loadEntriesFromFile(filePath) {
             const bytesRead = readSync(fd, buffer, 0, buffer.length, null);
             if (bytesRead === 0)
                 break;
-            pending += decoder.write(buffer.subarray(0, bytesRead));
+            const text = decoder.write(buffer.subarray(0, bytesRead));
+            // Only the new text is scanned, so a line longer than the read buffer is not rescanned per read.
             let lineStart = 0;
-            let newlineIndex = pending.indexOf("\n", lineStart);
+            let newlineIndex = text.indexOf("\n", lineStart);
             while (newlineIndex !== -1) {
-                const entry = parseSessionEntryLine(pending.slice(lineStart, newlineIndex));
+                const entry = parseSessionEntryLine(pending + text.slice(lineStart, newlineIndex));
                 if (entry)
                     entries.push(entry);
+                pending = "";
                 lineStart = newlineIndex + 1;
-                newlineIndex = pending.indexOf("\n", lineStart);
+                newlineIndex = text.indexOf("\n", lineStart);
             }
-            pending = pending.slice(lineStart);
+            pending += text.slice(lineStart);
         }
         pending += decoder.end();
         const finalEntry = parseSessionEntryLine(pending);
@@ -439,7 +444,7 @@ function getSessionHeaderCwd(header) {
     return typeof cwd === "string" ? cwd : undefined;
 }
 function sessionCwdMatches(cwd, resolvedCwd) {
-    return cwd !== undefined && cwd !== "" && resolvePath(cwd) === resolvedCwd;
+    return cwd !== undefined && cwd !== "" && pathsEqual(resolvePath(cwd), resolvedCwd);
 }
 /** Exported for testing */
 export function findMostRecentSession(sessionDir, cwd) {
@@ -498,44 +503,53 @@ async function buildSessionInfo(filePath, signal, fileStats) {
         const allMessages = [];
         let name;
         let lastActivityTime;
-        const rl = createInterface({
-            input: createReadStream(filePath, { encoding: "utf8", signal }),
-            crlfDelay: Infinity,
-        });
-        for await (const line of rl) {
-            const entry = parseSessionEntryLine(line);
-            if (!entry)
-                continue;
-            if (!header) {
-                if (entry.type !== "session")
-                    return null;
-                header = entry;
-                continue;
-            }
-            // Extract session name (use latest, including explicit clears)
-            if (entry.type === "session_info") {
-                name = entry.name?.trim() || undefined;
-            }
-            if (entry.type !== "message")
-                continue;
-            messageCount++;
-            const activityTime = getMessageActivityTime(entry);
-            if (typeof activityTime === "number") {
-                lastActivityTime = Math.max(lastActivityTime ?? 0, activityTime);
-            }
-            const message = entry.message;
-            if (!isMessageWithContent(message))
-                continue;
-            if (message.role !== "user" && message.role !== "assistant")
-                continue;
-            const textContent = extractTextContent(message);
-            if (!textContent)
-                continue;
-            allMessages.push(textContent);
-            if (!firstMessage && message.role === "user") {
-                firstMessage = textContent;
+        // No signal for the stream: leaving the loop early stops readline from listening for the stream's
+        // errors, so a later abort would destroy it with an 'error' no listener handles (#11956). The loop
+        // checks the signal instead, and the stream is destroyed when reading stops, closing its file.
+        const stream = createReadStream(filePath, { encoding: "utf8" });
+        try {
+            const rl = createInterface({ input: stream, crlfDelay: Infinity });
+            for await (const line of rl) {
+                signal?.throwIfAborted();
+                const entry = parseSessionEntryLine(line);
+                if (!entry)
+                    continue;
+                if (!header) {
+                    if (entry.type !== "session")
+                        return null;
+                    header = entry;
+                    continue;
+                }
+                // Extract session name (use latest, including explicit clears)
+                if (entry.type === "session_info") {
+                    name = entry.name?.trim() || undefined;
+                }
+                if (entry.type !== "message")
+                    continue;
+                messageCount++;
+                const activityTime = getMessageActivityTime(entry);
+                if (typeof activityTime === "number") {
+                    lastActivityTime = Math.max(lastActivityTime ?? 0, activityTime);
+                }
+                const message = entry.message;
+                if (!isMessageWithContent(message))
+                    continue;
+                if (message.role !== "user" && message.role !== "assistant")
+                    continue;
+                const textContent = extractTextContent(message);
+                if (!textContent)
+                    continue;
+                allMessages.push(textContent);
+                if (!firstMessage && message.role === "user") {
+                    firstMessage = textContent;
+                }
             }
         }
+        finally {
+            stream.destroy();
+        }
+        // An abort while readline waited for the end of the file, after the last line.
+        signal?.throwIfAborted();
         if (!header)
             return null;
         const cwd = typeof header.cwd === "string" ? header.cwd : "";
@@ -774,7 +788,7 @@ export class SessionManager {
         return this.sessionDir;
     }
     usesDefaultSessionDir() {
-        return this.sessionDir === getDefaultSessionDirPath(this.cwd);
+        return pathsEqual(this.sessionDir, getDefaultSessionDirPath(this.cwd));
     }
     getSessionId() {
         return this.sessionId;
@@ -813,10 +827,21 @@ export class SessionManager {
         }
     }
     _appendEntry(entry) {
+        const previousLeafId = this.leafId;
         this.fileEntries.push(entry);
         this.byId.set(entry.id, entry);
         this.leafId = entry.id;
-        this._persist(entry);
+        try {
+            this._persist(entry);
+        }
+        catch (error) {
+            // Keep memory in line with the file: an entry that was not written must not become the
+            // parent of later entries, or the file would hold entries pointing to a missing parent.
+            this.fileEntries.pop();
+            this.byId.delete(entry.id);
+            this.leafId = previousLeafId;
+            throw error;
+        }
     }
     /** Append a message as child of current leaf, then advance leaf. Returns entry id.
      * Does not allow writing CompactionSummaryMessage and BranchSummaryMessage directly.
@@ -1353,7 +1378,7 @@ export class SessionManager {
      */
     static continueRecent(cwd, sessionDir) {
         const dir = sessionDir ? normalizePath(sessionDir) : getDefaultSessionDir(cwd);
-        const filterCwd = sessionDir !== undefined && dir !== getDefaultSessionDirPath(cwd);
+        const filterCwd = sessionDir !== undefined && !pathsEqual(dir, getDefaultSessionDirPath(cwd));
         const mostRecent = findMostRecentSession(dir, filterCwd ? cwd : undefined);
         if (mostRecent) {
             return new SessionManager(cwd, dir, mostRecent, true);
@@ -1403,12 +1428,19 @@ export class SessionManager {
             cwd: resolvedTargetCwd,
             parentSession: resolvedSourcePath,
         };
-        writeFileSync(newSessionFile, `${JSON.stringify(newHeader)}\n`, { flag: "wx" });
-        // Copy all non-header entries from source
-        for (const entry of sourceEntries) {
-            if (entry.type !== "session") {
-                appendFileSync(newSessionFile, `${JSON.stringify(entry)}\n`);
+        // Write the header and all non-header entries through one fd. Reopening the file per entry
+        // is slow where open/close is expensive (e.g. filesystem security monitors).
+        const fd = openSync(newSessionFile, "wx");
+        try {
+            writeFileSync(fd, `${JSON.stringify(newHeader)}\n`);
+            for (const entry of sourceEntries) {
+                if (entry.type !== "session") {
+                    writeFileSync(fd, `${JSON.stringify(entry)}\n`);
+                }
             }
+        }
+        finally {
+            closeSync(fd);
         }
         return new SessionManager(resolvedTargetCwd, dir, newSessionFile, true);
     }
@@ -1420,7 +1452,7 @@ export class SessionManager {
      */
     static findById(cwd, id, sessionDir) {
         const dir = sessionDir ? normalizePath(sessionDir) : getDefaultSessionDir(cwd);
-        const filterCwd = sessionDir !== undefined && dir !== getDefaultSessionDirPath(cwd);
+        const filterCwd = sessionDir !== undefined && !pathsEqual(dir, getDefaultSessionDirPath(cwd));
         const resolvedCwd = resolvePath(cwd);
         try {
             for (const file of readdirSync(dir)) {
@@ -1448,7 +1480,7 @@ export class SessionManager {
      */
     static async list(cwd, sessionDir, onProgress, signal) {
         const dir = sessionDir ? normalizePath(sessionDir) : getDefaultSessionDir(cwd);
-        const filterCwd = sessionDir !== undefined && dir !== getDefaultSessionDirPath(cwd);
+        const filterCwd = sessionDir !== undefined && !pathsEqual(dir, getDefaultSessionDirPath(cwd));
         const resolvedCwd = resolvePath(cwd);
         const includeSession = (session) => !filterCwd || sessionCwdMatches(session.cwd, resolvedCwd);
         const progress = onProgress

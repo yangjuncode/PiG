@@ -21,11 +21,15 @@ var builtinImageModels struct {
 // builtinImageModelsOf returns the shared built-in image model pointers of one provider, so repeated reads see the same models.
 func builtinImageModelsOf(providerID string) []*ai.ImageModel {
 	builtinImageModels.once.Do(func() {
-		builtinImageModels.byID = map[string][]*ai.ImageModel{}
-		for _, provider := range ai.GetImageProviders() {
-			for _, model := range ai.GetImageModels(provider) {
-				builtinImageModels.byID[string(provider)] = append(builtinImageModels.byID[string(provider)], new(model))
+		providers := ai.GetImageProviders()
+		builtinImageModels.byID = make(map[string][]*ai.ImageModel, len(providers))
+		for _, provider := range providers {
+			list := ai.GetImageModels(provider)
+			ptrs := make([]*ai.ImageModel, len(list))
+			for i := range list {
+				ptrs[i] = &list[i]
 			}
+			builtinImageModels.byID[string(provider)] = ptrs
 		}
 	})
 	return builtinImageModels.byID[providerID]
@@ -57,15 +61,14 @@ func builtinTypedBase(id string, fallback ai.ModelsStreamFunction) *ai.ModelsPro
 	}
 	auth, _ := ai.BuiltinProviderAuth(id)
 	chatModels := func() []*ai.Model {
-		models := make([]*ai.Model, 0, len(chat))
-		for _, generated := range chat {
-			model := generated.ToModel()
-			model.Capabilities = generated.ToCapabilities()
-			models = append(models, model)
+		// The models are read when the provider is listed, so OpenRouter's routing variants (D199) are derived then and not at startup.
+		// A provider without a chat model lists an empty, not a nil, slice.
+		if models := builtinChatModels(id); models != nil {
+			return models
 		}
-		return models
+		return []*ai.Model{}
 	}
-	base := &ai.ModelsProvider{ID: id, Name: ai.ProviderDisplayName(id), BaseURL: ai.ProviderBaseURL(id), Auth: auth, GetModels: func() ([]*ai.Model, error) { return chatModels(), nil }, Stream: fallback, StreamSimple: fallback}
+	base := &ai.ModelsProvider{ID: id, Name: ai.ProviderDisplayName(id), BaseURL: ai.ProviderBaseURL(id), Auth: auth, GetModels: func() ([]*ai.Model, error) { return chatModels(), nil }, FilterModels: ai.BuiltinFilterModels(id), FilterAllModels: ai.BuiltinFilterAllModels(id), Stream: fallback, StreamSimple: fallback}
 	base.GetAllModels = func() ([]ai.AnyModel, error) {
 		all := ai.AnyModels(chatModels())
 		for _, image := range images {
@@ -117,14 +120,19 @@ func (r *ModelRegistry) GetTypedProvider(id string, fallback ai.ModelsStreamFunc
 		if !registered && !configured {
 			return nil
 		}
-		base = &ai.ModelsProvider{ID: id, Name: id, GetModels: func() ([]*ai.Model, error) { return nil, nil }, Stream: fallback, StreamSimple: fallback}
+		base = &ai.ModelsProvider{ID: id, Name: id, GetModels: func() ([]*ai.Model, error) { return nil, nil }, Stream: fallback, StreamSimple: r.simpleFallback(id, fallback)}
 	}
 	var input *ProviderConfigInput
+	compose := r.composeNativeProvider
 	if registered {
-		input = new(providerModelInput(id, dynamic))
+		if r.NativeProvider(id) != nil {
+			input, compose = new(carrierModelInput(id, dynamic)), r.composeCarrierProvider
+		} else {
+			input = new(providerModelInput(id, dynamic))
+		}
 	}
 	base = r.withNativeAuth(id, base)
-	provider, err := r.composeNativeProvider(base, input)
+	provider, err := compose(base, input)
 	if err != nil {
 		return nil
 	}
@@ -162,7 +170,7 @@ func (r *ModelRegistry) typedModelProviderIDs() []string {
 	r.mu.RUnlock()
 	var ids []string
 	for _, id := range r.modelProviderIDs() {
-		if registered[id] || len(builtinImageModelsOf(id)) > 0 || len(builtinClassifierModelsOf(id)) > 0 || r.GetProvider(id) != nil {
+		if registered[id] || len(builtinImageModelsOf(id)) > 0 || len(builtinClassifierModelsOf(id)) > 0 || r.isRadiusProvider(id) || r.GetProvider(id) != nil {
 			ids = append(ids, id)
 		}
 	}
@@ -227,8 +235,28 @@ func (r *ModelRegistry) availableProviderAllModels(ctx context.Context, id strin
 	if err != nil || check == nil {
 		return nil, err
 	}
-	filter := r.accountModelFilter(id)
-	return slices.DeleteFunc(r.GetProviderAllModelData(id), func(model ai.AnyModel) bool {
+	models := r.GetProviderAllModelData(id)
+	if filterAll := ai.BuiltinFilterAllModels(id); filterAll != nil && r.NativeProvider(id) == nil {
+		var credential *ai.Credential
+		r.mu.RLock()
+		store := r.credentialStore
+		runtime := r.runtimeCredentials.Load()
+		r.mu.RUnlock()
+		hasRuntimeKey := false
+		if runtime != nil {
+			if key, ok := runtime.RuntimeAPIKey(id); ok && key != "" {
+				hasRuntimeKey = true
+			}
+		}
+		if !hasRuntimeKey && store != nil {
+			if stored, found, readErr := ai.ReadRawCredential(context.WithoutCancel(ctx), store, id); readErr == nil && found {
+				credential = &stored
+			}
+		}
+		return filterAll(models, credential), nil
+	}
+	filter := r.accountModelFilter(context.WithoutCancel(ctx), id)
+	return slices.DeleteFunc(models, func(model ai.AnyModel) bool {
 		return ai.IsModelType(model, ai.ModelTypeChat) && !filter(model.ModelID())
 	}), nil
 }

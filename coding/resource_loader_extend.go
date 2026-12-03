@@ -13,6 +13,7 @@ import (
 	"github.com/MichaelKinsy/PiG/coding/extension"
 	"github.com/MichaelKinsy/PiG/coding/extension/host/subprocess"
 	icodingagent "github.com/MichaelKinsy/PiG/internal/codingagent"
+	"github.com/MichaelKinsy/PiG/internal/resolvepath"
 	"github.com/MichaelKinsy/PiG/tui"
 )
 
@@ -99,8 +100,7 @@ func (m *extensionSourceInfos) set(path string, info icodingagent.PiSourceInfo) 
 func (m extensionSourceInfos) find(resourcePath string) (icodingagent.PiSourceInfo, bool) {
 	normalized := absPath(resourcePath)
 	for _, path := range m.paths {
-		source := absPath(path)
-		if normalized == source || strings.HasPrefix(normalized, source+string(filepath.Separator)) {
+		if resolvepath.IsPathWithin(path, normalized) {
 			info := m.infos[path]
 			info.Path = resourcePath
 			return info, true
@@ -146,8 +146,8 @@ func (l *DefaultResourceLoader) GetThemes() ThemesResult {
 
 // LoadProjectTrustExtensions loads the extension set with project settings forced untrusted and returns it (resource-loader.ts loadProjectTrustExtensions). The loader's settings stay untrusted until the next Reload or an explicit trust decision.
 func (l *DefaultResourceLoader) LoadProjectTrustExtensions(ctx context.Context) (LoadExtensionsResult, error) {
-	l.opMu.Lock()
-	defer l.opMu.Unlock()
+	ctx, unlock := l.enterOperation(ctx)
+	defer unlock()
 	return l.loadProjectTrustExtensions(ctx)
 }
 
@@ -182,7 +182,11 @@ func (l *DefaultResourceLoader) loadFinalExtensions(ctx context.Context, preTrus
 			continue
 		}
 		info, found := l.findSourceInfo(ext.Path, extensionSourceInfos{}, l.resourceMetadata)
-		if !found {
+		switch {
+		case found:
+		case l.cliExtensionPaths[icodingagent.CanonicalizePath(ext.Path)]:
+			info = icodingagent.CLISourceInfo(ext.Path)
+		default:
 			info = icodingagent.DefaultSourceInfoForPath(l.cwd, l.agentDir, ext.Path)
 		}
 		ext.SourceInfo = info
@@ -254,8 +258,8 @@ func (l *DefaultResourceLoader) themesFromPaths(paths []string, metadata *pathMe
 
 // ExtendResources adds the skills, prompt templates and themes extensions contributed to the ones the last Reload found (resource-loader.ts extendResources). Each path records its metadata as the source info of the resources under it; the loader then reloads the collection from the previous paths plus the new ones. A path that cannot be resolved fails the call, and collections updated before it stay updated.
 func (l *DefaultResourceLoader) ExtendResources(paths ResourceExtensionPaths) error {
-	l.opMu.Lock()
-	defer l.opMu.Unlock()
+	_, leave := l.takeOperation(nil)
+	defer leave()
 	skillPaths, err := l.normalizeExtensionPaths(paths.SkillPaths)
 	if err != nil {
 		return err

@@ -56,6 +56,10 @@ func TestAC1SchemaParserAgreement(t *testing.T) {
 		{"version wrong type", "version: one\nname: x\n", false},
 		{"unknown top field", "name: x\nbogus: true\n", false},
 		{"unknown build field", "name: x\nbuild:\n  tier: fuse\n", false},
+		{"build closed", "name: x\nbuild:\n  closed: true\n", true},
+		{"build closed false", "name: x\nbuild:\n  closed: false\n", true},
+		{"build closed is a boolean", "name: x\nbuild:\n  closed: [true]\n", false},
+		{"build allowOverlays was removed", "name: x\nbuild:\n  allowOverlays: true\n", false},
 		{"unknown nested field", "name: x\nmodel:\n  bogus: y\n", false},
 		{"removed MCP field", "name: x\nmcpServers:\n  s:\n    bogus: y\n", false},
 		{"frontend slot", "name: x\nslots:\n  frontend:\n    member: ./tern\n", true},
@@ -99,6 +103,34 @@ func TestAC1SchemaIsPublishedAndClosed(t *testing.T) {
 	}
 	if err := ValidateAgainstSchema([]byte("name: ok\n")); err != nil {
 		t.Fatalf("published schema rejects a minimal valid Piglet: %v", err)
+	}
+}
+
+// TestValidateAgainstSchemaNamesTheRootAndNestedPaths pins the message of a schema failure: every problem starts with its JSON pointer, and a problem at the root of the document starts with "/", not with a bare colon.
+func TestValidateAgainstSchemaNamesTheRootAndNestedPaths(t *testing.T) {
+	const prefix = "piglet does not match its schema: "
+	cases := []struct {
+		name, yaml, want string
+	}{
+		{"root is a list", "- a\n", prefix + "/: "},
+		{"required name is missing", "description: x\n", prefix + "/name: "},
+		{"nested unknown field", "name: x\nmodel:\n  bogus: y\n", prefix + "/model"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateAgainstSchema([]byte(tc.yaml))
+			if err == nil {
+				t.Fatal("schema accepts the document")
+			}
+			if !strings.HasPrefix(err.Error(), tc.want) {
+				t.Fatalf("message %q does not start with %q", err, tc.want)
+			}
+			for problem := range strings.SplitSeq(strings.TrimPrefix(err.Error(), prefix), "; ") {
+				if !strings.HasPrefix(problem, "/") {
+					t.Errorf("problem %q does not start with a path", problem)
+				}
+			}
+		})
 	}
 }
 

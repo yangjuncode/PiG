@@ -31,7 +31,7 @@ func (m *Models) GetAllModels(provider ...string) []AnyModel {
 		if entry == nil {
 			continue
 		}
-		models, err := providerAllModels(entry)
+		models, err := entry.cachedAllModels()
 		if err == nil {
 			out = append(out, OfferedModels(models)...)
 		}
@@ -46,8 +46,16 @@ func (m *Models) GetModelsOfType(modelType ModelType, provider ...string) []AnyM
 
 // GetModelOfType looks up one model of the given type in the last-known lists, or returns nil.
 func (m *Models) GetModelOfType(modelType ModelType, provider, id string) AnyModel {
-	for _, model := range m.GetModelsOfType(modelType, provider) {
-		if model.ModelID() == id {
+	entry := m.GetProvider(provider)
+	if entry == nil {
+		return nil
+	}
+	models, err := entry.cachedAllModels()
+	if err != nil {
+		return nil
+	}
+	for _, model := range models {
+		if model != nil && IsModelType(model, modelType) && model.ModelID() == id && modelOffered(model) {
 			return model
 		}
 	}
@@ -88,5 +96,7 @@ func (m *Models) generateImages(ctx context.Context, model *ImageModel, request 
 	}
 	requestOptions := options.ImagesOptions
 	requestOptions.APIKey, requestOptions.Headers, requestOptions.Env, requestOptions.Identity = auth.apiKey, auth.headers, auth.env, auth.identity
-	return provider.GenerateImages(ctx, requestModel, request, requestOptions)
+	return catchImagesMismatch(func() (AssistantImages, error) {
+		return provider.GenerateImages(ctx, requestModel, request, requestOptions)
+	})
 }

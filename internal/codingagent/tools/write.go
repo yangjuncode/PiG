@@ -11,6 +11,7 @@ import (
 
 	"github.com/MichaelKinsy/PiG/agent"
 	"github.com/MichaelKinsy/PiG/ai"
+	"github.com/MichaelKinsy/PiG/internal/nodefs"
 )
 
 // ─── Write Tool ───────────────────────────────────────────────────────────────
@@ -43,7 +44,7 @@ func (t *WriteTool) operations() WriteOperations {
 
 // writeFileString is os.WriteFile(path, []byte(content), 0o644) without copying content: File.WriteString writes the string's bytes.
 func writeFileString(path, content string) error {
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+	f, err := nodefs.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
 	if err != nil {
 		return err
 	}
@@ -77,7 +78,12 @@ type writeReservation struct {
 func (t *WriteTool) Name() string  { return "write" }
 func (t *WriteTool) Label() string { return "" }
 
-func (t *WriteTool) Schema() ai.ToolSchema {
+func (t *WriteTool) Schema() ai.ToolSchema { return t.schema(false) }
+
+// BorrowedSchema is Schema with the parameters shared, not copied: the caller reads them and never modifies them.
+func (t *WriteTool) BorrowedSchema() ai.ToolSchema { return t.schema(true) }
+
+func (t *WriteTool) schema(borrow bool) ai.ToolSchema {
 	return toolSchemaWithParameters(ai.ToolSchema{
 		Name:                "write",
 		Description:         "Write content to a file. Creates the file if it doesn't exist, overwrites if it does. Automatically creates parent directories.",
@@ -88,7 +94,7 @@ func (t *WriteTool) Schema() ai.ToolSchema {
 	}, `{"type":"object","required":["path","content"],"properties":{
 		"path":{"type":"string","description":"Path to the file to write (relative or absolute)"},
 		"content":{"type":"string","description":"Content to write to the file"}
-	}}`)
+	}}`, borrow)
 }
 
 // ExecutionMode is parallel: upstream's write definition sets no

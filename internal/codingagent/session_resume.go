@@ -23,7 +23,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -35,7 +34,10 @@ import (
 	"github.com/MichaelKinsy/PiG/internal/nodeerrno"
 	"github.com/MichaelKinsy/PiG/internal/nodefs"
 	"github.com/MichaelKinsy/PiG/internal/nodepath"
+	"github.com/MichaelKinsy/PiG/internal/noderealpath"
 	"github.com/MichaelKinsy/PiG/internal/procpolicy"
+	"github.com/MichaelKinsy/PiG/internal/resolvepath"
+	"github.com/MichaelKinsy/PiG/internal/sortx"
 )
 
 // SessionInfo is the picker-display summary of a session JSONL.
@@ -814,10 +816,9 @@ func (sm *SessionManager) findMostRecent(filterCwd bool) string {
 		}
 		mod := stat.ModTime()
 		// libuv: st_mtim.tv_sec * 1000 + st_mtim.tv_nsec / 1e6, in doubles.
-		//portlint:allow fusedmuladd tv_sec*1000 is exact, so fusing it into the sum cannot change mtimeMs
-		candidates = append(candidates, candidate{path, float64(mod.Unix())*1000 + float64(mod.Nanosecond())/1e6})
+		candidates = append(candidates, candidate{path, float64(float64(mod.Unix())*1000) + float64(mod.Nanosecond())/1e6})
 	}
-	slices.SortStableFunc(candidates, func(a, b candidate) int { return cmp.Compare(b.mtimeMs, a.mtimeMs) })
+	sortx.Stable(candidates, func(a, b candidate) int { return cmp.Compare(b.mtimeMs, a.mtimeMs) })
 	for _, c := range candidates {
 		header := readSessionHeaderForDiscovery(c.path)
 		if header != nil && (!filterCwd || sessionCwdMatches(header.CWD, sm.cwd)) {
@@ -845,7 +846,7 @@ func (sm *SessionManager) FindMostRecentForContinue() string {
 // might be shared across cwds and does. Mirrors upstream's
 // `dir !== getDefaultSessionDirPath(cwd)` test inverted.
 func (sm *SessionManager) sessionDirIsCwdScoped() bool {
-	return absCleanDir(sm.sessionDir) == absCleanDir(defaultSessionDir(sm.cwd))
+	return resolvepath.PathsEqual(absCleanDir(sm.sessionDir), absCleanDir(defaultSessionDir(sm.cwd)))
 }
 
 // sessionCwdMatches reports whether a session header cwd refers to the
@@ -858,7 +859,7 @@ func sessionCwdMatches(sessionCwd, runtimeCwd string) bool {
 	if strings.TrimSpace(sessionCwd) == "" {
 		return false
 	}
-	return canonicalDir(sessionCwd) == canonicalDir(runtimeCwd)
+	return resolvepath.PathsEqual(canonicalDir(sessionCwd), canonicalDir(runtimeCwd))
 }
 
 // canonicalDir resolves p to an absolute, symlink-free directory path for
@@ -873,7 +874,7 @@ func canonicalDir(p string) string {
 	if err != nil {
 		abs = p
 	}
-	if resolved, err := evalCanonicalPath(abs); err == nil {
+	if resolved, err := noderealpath.Eval(abs); err == nil {
 		return resolved
 	}
 	return filepath.Clean(abs)

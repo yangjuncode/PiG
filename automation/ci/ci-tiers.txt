@@ -4,6 +4,9 @@
 #
 #   pr     runs on every event, in the light pull-request run and in the full run.
 #   queue  runs only in the full run: merge_group, schedule, workflow_dispatch, and a pull_request while the
+#          (portmap-1..12 are additionally path-gated on pull_request via automation/ci/portmap-paths.txt, fail-closed,
+#          and run on merge_group, release/**, and workflow_dispatch. On schedule, ci.yml skips the Linux shards on an
+#          unchanged main, and nightly.yml skips portmap-1..12 when main's HEAD already has a green deterministic nightly run.)
 #          repository variable PIG_PR_CI_LIGHT is empty or the pull request asked for the full run (the ci:full label,
 #          or ready for review).
 #
@@ -13,13 +16,31 @@
 # its shard, in both runs. The optional fourth column names the make target a linux row runs in the light run when that
 # is a subset of the full run's (default: ci-<shard>). .github/AGENTS.md renders this table.
 #
+# Every row is a shard of the linux matrix, so a shard that fails fails "Linux verification" and with it "CI result", the required
+# check: every row blocks the merge, alloc-ratchet (the allocation baseline of the hot packages a change touches) included.
+# No ruleset change is needed for a row to block.
+#
 # job | shard | tier | light-run make target
 linux | portmap-1 | queue
 linux | portmap-2 | queue
 linux | portmap-3 | queue
+linux | portmap-4 | queue
+linux | portmap-5 | queue
+linux | portmap-6 | queue
+linux | portmap-7 | queue
+linux | portmap-8 | queue
+linux | portmap-9 | queue
+linux | portmap-10 | queue
+linux | portmap-11 | queue
+linux | portmap-12 | queue
 linux | test-fast-sharded | pr
-linux | test-fast | pr
-linux | test-conformance | queue
+linux | test-fast-sharded-2 | pr
+linux | alloc-ratchet | pr
+linux | test-fast | pr | ci-test-changed
+linux | test-conformance-1 | queue
+linux | test-conformance-2 | queue
+linux | test-conformance-3 | queue
+linux | test-conformance-4 | queue
 linux | build | pr | ci-build-pr
 linux | test-cli-1 | pr
 linux | test-cli-2 | pr
@@ -34,21 +55,35 @@ windows | cli-1 cli-3 | queue
 windows | cli-4 cli-7 | queue
 windows | cli-6 cli-8 | queue
 windows | extension-conformance-2 | queue
+windows | extension-conformance-4 | queue
 windows | native-3 | queue
 windows | native-2 | queue
-windows | native-1 | pr
+windows | native-1 | queue
 windows | extension-conformance-1 | queue
+windows | extension-conformance-3 | queue
+windows | extension-conformance-5 | queue
+windows | extension-conformance-6 | queue
+windows | extension-conformance-7 | queue
+windows | extension-conformance-8 | queue
+windows | extension-conformance-9 | queue
+windows | extension-conformance-10 | queue
 windows | extension-host-1 | queue
 windows | native-4 | queue
 windows | extension-host-2 | queue
 windows | extension-host-3 | queue
-macos | native | pr
-macos | cli-1 extension-host-3 packages | queue
-macos | cli-2 cli-8 extension-host-2 | queue
-macos | cli-4 cli-7 extension-host-1 | queue
-macos | cli-3 cli-5 cli-6 | queue
+windows | extension-host-4 | queue
+windows | extension-host-5 | queue
+macos | native | queue
+macos | cli-1 cli-2 | queue
+macos | cli-3 cli-4 | queue
+macos | cli-5 cli-6 | queue
+macos | cli-7 cli-8 | queue
+macos | extension-host-3 extension-host-4 extension-host-5 | queue
+macos | extension-host-1 extension-host-2 packages | queue
 # Jobs that are not a matrix: the shard column is "-".
 single | node-runtime | queue
+single | chord | queue
 single | durable-cf-host | queue
+single | durable-contract | queue
 single | android | pr
-single | node-loader | pr
+single | node-loader | queue

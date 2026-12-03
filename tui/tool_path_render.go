@@ -27,10 +27,7 @@ func shortenPath(path string) string {
 	if err != nil || home == "" {
 		return path
 	}
-	if strings.HasPrefix(path, home) {
-		return "~" + path[len(home):]
-	}
-	return path
+	return resolvepath.ShortenHomePath(path, home)
 }
 
 // linkPath wraps styledText in an OSC-8 hyperlink targeting the file://
@@ -46,6 +43,17 @@ func linkPath(styledText, rawPath, cwd string) string {
 		return styledText
 	}
 	return Hyperlink(styledText, nodeurl.PathToFileURL(abs, runtime.GOOS == "windows"))
+}
+
+// ToolPathLinkError is the error upstream renderToolPath throws for a path its hyperlink cannot name: with hyperlink support linkPath resolves
+// the raw path against the working directory, and a file: URL that names a host or holds an encoded separator makes that resolution throw. It is nil
+// without hyperlink support and for an empty path, which renders no link.
+func ToolPathLinkError(rawPath, cwd string) error {
+	if rawPath == "" || !GetCapabilities().Hyperlinks {
+		return nil
+	}
+	_, err := resolvepath.Resolve(rawPath, cwd)
+	return err
 }
 
 // renderToolPath styles a tool path argument: accent color, $HOME
@@ -83,6 +91,9 @@ func renderToolPathArg(rawPath string, ok bool, cwd, emptyFallback string) strin
 func boldText(s string) string {
 	if s == "" {
 		return ""
+	}
+	if chalkModifiersOff.Load() {
+		return s
 	}
 	const open = "\x1b[1m"
 	s = strings.ReplaceAll(s, SGRBoldDimReset, open)

@@ -90,13 +90,17 @@ func LoginGitHubCopilot(ctx context.Context, cb CopilotLoginCallbacks) (Credenti
 	if cb.OnPrompt != nil {
 		input, err := cb.OnPrompt(ctx)
 		if err != nil {
-			return Credential{}, fmt.Errorf("github-copilot: prompt: %w", err)
+			return Credential{}, err
+		}
+		// loginGitHubCopilot (github-copilot.ts:433): a prompt that settles after the signal aborted is "Login cancelled".
+		if ctx.Err() != nil {
+			return Credential{}, errors.New("Login cancelled")
 		}
 		input = trimJSWhitespace(input)
 		if input != "" {
 			d, ok := normalizeDomain(input)
 			if !ok {
-				return Credential{}, fmt.Errorf("github-copilot: invalid enterprise domain %q", input)
+				return Credential{}, errors.New("Invalid GitHub Enterprise URL/domain")
 			}
 			domain = d
 			enterprise = d
@@ -105,7 +109,7 @@ func LoginGitHubCopilot(ctx context.Context, cb CopilotLoginCallbacks) (Credenti
 
 	device, err := startDeviceFlow(ctx, domain)
 	if err != nil {
-		return Credential{}, fmt.Errorf("github-copilot: device flow: %w", err)
+		return Credential{}, err
 	}
 	if cb.OnDeviceCode != nil {
 		interval := float64(0)
@@ -119,12 +123,12 @@ func LoginGitHubCopilot(ctx context.Context, cb CopilotLoginCallbacks) (Credenti
 
 	githubAccessToken, err := pollForGitHubAccessToken(ctx, domain, device)
 	if err != nil {
-		return Credential{}, fmt.Errorf("github-copilot: poll: %w", err)
+		return Credential{}, err
 	}
 
 	cred, err := refreshCopilotAccessToken(ctx, githubAccessToken, enterprise)
 	if err != nil {
-		return Credential{}, fmt.Errorf("github-copilot: exchange: %w", err)
+		return Credential{}, err
 	}
 
 	// Unlike the individual policy POSTs below, the catalog fetch itself is
@@ -132,7 +136,7 @@ func LoginGitHubCopilot(ctx context.Context, cb CopilotLoginCallbacks) (Credenti
 	// failure here fails the whole login. Mirrors github-copilot.ts:462-470.
 	catalog, err := fetchGitHubCopilotModels(ctx, cred.Access, enterprise, copilotRetryPolicy{MaxRetries: 2, MaxElapsedMs: 5000})
 	if err != nil {
-		return Credential{}, fmt.Errorf("github-copilot: list models: %w", err)
+		return Credential{}, err
 	}
 
 	// Only models whose account policy is "unconfigured" need a policy POST
@@ -153,7 +157,7 @@ func LoginGitHubCopilot(ctx context.Context, cb CopilotLoginCallbacks) (Credenti
 		// failures per model and only propagates a caller cancellation.
 		enabled, err := enableGitHubCopilotModels(ctx, cred.Access, catalog.PolicyModelIDs, enterprise)
 		if err != nil {
-			return Credential{}, fmt.Errorf("github-copilot: enable models: %w", err)
+			return Credential{}, err
 		}
 		for _, id := range enabled {
 			if !slices.Contains(availableModelIDs, id) {
@@ -162,6 +166,14 @@ func LoginGitHubCopilot(ctx context.Context, cb CopilotLoginCallbacks) (Credenti
 		}
 	}
 	cred.AvailableModelIDs, err = json.Marshal(availableModelIDs)
+	if err != nil {
+		return cred, err
+	}
+	classifierModelIDs := catalog.ClassifierModelIDs
+	if classifierModelIDs == nil {
+		classifierModelIDs = []string{}
+	}
+	cred.AvailableClassifierModelIDs, err = json.Marshal(classifierModelIDs) //portlint:allow nilslicenull non-nil empty slice guaranteed above so JSON always encodes []
 	return cred, err
 }
 
@@ -328,6 +340,14 @@ func refreshCopilotToken(ctx context.Context, githubToken, enterpriseDomain stri
 		return Credential{}, err
 	}
 	credential.AvailableModelIDs, err = json.Marshal(catalog.AvailableModelIDs)
+	if err != nil {
+		return credential, err
+	}
+	classifierModelIDs := catalog.ClassifierModelIDs
+	if classifierModelIDs == nil {
+		classifierModelIDs = []string{}
+	}
+	credential.AvailableClassifierModelIDs, err = json.Marshal(classifierModelIDs) //portlint:allow nilslicenull non-nil empty slice guaranteed above so JSON always encodes []
 	return credential, err
 }
 
@@ -381,14 +401,16 @@ func refreshCopilotAccessToken(ctx context.Context, githubToken, enterpriseDomai
 // whose account policy still needs a policy-enable POST. Mirrors upstream
 // parseGitHubCopilotModelCatalog's return shape (github-copilot.ts:93-133).
 type copilotModelCatalog struct {
-	AvailableModelIDs []string
-	PolicyModelIDs    []string
+	AvailableModelIDs  []string
+	ClassifierModelIDs []string
+	PolicyModelIDs     []string
 }
 
 // copilotAccountModel is one entry of the account's model catalog after
 // dropping models the account can never use (no tool-call support).
 type copilotAccountModel struct {
 	id            string
+	modelType     string
 	pickerEnabled bool
 	policyState   string // "" when the API omitted policy/state entirely
 }
@@ -425,11 +447,24 @@ func parseGitHubCopilotModelCatalog(body []byte, allowPolicyFallback bool) (copi
 			continue
 		}
 		pickerEnabled, _ := item["model_picker_enabled"].(bool)
+		var modelType string
+		if caps, ok := item["capabilities"].(map[string]any); ok {
+			modelType, _ = caps["type"].(string)
+		}
 		accountModels = append(accountModels, copilotAccountModel{
 			id:            id,
+			modelType:     modelType,
 			pickerEnabled: pickerEnabled,
 			policyState:   copilotPolicyState(item),
 		})
+	}
+
+	// Decision models are never picker-enabled; the catalog lists only those the account can call.
+	classifierModelIDs := make([]string, 0)
+	for _, m := range accountModels {
+		if m.modelType == "decisions" && m.policyState != "disabled" {
+			classifierModelIDs = append(classifierModelIDs, m.id)
+		}
 	}
 
 	pickerModelIDs := make([]string, 0, len(accountModels))
@@ -463,7 +498,7 @@ func parseGitHubCopilotModelCatalog(body []byte, allowPolicyFallback bool) (copi
 		}
 	}
 
-	return copilotModelCatalog{AvailableModelIDs: availableModelIDs, PolicyModelIDs: policyModelIDs}, nil
+	return copilotModelCatalog{AvailableModelIDs: availableModelIDs, ClassifierModelIDs: classifierModelIDs, PolicyModelIDs: policyModelIDs}, nil
 }
 
 // copilotToolCallsDisabled reports whether the catalog item explicitly
@@ -725,6 +760,8 @@ type CopilotProviderConfig struct {
 	ModelMetadata *Model
 }
 
+func init() { registerOwnStreamProvider("github-copilot") }
+
 // NewCopilotProvider builds a Provider that streams via the Copilot proxy.
 // The wire protocol (Completions vs Responses API) is selected by cfg.API.
 // The credential is auto-refreshed transparently when within 60s of expiry.
@@ -739,7 +776,7 @@ func NewCopilotProvider(cfg CopilotProviderConfig) (Provider, error) {
 	// upstream: packages/ai/src/api/openai-completions.ts:getCompat
 	// Each leaf reads the selected model's compat (github-copilot.json carries
 	// forceAdaptiveThinking, supportsEagerToolInputStreaming, supportsStore,
-	// supportsDeveloperRole, supportsReasoningEffort, supportsStrictMode, ...).
+	// supportsReasoningEffort, supportsStrictMode, ...).
 	metadata := cfg.ModelMetadata
 	if metadata == nil {
 		if generated, ok := LookupModelExact("github-copilot/" + cfg.Model); ok {
@@ -883,7 +920,7 @@ func (m *copilotTokenManager) getAccessToken(ctx context.Context) (string, error
 	oauth := &OAuthAuth{Name: "GitHub Copilot", Refresh: func(ctx context.Context, current Credential) (Credential, error) {
 		return refreshCopilotCredential(ctx, current.Refresh, current.EnterpriseDomain)
 	}}
-	post, err := refreshStoredOAuthCredential(ctx, m.auth, "github-copilot", oauth, expiresSoon)
+	post, err := refreshStoredOAuthCredential(ctx, m.auth, "github-copilot", oauth, expiresSoon, startOAuthRefreshWork)
 	if err != nil {
 		// If the context was canceled (user abort), propagate the
 		// cancellation directly so callers can distinguish user abort

@@ -26,6 +26,7 @@ returns. Pi's ``operations`` and ``spawn_hook`` functions stay in this process a
 from __future__ import annotations
 
 import base64
+import itertools
 import threading
 from dataclasses import dataclass, field
 from typing import Any, Callable
@@ -34,6 +35,7 @@ from . import _NestedCall, _NestedCallEvent, _ensure_jsonable, host_helpers, Too
 from .provider import ProviderSignal
 
 _CALL_DEFINITION = "builtinTool.definition"
+_CALL_PREPARE_ARGUMENTS = "builtinTool.prepareArguments"
 _CALL_EXECUTE = "builtinTool.execute"
 _CALL_LOCAL_EXEC = "builtinTool.localExec"
 _CALL_EXECUTE_CANCEL = "executeTool.cancel"
@@ -65,11 +67,14 @@ class ModelImageResizeOptions:
 @dataclass
 class ReadOperations:
     """Pi's ReadOperations: pluggable file reading. ``read_file(path) -> bytes`` and ``access(path)`` are required; ``detect_image_mime_type(path)`` returns a
-    MIME type or None and is optional (without it every file is read as text)."""
+    MIME type or None and is optional (without it every file is read as text). ``create_read_stream(path)`` is Pi's createReadStream and is optional: it returns
+    a binary file-like object (``read(size) -> bytes``, ``close()``), and the read tool then reads a text file through it, keeping only the lines it shows in
+    memory, where ``read_file`` loads the whole file. The host reads it in chunks of at most 64 KB and closes it when the read ends or is aborted."""
 
     read_file: Callable[[str], bytes]
     access: Callable[[str], None]
     detect_image_mime_type: Callable[[str], str | None] | None = None
+    create_read_stream: Callable[[str], Any] | None = None
 
 
 @dataclass
@@ -110,8 +115,8 @@ class EditToolOptions:
 
 @dataclass
 class GrepOperations:
-    """Pi's GrepOperations: ``is_directory(path) -> bool`` (required; raises when the path does not exist) and ``read_file(path) -> str`` (optional; without it
-    matched files are streamed from the local file system)."""
+    """Pi's GrepOperations: ``is_directory(path) -> bool`` (required; raises when the path does not exist). ``read_file`` is Pi's deprecated ``readFile``:
+    accepted and ignored. Grep takes its context lines from ripgrep, so the host never calls it and it is not sent to the host."""
 
     is_directory: Callable[[str], bool]
     read_file: Callable[[str], str] | None = None
@@ -216,6 +221,46 @@ def _operations_names(options: dict[str, Any], names: list[str]) -> None:
     options["operations"] = names
 
 
+_READ_STREAM_CHUNK = 64 * 1024
+
+
+def _read_stream_callbacks(create: Callable[[str], Any]) -> dict[str, Callable[[dict[str, Any]], Any]]:
+    """The callbacks of ``create_read_stream``: the host opens a stream, reads it a chunk per call (an empty answer is the end) and closes it."""
+    streams: dict[str, Any] = {}
+    lock = threading.Lock()
+    counter = itertools.count(1)
+
+    def open_stream(args: dict[str, Any]) -> str:
+        stream = create(args["path"])
+        with lock:
+            identifier = str(next(counter))
+            streams[identifier] = stream
+        return identifier
+
+    def lookup(identifier: str) -> Any:
+        with lock:
+            if identifier not in streams:
+                raise ValueError(f"read stream {identifier} is not open")
+            return streams[identifier]
+
+    def read_chunk(args: dict[str, Any]) -> str:
+        stream = lookup(args["stream"])
+        chunk = stream.read(_READ_STREAM_CHUNK)
+        if isinstance(chunk, str):
+            chunk = chunk.encode("utf-8")
+        return base64.b64encode(bytes(chunk)).decode("ascii") if chunk else ""
+
+    def close(args: dict[str, Any]) -> None:
+        stream = lookup(args["stream"])
+        with lock:
+            del streams[args["stream"]]
+        closer = getattr(stream, "close", None)
+        if closer is not None:
+            closer()
+
+    return {"operations.createReadStream": open_stream, "operations.readStream": read_chunk, "operations.closeStream": close}
+
+
 def _read_spec(cwd: str, options: Any) -> _Spec:
     spec = _Spec("read", cwd)
     if options is None:
@@ -234,6 +279,11 @@ def _read_spec(cwd: str, options: Any) -> _Spec:
         if detect is not None:
             names.append("detectImageMimeType")
             spec.callbacks["operations.detectImageMimeType"] = lambda args: detect(args["path"]) or None
+        create_stream = _member(ops, "create_read_stream")
+        if create_stream is not None:
+            _require("read", create_read_stream=create_stream)
+            names.append("createReadStream")
+            spec.callbacks.update(_read_stream_callbacks(create_stream))
         _operations_names(spec.options, names)
     return spec
 
@@ -268,14 +318,10 @@ def _grep_spec(cwd: str, options: Any) -> _Spec:
     spec = _Spec("grep", cwd)
     ops = _member(options, "operations")
     if ops is not None:
-        is_directory, read_file = _member(ops, "is_directory"), _member(ops, "read_file")
+        is_directory = _member(ops, "is_directory")
         _require("grep", is_directory=is_directory)
         spec.callbacks["operations.isDirectory"] = lambda args: bool(is_directory(args["path"]))
-        names = ["isDirectory"]
-        if read_file is not None:
-            names.append("readFile")
-            spec.callbacks["operations.readFile"] = lambda args: read_file(args["path"])
-        _operations_names(spec.options, names)
+        _operations_names(spec.options, ["isDirectory"])
     return spec
 
 
@@ -385,6 +431,16 @@ def _definition_reply(spec: _Spec) -> dict[str, Any]:
     return host_helpers._helper_call(_CALL_DEFINITION, args)
 
 
+def _prepare_arguments(spec: _Spec, params: dict[str, Any]) -> dict[str, Any]:
+    """``prepareArguments(args)`` of a built-in tool's definition, which the host runs: edit's accepts ``edits`` as a JSON string or as a single edit and the
+    legacy top-level ``oldText`` and ``newText``. Like Pi's synchronous hook it takes no signal."""
+    _ensure_jsonable(params, f"arguments of tool {spec.name}")
+    args: dict[str, Any] = {"name": spec.name, "cwd": spec.cwd, "args": params}
+    if spec.options:
+        args["options"] = spec.options
+    return host_helpers._helper_call(_CALL_PREPARE_ARGUMENTS, args)
+
+
 def _execute(ext: Any, ctx: Any, spec: _Spec, tool_call_id: str, params: Any, signal: ProviderSignal | None, forward_signal: bool, on_update: Callable[[dict[str, Any]], None] | None) -> dict[str, Any]:
     """``execute(toolCallId, params, signal, onUpdate, ctx)`` of a built-in tool's definition. ``ctx`` None is an undefined context."""
     _ensure_jsonable(params, f"arguments of tool {spec.name}")
@@ -473,8 +529,8 @@ def dispatch_exec_data(args: dict[str, Any]) -> None:
 @dataclass(kw_only=True)
 class BuiltinToolDefinition(ToolDefinition):
     """The ToolDefinition Pi's create<Tool>ToolDefinition returns for a built-in tool: its name, label, description, prompt snippet and guidelines, schemas and
-    execution mode, with an ``execute`` that runs the built-in tool on the host. Register it with ``Extension.register_tool`` to override the built-in, using
-    ``dataclasses.replace`` to change fields or ``execute`` first to wrap it.
+    execution mode and ``prepare_arguments`` (edit's, which the host runs), with an ``execute`` that runs the built-in tool on the host. Register it with
+    ``Extension.register_tool`` to override the built-in, using ``dataclasses.replace`` to change fields or ``execute`` first to wrap it.
 
     The host draws the built-in tool's call and result itself, so a definition that sets no renderers keeps the built-in's, as an override of a built-in does
     in Pi."""
@@ -537,6 +593,8 @@ def _create_definition(spec: _Spec) -> Any:
         fields["output_schema"] = reply["outputSchema"]
     if reply.get("renderShell") == "self":
         fields["render_shell"] = "self"
+    if reply.get("preparesArguments") is True:
+        fields["prepare_arguments"] = lambda params: _prepare_arguments(spec_copy, params)
     return BuiltinToolDefinition(**fields)
 
 

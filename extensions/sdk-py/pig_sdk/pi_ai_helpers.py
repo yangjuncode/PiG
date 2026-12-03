@@ -97,7 +97,8 @@ def clamp_thinking_level(model: Mapping[str, Any], level: str) -> str:
 def calculate_cost(model: Mapping[str, Any], usage: dict[str, Any]) -> dict[str, Any]:
     """pi-ai's calculateCost: it prices usage at the model's per-million-token rates and stores the result in ``usage["cost"]`` (a dict the caller supplies, as in Pi),
     which it also returns. The rates are the model's cost, or those of the tier with the highest inputTokensAbove that the request's input (input, cacheRead and cacheWrite
-    tokens) exceeds. Cache writes that ``usage["cacheWrite1h"]`` reports are charged at twice the input rate."""
+    tokens) exceeds. Cache writes that ``usage["cacheWrite1h"]`` reports are charged at twice the input rate. When ``model["cost"]["imageOutput"]`` is set, up to
+    ``usage["output"]`` image output tokens (``usage["imageOutput"]``, or all output tokens when omitted) are charged at that rate and the rest of output at ``output``."""
     cost = usage.get("cost")
     if not isinstance(cost, dict):
         raise TypeError("usage.cost is not an object")
@@ -114,12 +115,24 @@ def calculate_cost(model: Mapping[str, Any], usage: dict[str, Any]) -> dict[str,
     long_write = _number(usage.get("cacheWrite1h")) if usage.get("cacheWrite1h") is not None else 0.0
     cache_write = _number(usage.get("cacheWrite", _ABSENT))
     short_write = cache_write - long_write
+    # Image models price image tokens at imageOutput and the rest of output at output. Without the
+    # provider's split, all output counts as image tokens: the image price never undercharges.
+    output_tokens = _number(usage.get("output", _ABSENT))
+    raw_image_rate = model_cost.get("imageOutput")
+    if raw_image_rate is None:
+        image_rate = 0.0
+        image_tokens = 0.0
+    else:
+        image_rate = _number(raw_image_rate)
+        raw_image_output = usage.get("imageOutput")
+        usage_image_output = output_tokens if raw_image_output is None else _number(raw_image_output)
+        image_tokens = math.nan if math.isnan(output_tokens) or math.isnan(usage_image_output) else min(output_tokens, usage_image_output)
 
     def rate(key: str) -> float:
         return _number(rates.get(key, _ABSENT))
 
     cost["input"] = (rate("input") / 1000000) * _number(usage.get("input", _ABSENT))
-    cost["output"] = (rate("output") / 1000000) * _number(usage.get("output", _ABSENT))
+    cost["output"] = (rate("output") * (output_tokens - image_tokens) + image_rate * image_tokens) / 1000000
     cost["cacheRead"] = (rate("cacheRead") / 1000000) * _number(usage.get("cacheRead", _ABSENT))
     cost["cacheWrite"] = (rate("cacheWrite") * short_write + rate("input") * 2 * long_write) / 1000000
     cost["total"] = cost["input"] + cost["output"] + cost["cacheRead"] + cost["cacheWrite"]
@@ -435,10 +448,11 @@ def _compile_each(*patterns: str) -> list[re.Pattern]:
 _OVERFLOW_PATTERNS = _compile_each(
     r"prompt (?:is )?too long",
     r"prompt exceeds max length",
-    r"request_too_large",
+    r"(?<![a-z0-9_])request_too_large(?![a-z0-9_])",
     r"input is too long for requested model",
     r"exceeds the context window",
     r"exceeds (?:the )?(?:model'?s )?maximum context length(?: of [\d,]+ tokens?|\s*\([\d,]+\))",
+    r"context window exceeded",
     r"input token count.*exceeds the maximum",
     r"maximum prompt length is \d+",
     r"reduce the length of the messages",
@@ -468,21 +482,32 @@ _NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN = _js_regexp("|".join([
     "subscription_sharing_usage_limit_exceeded",
     # Sign in with ChatGPT on a ChatGPT Business plan: a usage limit set by the workspace admin. Only the admin can raise it.
     "subscription_sharing_workplace_individual_usage_limit_exceeded",
+    r'"code"\s*:\s*"?1308(?![0-9])',
 ]))
 _RETRYABLE_PROVIDER_ERROR_PATTERN = _js_regexp("|".join([
-    "overloaded", "server_busy", "servers are currently busy", "currently experiencing high demand", "model is at capacity", "rate.?limit", "too many requests",
+    "overloaded", "server_busy", "servers are currently busy", "currently experiencing high demand", "model is at capacity", "admission ceiling", "rate.?limit", "too many requests", "rate increased too quickly",
     # Status codes must not be part of a longer word or number, e.g. a request id or byte count (#11057).
-    "(?<![a-z0-9])(?:429|500|502|503|504|520|524)(?![a-z0-9])",
-    "service.?(?:is.?)?(?:temporarily.?)?unavailable", "server.?error", "internal.?error", "provider.?returned.?(?:an.?)?error",
+    "(?<![a-z0-9])(?:429|500|502|503|504|520|524|525)(?![a-z0-9])",
+    "service.?(?:is.?)?(?:temporarily.?)?unavailable", "provider.?(?:is.?)?temporarily.?unavailable", "server.?error", "internal.?error", "provider.?returned.?(?:an.?)?error", r'"type"\s*:\s*"api_error"',
     "exceeded request buffer limit while retrying upstream", "unable to forward upstream", "upstream.?request.?failed", "upstream_stream_read_error", "stream was interrupted",
-    "http/?2 stream failed", "network.?error", "connection.?error", "connection.?refused", "connection.?lost", "other side closed", "fetch failed",
-    r"request to \S+ failed, reason:", "getaddrinfo", "ENOTFOUND", "EAI_AGAIN", "upstream.?connect", "reset before headers", "socket hang up", "socket connection was closed",
-    "timed? out", "timeout", "terminated", "websocket.?closed", "websocket.?error", "ended without", "stream ended before message_stop",
-    "stream ended before a terminal response event", "http2 request did not get a response",
+    "http/?2 stream failed", "network.?error", "connection.?error", "connection.?refused", "connection.?lost",
+    # Pi 9b88b94e2 (#12064): a gateway's mid-stream drop relayed as an Anthropic-style api_error event reading "Connection closed.".
+    "connection.?closed",
+    "other side closed", "fetch failed",
+    r"request to \S+ failed, reason:", "getaddrinfo",
+    # Pi 4699b5b26 (#12128): bare Node socket error codes, e.g. "read ECONNRESET", "write EPIPE", or "connect ETIMEDOUT 1.2.3.4:443", not part of a longer identifier.
+    "(?<![a-z0-9_])(?:ECONNRESET|ECONNABORTED|ECONNREFUSED|ETIMEDOUT|EPIPE)(?![a-z0-9_])", "connection reset by peer",
+    "ENOTFOUND", "EAI_AGAIN", "upstream.?connect", "reset before headers", "socket hang up", "socket connection was closed",
+    "timed? out", "timeout", "terminated", "websocket.?closed", "websocket.?error",
+    # Pi bb1a2b3542b5 (#12124): the Codex 60-minute WebSocket lifetime limit, as code websocket_connection_limit_reached or as text "Responses websocket connection limit reached".
+    "websocket.?connection.?limit.?reached",
+    "ended without", "stream ended before message_stop",
+    "stream ended before a terminal response event", "http2 request did not get a response", "provider finish_reason: error", "returned an empty response", "stopped before completing the response",
     # Codex CLI mid-stream disconnect, relayed by proxies that wrap the Codex CLI, e.g. "stream disconnected before completion: stream closed before response.completed" (#11057).
-    "stream disconnected before completion",
+    "stream disconnected before completion", "cut short after the reply had begun", "ended the response before it was complete", "connection to the provider was reset", "reported a failure while generating the response",
     "pending stream has been canceled", "retry delay", "you can retry your request",
-    "try your request again", "please retry your request", "ResourceExhausted", "subscription_sharing_usage_unavailable", "subscription_sharing_user_unavailable",
+    "try your request again", "please retry your request", "repeat the request later", "ResourceExhausted", "subscription_sharing_usage_unavailable", "subscription_sharing_user_unavailable",
+    "provider stopped with: error",
 ]))
 
 

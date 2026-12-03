@@ -57,7 +57,7 @@ func TestOpenAICompletionsToolChoiceReplayAndFormatsUpstream(t *testing.T) {
 		model := toolChoiceModel(t, "opencode-go", "kimi-k3", true)
 		cfg := &OpenAICompat{SupportsStore: new(false), SupportsDeveloperRole: new(false), SupportsReasoningEffort: new(true), SupportsUsageInStreaming: new(true), SupportsFinishReason: new(true), MaxTokensField: "max_completion_tokens", ThinkingFormat: "openai", SupportsStrictMode: new(true), SupportsOpenAIGrammarTools: new(false), SendSessionAffinityHeaders: new(false), SessionAffinityFormat: SessionAffinityOpenAI, SupportsLongCacheRetention: new(true)}
 		provider := &openAIProvider{cfg: OpenAIConfig{Model: model.ID, ProviderID: "opencode-go", Compat: cfg, ModelMetadata: model}}
-		messages, err := provider.convertMessagesWithCompat([]Message{AssistantMessage{API: APIOpenAICompletions, Provider: "opencode-go", Model: "kimi-k3", Content: []AssistantContentBlock{ThinkingContent{Thinking: "think", ThinkingSignature: "reasoning"}, ToolCall{ID: "call_1", Name: "read", Arguments: JsonObject{"path": "README.md"}}}, StopReason: StopReasonStop}}, nil, "system", toolAnchors{}, false)
+		messages, err := provider.convertMessagesWithCompat([]Message{AssistantMessage{API: APIOpenAICompletions, Provider: "opencode-go", Model: "kimi-k3", Content: []AssistantContentBlock{ThinkingContent{Thinking: "think", ThinkingSignature: "reasoning"}, ToolCall{ID: "call_1", Name: "read", Arguments: JsonObject{"path": "README.md"}}}, StopReason: StopReasonStop}}, nil, "system", toolAnchors{}, false, 0)
 		if err != nil || len(messages) == 0 {
 			t.Fatalf("messages=%#v err=%v", messages, err)
 		}
@@ -72,10 +72,6 @@ func TestOpenAICompletionsToolChoiceReplayAndFormatsUpstream(t *testing.T) {
 		name, provider, id, thinking string
 		level                        ModelThinkingLevel
 	}{
-		// .upstream/v0.99.1/packages/ai/test/openai-completions-tool-choice.test.ts:1428 (0.99.1 moved the case from opencode-go to opencode)
-		{"sends thinking disabled for OpenCode Kimi K2.6 when thinking is off", "opencode", "kimi-k2.6", `{"type":"disabled"}`, ""},
-		// .upstream/v0.99.1/packages/ai/test/openai-completions-tool-choice.test.ts:1450
-		{"sends thinking enabled for OpenCode Kimi K2.6 when thinking is enabled", "opencode", "kimi-k2.6", `{"type":"enabled"}`, ThinkingHigh},
 		// .upstream/v0.87.1/packages/ai/test/openai-completions-tool-choice.test.ts:1473
 		{"omits disabled thinking for Moonshot Kimi K2.7 Code models/moonshotai", "moonshotai", "kimi-k2.7-code", "", ""},
 		{"omits disabled thinking for Moonshot Kimi K2.7 Code models/moonshotai-cn", "moonshotai-cn", "kimi-k2.7-code", "", ""},
@@ -139,11 +135,11 @@ func TestOpenAICompletionsToolChoiceReplayAndFormatsUpstream(t *testing.T) {
 		requireToolChoiceField(t, payload, "chat_template_kwargs", `{"preserve_thinking":true,"reasoning_effort":"max"}`)
 		forbidToolChoiceFields(t, payload, "reasoning_effort")
 	})
-	// .upstream/v0.87.1/packages/ai/test/openai-completions-tool-choice.test.ts:1866
+	// .upstream/v1.7.0/packages/ai/test/openai-completions-tool-choice.test.ts:1828
 	t.Run("uses Ant Ling compatibility metadata", func(t *testing.T) {
-		model := toolChoiceModel(t, "ant-ling", "Ring-2.6-1T", false)
+		model := toolChoiceModel(t, "ant-ling", "Ling-3.1-flash", false)
 		c := model.ProviderMeta.Compat
-		if c == nil || c.SupportsStore == nil || *c.SupportsStore || c.SupportsDeveloperRole == nil || *c.SupportsDeveloperRole || c.SupportsReasoningEffort == nil || *c.SupportsReasoningEffort || c.MaxTokensField != "max_tokens" || c.ThinkingFormat != "ant-ling" || c.SupportsLongCacheRetention == nil || *c.SupportsLongCacheRetention || c.SupportsStrictMode == nil || !*c.SupportsStrictMode || c.RequiresReasoningContentOnAssistantMessages != nil {
+		if c == nil || c.SupportsStore == nil || *c.SupportsStore || c.SupportsReasoningEffort == nil || *c.SupportsReasoningEffort || c.MaxTokensField != "max_tokens" || c.ThinkingFormat != "deepseek" || c.SupportsLongCacheRetention == nil || *c.SupportsLongCacheRetention || c.SupportsStrictMode == nil || !*c.SupportsStrictMode {
 			t.Fatalf("compat=%#v", c)
 		}
 		request := toolChoiceHi()
@@ -151,19 +147,40 @@ func TestOpenAICompletionsToolChoiceReplayAndFormatsUpstream(t *testing.T) {
 		payload, _, _ := captureToolChoiceRequest(t, model, request, StreamOptions{MaxTokens: 123, Thinking: ThinkingLevelHigh, CacheRetention: CacheRetentionLong, SessionID: "ant-ling-session"}, nil)
 		requireToolChoiceField(t, payload, "max_tokens", "123")
 		forbidToolChoiceFields(t, payload, "max_completion_tokens", "reasoning_effort", "store", "prompt_cache_key", "prompt_cache_retention")
-		requireToolChoiceField(t, payload, "reasoning", `{"effort":"high"}`)
+		requireToolChoiceField(t, payload, "thinking", `{"type":"enabled"}`)
 		var messages []map[string]json.RawMessage
 		if err := json.Unmarshal(payload["messages"], &messages); err != nil || len(messages) == 0 {
 			t.Fatalf("messages=%s err=%v", payload["messages"], err)
 		}
 		requireToolChoiceField(t, messages[0], "role", `"system"`)
 	})
-	// .upstream/v0.87.1/packages/ai/test/openai-completions-tool-choice.test.ts:1919
-	t.Run("omits Ant Ling reasoning for unmapped direct reasoning efforts and non-reasoning models", func(t *testing.T) {
-		payload, _, _ := captureToolChoiceRequest(t, toolChoiceModel(t, "ant-ling", "Ring-2.6-1T", false), toolChoiceHi(), StreamOptions{ReasoningEffort: "medium"}, nil)
-		forbidToolChoiceFields(t, payload, "reasoning")
-		payload, _, _ = captureToolChoiceRequest(t, toolChoiceModel(t, "ant-ling", "Ling-2.6-flash", false), toolChoiceHi(), StreamOptions{Thinking: ThinkingLevelHigh}, nil)
-		forbidToolChoiceFields(t, payload, "reasoning")
+	// .upstream/v1.7.0/packages/ai/test/openai-completions-tool-choice.test.ts:1879
+	t.Run("sends identical requests for the deprecated ant-ling format and deepseek", func(t *testing.T) {
+		model := toolChoiceModel(t, "ant-ling", "Ling-3.1-flash", false)
+		legacy := *model
+		compatCopy := *model.ProviderMeta.Compat
+		compatCopy.ThinkingFormat = "ant-ling"
+		legacy.ProviderMeta.Compat = &compatCopy
+		for _, thinking := range []ThinkingLevel{"", ThinkingLevelHigh} {
+			want, _, _ := captureToolChoiceRequest(t, model, toolChoiceHi(), StreamOptions{Thinking: thinking}, nil)
+			got, _, _ := captureToolChoiceRequest(t, &legacy, toolChoiceHi(), StreamOptions{Thinking: thinking}, nil)
+			if string(got["thinking"]) != string(want["thinking"]) {
+				t.Fatalf("thinking=%v: got %s, want %s", thinking, got["thinking"], want["thinking"])
+			}
+			forbidToolChoiceFields(t, got, "reasoning", "reasoning_effort")
+		}
+	})
+	// .upstream/v1.7.0/packages/ai/test/openai-completions-tool-choice.test.ts:1888
+	t.Run("toggles Ant Ling thinking on or off for every thinking level", func(t *testing.T) {
+		model := toolChoiceModel(t, "ant-ling", "Ling-3.1-flash", false)
+		for _, thinking := range []ThinkingLevel{ThinkingLevelMinimal, ThinkingLevelLow, ThinkingLevelMedium, ThinkingLevelHigh, ThinkingLevelXHigh} {
+			payload, _, _ := captureToolChoiceRequest(t, model, toolChoiceHi(), StreamOptions{Thinking: thinking}, nil)
+			requireToolChoiceField(t, payload, "thinking", `{"type":"enabled"}`)
+			forbidToolChoiceFields(t, payload, "reasoning_effort")
+		}
+		off, _, _ := captureToolChoiceRequest(t, model, toolChoiceHi(), StreamOptions{}, nil)
+		requireToolChoiceField(t, off, "thinking", `{"type":"disabled"}`)
+		forbidToolChoiceFields(t, off, "reasoning_effort")
 	})
 }
 
@@ -174,9 +191,9 @@ func TestOpenAICompletionsToolChoiceInstructionRolesUpstream(t *testing.T) {
 	}{
 		// .upstream/v0.87.1/packages/ai/test/openai-completions-tool-choice.test.ts:1153
 		{"uses system messages for non-OpenAI/Anthropic OpenRouter reasoning model instructions", "openrouter", "deepseek/deepseek-v4-pro", "system", false},
-		// .upstream/v0.87.1/packages/ai/test/openai-completions-tool-choice.test.ts:1175
-		{"keeps developer messages for OpenAI and Anthropic OpenRouter batch instructions/openai", "openrouter", "openai/gpt-5.2-codex", "developer", false},
-		{"keeps developer messages for OpenAI and Anthropic OpenRouter batch instructions/anthropic", "openrouter", "anthropic/claude-fable-5.1:batch", "developer", false},
+		// Pi b82477b7b (#12134): OpenRouter openai/* and anthropic/* models now default to system.
+		{"uses system messages for OpenRouter openai reasoning model instructions", "openrouter", "openai/gpt-5.2-codex", "system", false},
+		{"uses system messages for OpenRouter anthropic reasoning model instructions", "openrouter", "anthropic/claude-fable-5.1:batch", "system", false},
 		// .upstream/v0.87.1/packages/ai/test/openai-completions-tool-choice.test.ts:1202
 		{"keeps developer messages for OpenAI reasoning model instructions", "openai", "gpt-5.5", "developer", true},
 	} {
@@ -199,7 +216,7 @@ func TestOpenAICompletionsToolChoiceMaxTokensUpstream(t *testing.T) {
 		models []*Model
 	}{
 		// .upstream/v0.99.1/packages/ai/test/openai-completions-tool-choice.test.ts:1521 (0.99.1 replaced opencode-go/kimi-k2.6 with opencode-go/kimi-k3)
-		{"sends max_tokens for OpenCode completions models", []*Model{toolChoiceModel(t, "opencode-go", "kimi-k3", false), toolChoiceModel(t, "opencode", "kimi-k2.6", false)}},
+		{"sends max_tokens for OpenCode completions models", []*Model{toolChoiceModel(t, "opencode-go", "kimi-k3", false), toolChoiceModel(t, "opencode", "kimi-k3", false)}},
 		// .upstream/v0.87.1/packages/ai/test/openai-completions-tool-choice.test.ts:1548
 		{"sends max_tokens for built-in and custom DeepSeek API models", []*Model{toolChoiceModel(t, "deepseek", "deepseek-flash", false), toolChoiceModel(t, "deepseek", "deepseek-v4-pro", false)}},
 		// .upstream/v0.87.1/packages/ai/test/openai-completions-tool-choice.test.ts:1592
@@ -239,15 +256,12 @@ func TestResponsesNativeReasoningEffortIsNotClamped(t *testing.T) {
 }
 
 func TestCompletionsNativeReasoningEffortIsNotClamped(t *testing.T) {
+	model := toolChoiceModel(t, "openrouter", "openai/gpt-5.2-codex", false)
 	for _, tc := range []struct {
 		level ModelThinkingLevel
 		want  string
-	}{{ThinkingMedium, ""}, {ThinkingHigh, `{"effort":"high"}`}} {
-		payload, _, _ := captureToolChoiceRequest(t, toolChoiceModel(t, "ant-ling", "Ring-2.6-1T", false), toolChoiceHi(), StreamOptions{ReasoningEffort: string(tc.level)}, nil)
-		if tc.want == "" {
-			forbidToolChoiceFields(t, payload, "reasoning")
-		} else {
-			requireToolChoiceField(t, payload, "reasoning", tc.want)
-		}
+	}{{ThinkingMedium, `{"effort":"medium"}`}, {ThinkingHigh, `{"effort":"high"}`}} {
+		payload, _, _ := captureToolChoiceRequest(t, model, toolChoiceHi(), StreamOptions{ReasoningEffort: string(tc.level)}, nil)
+		requireToolChoiceField(t, payload, "reasoning", tc.want)
 	}
 }

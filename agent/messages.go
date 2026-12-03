@@ -10,6 +10,7 @@ import (
 	"fmt"
 
 	"github.com/MichaelKinsy/PiG/ai"
+	"github.com/MichaelKinsy/PiG/internal/jsstring"
 )
 
 // ConvertToLLM converts AgentMessages to the wire format expected by the AI provider.
@@ -125,8 +126,9 @@ func customMessageContent(content any) (ai.UserContentBlocks, bool) {
 		return ai.UserContentBlocks(content), true
 	}
 	// 剩下的是从 JSON 解出来的 map/[]any 形态：借 UnmarshalJSON 的
-	// user 通道走一遍，还原成块数组。
-	raw, err := json.Marshal(map[string]any{"role": RoleUser, "content": content})
+	// user 通道走一遍，还原成块数组。MarshalKeepingSurrogates 保住
+	// 孤立代理项转义（同 JSON.parse 的 UTF-16 单元语义）。
+	raw, err := jsstring.MarshalKeepingSurrogates(map[string]any{"role": RoleUser, "content": content})
 	if err != nil {
 		return nil, false
 	}
@@ -190,6 +192,7 @@ func (m *AssistantMessage) Observe() *AssistantMessage {
 	out.Deferred = owned.Deferred
 	out.EndTurn = owned.EndTurn
 	out.DurationMs = owned.DurationMs
+	out.FailureResponse = owned.FailureResponse
 	if m.Usage != nil {
 		out.Usage = &owned.Usage
 	}
@@ -269,7 +272,7 @@ func (m *AssistantMessage) LLMMessage() ai.AssistantMessage {
 		ResponseID: m.ResponseID, ProviderThinkingLevel: m.ProviderThinkingLevel, ThinkingLevel: m.ThinkingLevel,
 		Diagnostics: m.Diagnostics,
 		Usage:       usage, StopReason: m.StopReason, Deferred: m.Deferred,
-		ErrorMessage: m.ErrorMessage, ErrorBeforeTimestamp: m.ErrorBeforeTimestamp, RawStopReason: m.RawStopReason,
+		ErrorMessage: m.ErrorMessage, ErrorBeforeTimestamp: m.ErrorBeforeTimestamp, FailureResponse: m.FailureResponse, RawStopReason: m.RawStopReason,
 		EndTurn: m.EndTurn, Timestamp: m.Timestamp, DurationMs: m.DurationMs,
 	}
 }
@@ -315,6 +318,7 @@ func bashExecutionToText(m map[string]any) string {
 	cancelled, _ := m["cancelled"].(bool)
 	truncated, _ := m["truncated"].(bool)
 	fullOutputPath, _ := m["fullOutputPath"].(string)
+	fullOutputError, _ := m["fullOutputError"].(string)
 	excludeFromContext, _ := m["excludeFromContext"].(bool)
 
 	if excludeFromContext {
@@ -332,8 +336,20 @@ func bashExecutionToText(m map[string]any) string {
 	} else if exitCode, ok := m["exitCode"].(float64); ok && exitCode != 0 {
 		text += fmt.Sprintf("\n\nCommand exited with code %d", int(exitCode))
 	}
-	if truncated && fullOutputPath != "" {
-		text += fmt.Sprintf("\n\n[Output truncated. Full output: %s]", fullOutputPath)
+	if truncated {
+		text += "\n\n[" + bashTruncationNote(fullOutputPath, fullOutputError) + "]"
 	}
 	return text
+}
+
+// bashTruncationNote mirrors upstream bashTruncationNote (messages.ts): what a
+// truncated bash execution says about its full output.
+func bashTruncationNote(fullOutputPath, fullOutputError string) string {
+	if fullOutputPath != "" {
+		return "Output truncated. Full output: " + fullOutputPath
+	}
+	if fullOutputError != "" {
+		return "Output truncated. Could not save the full output: " + fullOutputError
+	}
+	return "Output truncated"
 }

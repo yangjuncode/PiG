@@ -1,5 +1,5 @@
-use super::handler_dispatch_tests::Host;
 use super::Extension;
+use super::handler_dispatch_tests::Host;
 use crate::protocol::{Envelope, NotifyMsg, RequestMsg};
 use serde_json::json;
 
@@ -7,22 +7,33 @@ use serde_json::json;
 #[test]
 fn provider_superseded_keeps_the_stream_the_host_still_calls() {
     let mut ext = Extension::new("superseded-probe");
-    ext.register_provider_stream("gone", json!({}), |_, _, _, _| Err("the superseded author's stream ran".into()));
+    ext.register_provider_stream("gone", json!({}), |_, _, _, _| {
+        Err("the superseded author's stream ran".into())
+    });
     let mut host = Host::connect(ext);
     host.send(Envelope {
         msg_type: "notify".into(),
-        notify: Some(NotifyMsg { custom_input: None, method: "provider_superseded".into(), args: Some(json!({"name": "gone"})) }),
+        notify: Some(NotifyMsg {
+            custom_input: None,
+            args_error: None,
+            method: "provider_superseded".into(),
+            args: Some(json!({"name": "gone"})),
+        }),
         ..Default::default()
     });
     host.send(Envelope {
         msg_type: "request".into(),
         id: Some("stream".into()),
         request: Some(RequestMsg {
-            child_session: None, terminal_input: None,
+            child_session: None,
+            terminal_input: None,
             stream: None,
             stream_error: None,
- tool_call_index: None,
- args_raw: None,
+            args_error: None,
+            deep_args: false,
+            tool_call_index: None,
+            signal_aborted: false,
+            args_raw: None,
             method: "provider_stream_simple".into(),
             tool: Some("gone".into()),
             event: None,
@@ -34,7 +45,14 @@ fn provider_superseded_keeps_the_stream_the_host_still_calls() {
         ..Default::default()
     });
     let response = host.read_until("response");
-    let error = response.response.and_then(|response| response.error).map(|error| error.message);
-    assert_eq!(error.as_deref(), Some("the superseded author's stream ran"), "provider_superseded dropped a stream the host still calls");
+    let error = response
+        .response
+        .and_then(|response| response.error)
+        .map(|error| error.message);
+    assert_eq!(
+        error.as_deref(),
+        Some("the superseded author's stream ran"),
+        "provider_superseded dropped a stream the host still calls"
+    );
     host.stop();
 }

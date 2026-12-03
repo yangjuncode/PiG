@@ -20,6 +20,9 @@ type ServeOptions struct {
 	Wasm func() ([]byte, error)
 	// CacheDir holds wazero's on-disk compilation cache; see SandboxOptions.
 	CacheDir string
+	// pig additive (D263).
+	// Interpreter runs the module on wazero's interpreter instead of its compiler; see SandboxOptions.Interpreter.
+	Interpreter bool
 }
 
 // serveBudget is the interrupt budget of one request: what it asks for, capped at what the remote allows.
@@ -132,7 +135,7 @@ func startRemoteServer(ctx context.Context, request RemoteRequest, exchange Remo
 }
 
 func failureMessage(failure *Error) *RemoteMessage {
-	return &RemoteMessage{WorkerToHostMessage: WorkerToHostMessage{Type: MessageFailure}, Failure: failure}
+	return &RemoteMessage{Type: MessageFailure, Failure: failure}
 }
 
 // stopChannel stops the VM once, whichever of the loop and a context that ended gets there first.
@@ -149,7 +152,7 @@ func (s *remoteServer) takeBuffer() []RemoteMessage {
 	batch := s.buffered
 	s.buffered = nil
 	if s.hosted > 0 {
-		batch = []RemoteMessage{{WorkerToHostMessage: WorkerToHostMessage{Type: messageHostedOutput, ID: s.hosted}}}
+		batch = []RemoteMessage{{Type: messageHostedOutput, ID: s.hosted}}
 		s.hosted = 0
 	}
 	s.chars = 0

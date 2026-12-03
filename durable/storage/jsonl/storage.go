@@ -34,6 +34,10 @@ const (
 	formatVersion = 1
 	mainFile      = "main.jsonl"
 	reclaimSuffix = ".reclaim"
+	// upstream: packages/durable/src/storage/jsonl/storage.ts:READ_ONLY_OPEN_ATTEMPTS
+	// readOnlyOpenAttempts bounds the retries of a read-only open that raced a writer's commits; each retry means another
+	// commit landed meanwhile.
+	readOnlyOpenAttempts = 5
 )
 
 type storedTask = durable.TaskRecord[durable.JsonValue, durable.JsonValue, durable.JsonValue]
@@ -49,6 +53,7 @@ type FileSystem interface {
 	FlushFile(ctx context.Context, path string) error
 	RenameFile(ctx context.Context, sourcePath, destinationPath string) error
 	ListDir(ctx context.Context, path string) ([]env.FileInfo, error)
+	FileInfo(ctx context.Context, path string) (env.FileInfo, error)
 	CreateDir(ctx context.Context, path string, options *env.CreateDirOptions) error
 	Remove(ctx context.Context, path string, options *env.RemoveOptions) error
 }
@@ -59,6 +64,10 @@ var _ FileSystem = env.FileSystem(nil)
 type JsonlStorageOptions struct {
 	// Fsync flushes every affected sidecar before appending the main marker. Defaults to false.
 	Fsync bool
+	// ReadOnly opens without writing, for a viewer of a directory another process may be writing: recovery skips torn
+	// final lines and unconfirmed sidecar tails in memory instead of truncating them, reclaims nothing, and creates no
+	// directory. The storage holds the state committed at open and Commit rejects. Defaults to false.
+	ReadOnly bool
 }
 
 // JsonlCorruptionError reports complete persisted data that cannot be recovered.
@@ -101,6 +110,23 @@ func (e *JsonlStoragePoisonedError) Error() string { return e.Message }
 
 // Unwrap returns the cause.
 func (e *JsonlStoragePoisonedError) Unwrap() error { return e.Cause }
+
+// JsonlStorageReadOnlyError is what Commit rejects with on a storage opened with ReadOnly. Nothing was written.
+type JsonlStorageReadOnlyError struct {
+	// Message is the `message` property the constructor sets.
+	Message string
+}
+
+// NewJsonlStorageReadOnlyError is `new JsonlStorageReadOnlyError()`: it sets the fixed message "JSONL storage is open
+// read-only".
+func NewJsonlStorageReadOnlyError() *JsonlStorageReadOnlyError {
+	return &JsonlStorageReadOnlyError{Message: "JSONL storage is open read-only"}
+}
+
+// Name is the `name` property, "JsonlStorageReadOnlyError".
+func (e *JsonlStorageReadOnlyError) Name() string { return "JsonlStorageReadOnlyError" }
+
+func (e *JsonlStorageReadOnlyError) Error() string { return e.Message }
 
 // fileFailure is the upstream `JSONL <action> failed: <message>` wrapper of a file system failure.
 type fileFailure struct {
@@ -268,6 +294,8 @@ type parsedLine[T any] struct {
 type parsedFile[T any] struct {
 	path  string
 	lines []parsedLine[T]
+	// size is the bytes read, a torn final line included; 0 for a missing file.
+	size int64
 }
 
 type encodedCommit struct {
@@ -291,7 +319,10 @@ type JsonlStorage struct {
 	directory string
 	mainPath  string
 	fsync     bool
+	readOnly  bool
 	memory    *storage.MemoryStorage
+	// mainSize is the bytes of main.jsonl recovery read (mainChanged).
+	mainSize int64
 
 	// commitMu serializes commits and owns the sidecar bookkeeping below.
 	commitMu             sync.Mutex
@@ -301,36 +332,51 @@ type JsonlStorage struct {
 	stateMu     sync.Mutex
 	closed      bool
 	poisonError *JsonlStoragePoisonedError
+	// writing is closed once the commit being appended is done; its batches are in memory already (Commit).
+	writing chan struct{}
 }
 
 var _ durable.Storage = (*JsonlStorage)(nil)
 
-// Open opens or creates a JSONL storage directory using the supplied file system and recovers its state.
+// Open opens or creates a JSONL storage directory using the supplied file system and recovers its state. With ReadOnly it
+// opens an existing one without writing; a recovery that fails while main.jsonl changes raced a writer's commit and is
+// retried.
 func Open(ctx context.Context, directory string, fs FileSystem, options JsonlStorageOptions) (*JsonlStorage, error) {
 	absolute, err := fs.AbsolutePath(ctx, directory)
 	if err != nil {
 		return nil, errorFromFile("path resolution", err)
 	}
-	if err := fs.CreateDir(ctx, absolute, &env.CreateDirOptions{Recursive: new(true)}); err != nil {
-		return nil, errorFromFile("directory creation", err)
+	if !options.ReadOnly {
+		if err := fs.CreateDir(ctx, absolute, &env.CreateDirOptions{Recursive: new(true)}); err != nil {
+			return nil, errorFromFile("directory creation", err)
+		}
 	}
 	mainPath, err := fs.JoinPath(ctx, []string{absolute, mainFile})
 	if err != nil {
 		return nil, errorFromFile("path join", err)
 	}
-	jsonl := &JsonlStorage{
-		fs:                   fs,
-		directory:            absolute,
-		mainPath:             mainPath,
-		fsync:                options.Fsync,
-		memory:               storage.NewMemoryStorage(),
-		currentOnlyDocuments: map[durable.DocumentId]bool{},
-		liveTaskSidecars:     map[durable.TaskId]bool{},
+	for attempt := 1; ; attempt++ {
+		jsonl := &JsonlStorage{
+			fs:                   fs,
+			directory:            absolute,
+			mainPath:             mainPath,
+			fsync:                options.Fsync,
+			readOnly:             options.ReadOnly,
+			memory:               storage.NewMemoryStorage(),
+			currentOnlyDocuments: map[durable.DocumentId]bool{},
+			liveTaskSidecars:     map[durable.TaskId]bool{},
+		}
+		err := jsonl.recover(ctx)
+		if err == nil {
+			return jsonl, nil
+		}
+		if !jsonl.readOnly || attempt == readOnlyOpenAttempts {
+			return nil, err
+		}
+		if _, corrupt := errors.AsType[*JsonlCorruptionError](err); !corrupt || !jsonl.mainChanged(ctx) {
+			return nil, err
+		}
 	}
-	if err := jsonl.recover(ctx); err != nil {
-		return nil, err
-	}
-	return jsonl, nil
 }
 
 type resolvedSidecar struct {
@@ -339,55 +385,133 @@ type resolvedSidecar struct {
 	path    string
 }
 
-// Commit publishes every sidecar record, then the main marker, then applies the batch in memory, adopts it, and reclaims
-// sidecars whose content the batch superseded.
-func (jsonl *JsonlStorage) Commit(ctx context.Context, writes []durable.StorageWrite, adopt func(durable.Seq)) (durable.Seq, error) {
+// Commit commits batches with one append per affected file: every batch's sidecar records first, then their markers in
+// one write of main.jsonl. Each batch is checked against the state the earlier ones left, so memory applies each one as
+// it passes, and reads wait until the appends are done; the first batch refused ends the commit. A torn append of the
+// markers recovers a shorter complete prefix; any failure once a batch applied poisons the storage.
+func (jsonl *JsonlStorage) Commit(
+	ctx context.Context, batches [][]durable.StorageWrite, receive func(index int, seq durable.Seq),
+) (durable.CommitResult, error) {
 	jsonl.commitMu.Lock()
 	defer jsonl.commitMu.Unlock()
 	if err := jsonl.assertUsable(); err != nil {
-		return 0, err
+		return durable.CommitResult{}, err
 	}
-	prepared, err := jsonl.memory.PrepareCommit(writes)
+	if jsonl.readOnly {
+		return durable.CommitResult{}, NewJsonlStorageReadOnlyError()
+	}
+	var seqs []durable.Seq
+	var encoded []encodedCommit
+	reclamations := newOrderedFiles()
+	var refused error
+	writing := make(chan struct{})
+	jsonl.stateMu.Lock()
+	jsonl.writing = writing
+	jsonl.stateMu.Unlock()
+	err := func() error {
+		defer func() {
+			jsonl.stateMu.Lock()
+			jsonl.writing = nil
+			jsonl.stateMu.Unlock()
+			close(writing)
+		}()
+		for _, writes := range batches {
+			prepared, err := jsonl.memory.PrepareCommit(writes)
+			if err != nil {
+				refused = err
+				break
+			}
+			resolved := prepared.Writes()
+			commit, err := encodeCommit(prepared.Seq(), resolved)
+			if err != nil {
+				return jsonl.failedCommit(len(seqs), err)
+			}
+			// A sidecar an earlier batch replaces keeps what the later ones append, unless they replace it again.
+			for _, file := range commit.sidecars.names {
+				if replacement, ok := reclamations.get(file); ok {
+					content, _ := commit.sidecars.get(file)
+					reclamations.set(file, replacement+content)
+				}
+			}
+			planned := jsonl.planReclamations(resolved, commit)
+			for _, file := range planned.names {
+				content, _ := planned.get(file)
+				reclamations.set(file, content)
+			}
+			seqs = append(seqs, prepared.Apply())
+			jsonl.adoptSidecarState(resolved)
+			encoded = append(encoded, commit)
+		}
+		if len(encoded) > 0 {
+			if err := jsonl.appendCommits(ctx, encoded); err != nil {
+				return jsonl.failedCommit(len(seqs), err)
+			}
+		}
+		return nil
+	}()
 	if err != nil {
-		return 0, err
+		return durable.CommitResult{}, err
 	}
-	resolved := prepared.Writes()
-	encoded, err := encodeCommit(prepared.Seq(), resolved)
-	if err != nil {
-		return 0, err
+	// The markers are appended: the batches are durable. Reclaiming sidecars comes after the receipts.
+	for index, seq := range seqs {
+		receive(index, seq)
 	}
-	reclamations := jsonl.planReclamations(resolved, encoded)
-	sidecars := make([]resolvedSidecar, 0, len(encoded.sidecars.names))
-	for _, file := range encoded.sidecars.names {
+	jsonl.reclaimSidecars(ctx, reclamations)
+	if refused != nil {
+		return durable.RefusedCommit(len(seqs), refused), nil
+	}
+	return durable.StoredCommit(len(seqs)), nil
+}
+
+// failedCommit is the error of a commit that failed after stored batches applied in memory: memory runs ahead of the
+// file, so the storage is poisoned before the reads waiting on the append go on and none returns what is not stored.
+func (jsonl *JsonlStorage) failedCommit(applied int, err error) error {
+	if applied == 0 {
+		return err
+	}
+	return jsonl.poison(err)
+}
+
+// appendCommits appends the sidecar records of commits, flushed with fsync, then their markers in one write of
+// main.jsonl.
+func (jsonl *JsonlStorage) appendCommits(ctx context.Context, commits []encodedCommit) error {
+	contents := newOrderedFiles()
+	for _, commit := range commits {
+		for _, file := range commit.sidecars.names {
+			content, _ := commit.sidecars.get(file)
+			previous, _ := contents.get(file)
+			contents.set(file, previous+content)
+		}
+	}
+	sidecars := make([]resolvedSidecar, 0, len(contents.names))
+	for _, file := range contents.names {
 		path, err := jsonl.resolveFile(ctx, file)
 		if err != nil {
-			return 0, err
+			return err
 		}
-		content, _ := encoded.sidecars.get(file)
+		content, _ := contents.get(file)
 		sidecars = append(sidecars, resolvedSidecar{file: file, content: content, path: path})
 	}
-
 	for _, sidecar := range sidecars {
 		if err := jsonl.fs.AppendFile(ctx, sidecar.path, sidecar.content); err != nil {
-			return 0, jsonl.poison(errorFromFile("append to "+sidecar.file, err))
+			return jsonl.poison(errorFromFile("append to "+sidecar.file, err))
 		}
 	}
 	if jsonl.fsync {
 		for _, sidecar := range sidecars {
 			if err := jsonl.fs.FlushFile(ctx, sidecar.path); err != nil {
-				return 0, jsonl.poison(errorFromFile("flush of "+sidecar.file, err))
+				return jsonl.poison(errorFromFile("flush of "+sidecar.file, err))
 			}
 		}
 	}
-	if err := jsonl.fs.AppendFile(ctx, jsonl.mainPath, encoded.marker); err != nil {
-		return 0, jsonl.poison(errorFromFile("append to "+mainFile, err))
+	var markers strings.Builder
+	for _, commit := range commits {
+		markers.WriteString(commit.marker)
 	}
-	seq := prepared.Apply()
-	jsonl.adoptSidecarState(resolved)
-	// The marker is appended: the batch is durable. Reclaiming sidecars comes after adoption.
-	adopt(seq)
-	jsonl.reclaimSidecars(ctx, reclamations)
-	return seq, nil
+	if err := jsonl.fs.AppendFile(ctx, jsonl.mainPath, markers.String()); err != nil {
+		return jsonl.poison(errorFromFile("append to "+mainFile, err))
+	}
+	return nil
 }
 
 // MintId returns a fresh candidate from the Session-global numeric ID namespace.
@@ -401,7 +525,7 @@ func (jsonl *JsonlStorage) MintId() (int64, error) {
 
 // Conversation looks up one conversation by exact ID.
 func (jsonl *JsonlStorage) Conversation(ctx context.Context, id durable.ConversationId) (*durable.ConversationRecord, error) {
-	store, err := jsonl.store()
+	store, err := jsonl.readable(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -412,7 +536,7 @@ func (jsonl *JsonlStorage) Conversation(ctx context.Context, id durable.Conversa
 func (jsonl *JsonlStorage) ScanConversations(
 	ctx context.Context, query durable.ConversationQuery, limit int, cursor durable.Cursor,
 ) (durable.Page[durable.ConversationRecord, durable.Cursor], error) {
-	store, err := jsonl.store()
+	store, err := jsonl.readable(ctx)
 	if err != nil {
 		return durable.Page[durable.ConversationRecord, durable.Cursor]{}, err
 	}
@@ -421,7 +545,7 @@ func (jsonl *JsonlStorage) ScanConversations(
 
 // Entry looks up one global entry and the sequence of the commit that persisted it.
 func (jsonl *JsonlStorage) Entry(ctx context.Context, id durable.EntryId) (*durable.EntryAt, error) {
-	store, err := jsonl.store()
+	store, err := jsonl.readable(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -432,7 +556,7 @@ func (jsonl *JsonlStorage) Entry(ctx context.Context, id durable.EntryId) (*dura
 func (jsonl *JsonlStorage) VisibleEntry(
 	ctx context.Context, conversationId durable.ConversationId, id durable.EntryId,
 ) (*durable.EntryAt, error) {
-	store, err := jsonl.store()
+	store, err := jsonl.readable(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -443,7 +567,7 @@ func (jsonl *JsonlStorage) VisibleEntry(
 func (jsonl *JsonlStorage) FindLatestHeadMarker(
 	ctx context.Context, conversationId durable.ConversationId, atOrBeforeEntryId *durable.EntryId,
 ) (*durable.EntryRecord, error) {
-	store, err := jsonl.store()
+	store, err := jsonl.readable(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -454,7 +578,7 @@ func (jsonl *JsonlStorage) FindLatestHeadMarker(
 func (jsonl *JsonlStorage) ScanEntries(
 	ctx context.Context, query durable.EntryQuery, limit int, cursor durable.Cursor,
 ) (durable.Page[durable.EntryRecord, durable.Cursor], error) {
-	store, err := jsonl.store()
+	store, err := jsonl.readable(ctx)
 	if err != nil {
 		return durable.Page[durable.EntryRecord, durable.Cursor]{}, err
 	}
@@ -463,7 +587,7 @@ func (jsonl *JsonlStorage) ScanEntries(
 
 // Task looks up the latest complete record for one task.
 func (jsonl *JsonlStorage) Task(ctx context.Context, id durable.TaskId) (*storedTask, error) {
-	store, err := jsonl.store()
+	store, err := jsonl.readable(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -474,7 +598,7 @@ func (jsonl *JsonlStorage) Task(ctx context.Context, id durable.TaskId) (*stored
 func (jsonl *JsonlStorage) ScanTasks(
 	ctx context.Context, query durable.TaskQuery, limit int, cursor durable.Cursor,
 ) (durable.Page[storedTask, durable.Cursor], error) {
-	store, err := jsonl.store()
+	store, err := jsonl.readable(ctx)
 	if err != nil {
 		return durable.Page[storedTask, durable.Cursor]{}, err
 	}
@@ -483,7 +607,7 @@ func (jsonl *JsonlStorage) ScanTasks(
 
 // Submission looks up the latest complete record for one admitted submission.
 func (jsonl *JsonlStorage) Submission(ctx context.Context, id durable.SubmissionId) (*durable.SubmissionRecord, error) {
-	store, err := jsonl.store()
+	store, err := jsonl.readable(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -494,7 +618,7 @@ func (jsonl *JsonlStorage) Submission(ctx context.Context, id durable.Submission
 func (jsonl *JsonlStorage) ScanSubmissions(
 	ctx context.Context, query durable.SubmissionQuery, limit int, cursor durable.Cursor,
 ) (durable.Page[durable.SubmissionRecord, durable.Cursor], error) {
-	store, err := jsonl.store()
+	store, err := jsonl.readable(ctx)
 	if err != nil {
 		return durable.Page[durable.SubmissionRecord, durable.Cursor]{}, err
 	}
@@ -505,7 +629,7 @@ func (jsonl *JsonlStorage) ScanSubmissions(
 func (jsonl *JsonlStorage) SubmissionByRequest(
 	ctx context.Context, conversationId durable.ConversationId, requestId string,
 ) (*durable.SubmissionRecord, error) {
-	store, err := jsonl.store()
+	store, err := jsonl.readable(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -516,7 +640,7 @@ func (jsonl *JsonlStorage) SubmissionByRequest(
 func (jsonl *JsonlStorage) FindDocument(
 	ctx context.Context, address durable.DocumentAddress, at durable.DocumentPoint,
 ) (*durable.DocumentRecord, error) {
-	store, err := jsonl.store()
+	store, err := jsonl.readable(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -527,7 +651,7 @@ func (jsonl *JsonlStorage) FindDocument(
 func (jsonl *JsonlStorage) Document(
 	ctx context.Context, id durable.DocumentId, at durable.DocumentPoint,
 ) (*durable.StoredDocument, error) {
-	store, err := jsonl.store()
+	store, err := jsonl.readable(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -538,15 +662,18 @@ func (jsonl *JsonlStorage) Document(
 func (jsonl *JsonlStorage) ScanDocuments(
 	ctx context.Context, query durable.DocumentQuery, limit int, cursor durable.Cursor,
 ) (durable.Page[durable.DocumentRecord, durable.Cursor], error) {
-	store, err := jsonl.store()
+	store, err := jsonl.readable(ctx)
 	if err != nil {
 		return durable.Page[durable.DocumentRecord, durable.Cursor]{}, err
 	}
 	return store.ScanDocuments(ctx, query, limit, cursor)
 }
 
-// Close releases the storage; later operations fail. Repeated calls do nothing.
+// Close releases the storage; later operations fail. Repeated calls do nothing. It waits for a commit in progress, so
+// a commit never meets the closed memory between its batches.
 func (jsonl *JsonlStorage) Close(ctx context.Context) error {
+	jsonl.commitMu.Lock()
+	defer jsonl.commitMu.Unlock()
 	jsonl.stateMu.Lock()
 	if jsonl.closed {
 		jsonl.stateMu.Unlock()
@@ -744,12 +871,16 @@ func (jsonl *JsonlStorage) replaceSidecar(ctx context.Context, file, content str
 	_ = jsonl.fs.RenameFile(ctx, temporaryPath, path)
 }
 
+// recover loads the confirmed state. A writable open also repairs the files: it truncates torn lines and unconfirmed
+// sidecar tails, removes leftover reclaim files, and reclaims sidecar records later commits made unnecessary. A read-only
+// open skips the same records in memory only.
 func (jsonl *JsonlStorage) recover(ctx context.Context) error {
 	fs := jsonl.fs
-	main, err := readLines(ctx, fs, jsonl.mainPath, mainFile, parseMainMarker)
+	main, err := readLines(ctx, fs, jsonl.readOnly, jsonl.mainPath, mainFile, parseMainMarker)
 	if err != nil {
 		return err
 	}
+	jsonl.mainSize = main.size
 	var previousSeq int64
 	for _, marker := range main.lines {
 		if marker.value.seq <= previousSeq {
@@ -763,7 +894,7 @@ func (jsonl *JsonlStorage) recover(ctx context.Context) error {
 		return errorFromFile("directory listing", err)
 	}
 	for _, info := range listed {
-		if info.Kind == env.FileKindFile && reclaimFilePattern.MatchString(info.Name) {
+		if !jsonl.readOnly && info.Kind == env.FileKindFile && reclaimFilePattern.MatchString(info.Name) {
 			_ = fs.Remove(ctx, info.Path, &env.RemoveOptions{Force: true})
 		}
 	}
@@ -781,7 +912,7 @@ func (jsonl *JsonlStorage) recover(ctx context.Context) error {
 		if err != nil {
 			return errorFromFile("path join", err)
 		}
-		parsed, err := readLines(ctx, fs, path, file, func(text []byte, line int) (sidecarRecord, error) {
+		parsed, err := readLines(ctx, fs, jsonl.readOnly, path, file, func(text []byte, line int) (sidecarRecord, error) {
 			return parseSidecarRecord(text, file, line)
 		})
 		if err != nil {
@@ -937,7 +1068,7 @@ func (jsonl *JsonlStorage) recover(ctx context.Context) error {
 				unconfirmedAt = line.start
 			}
 		}
-		if unconfirmedAt >= 0 {
+		if unconfirmedAt >= 0 && !jsonl.readOnly {
 			if err := fs.TruncateFile(ctx, parsed.path, unconfirmedAt); err != nil {
 				return errorFromFile("tail truncation of "+file, err)
 			}
@@ -978,7 +1109,9 @@ func (jsonl *JsonlStorage) recover(ctx context.Context) error {
 			reclamations.set(file, content.String())
 		}
 	}
-	jsonl.reclaimSidecars(ctx, reclamations)
+	if !jsonl.readOnly {
+		jsonl.reclaimSidecars(ctx, reclamations)
+	}
 
 	for id := range currentOnlyDocuments {
 		jsonl.currentOnlyDocuments[id] = true
@@ -1012,10 +1145,10 @@ func confirmRecord(
 
 var utf8BOM = []byte{0xEF, 0xBB, 0xBF}
 
-// readLines parses every complete line of a file. A torn final line is truncated away first; a missing file has no
-// lines.
+// readLines parses every complete line of a file; a missing file has no lines. A torn final line is truncated away first,
+// or only skipped when readOnly. size is the bytes read, a torn final line included (storage.ts readLines).
 func readLines[T any](
-	ctx context.Context, fs FileSystem, path, name string, parse func(text []byte, line int) (T, error),
+	ctx context.Context, fs FileSystem, readOnly bool, path, name string, parse func(text []byte, line int) (T, error),
 ) (parsedFile[T], error) {
 	content, err := fs.ReadBinaryFile(ctx, path)
 	if err != nil {
@@ -1027,8 +1160,10 @@ func readLines[T any](
 	completeSize := len(content)
 	if completeSize > 0 && content[completeSize-1] != '\n' {
 		completeSize = bytes.LastIndexByte(content, '\n') + 1
-		if err := fs.TruncateFile(ctx, path, int64(completeSize)); err != nil {
-			return parsedFile[T]{}, errorFromFile("torn-line truncation of "+name, err)
+		if !readOnly {
+			if err := fs.TruncateFile(ctx, path, int64(completeSize)); err != nil {
+				return parsedFile[T]{}, errorFromFile("torn-line truncation of "+name, err)
+			}
 		}
 	}
 	var lines []parsedLine[T]
@@ -1051,7 +1186,15 @@ func readLines[T any](
 		start = end + 1
 		lineNumber++
 	}
-	return parsedFile[T]{path: path, lines: lines}, nil
+	return parsedFile[T]{path: path, lines: lines, size: int64(len(content))}, nil
+}
+
+// mainChanged reports whether main.jsonl changed size since recovery read it. A writer reclaims a sidecar only after
+// appending the marker that allows it, so sidecars read while main.jsonl stayed the same match its markers; a recovery
+// that failed while it changed may have read a sidecar a newer commit reclaimed (storage.ts mainChanged).
+func (jsonl *JsonlStorage) mainChanged(ctx context.Context) bool {
+	info, err := jsonl.fs.FileInfo(ctx, jsonl.mainPath)
+	return err == nil && info.Size != jsonl.mainSize
 }
 
 func parseJSON(text []byte, description string) (any, error) {
@@ -1281,6 +1424,23 @@ func (jsonl *JsonlStorage) resolveFile(ctx context.Context, file string) (string
 		return "", errorFromFile("path join", err)
 	}
 	return path, nil
+}
+
+// readable is the state to read once no commit is being appended: memory runs ahead of the file while one is.
+func (jsonl *JsonlStorage) readable(ctx context.Context) (*storage.MemoryStorage, error) {
+	for {
+		jsonl.stateMu.Lock()
+		writing := jsonl.writing
+		jsonl.stateMu.Unlock()
+		if writing == nil {
+			return jsonl.store()
+		}
+		select {
+		case <-writing:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 }
 
 func (jsonl *JsonlStorage) store() (*storage.MemoryStorage, error) {

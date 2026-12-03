@@ -142,7 +142,7 @@ func (inst *viewInstance) remember(n *ViewNode) {
 }
 
 func (b *viewBuilder) userMessage(n *ViewNode, out *frontend.ViewNode) tui.Component {
-	block := tui.NewUserMessageComponent(n.Text, nil, intOr(n.OutputPad, 1), nil)
+	block := tui.NewUserMessageComponent(n.Text, nil, intOr(n.OutputPad, 1), nil, "", "")
 	out.Text = n.Text
 	b.f.conversations = append(b.f.conversations, &viewConversation{component: block, node: out})
 	return block
@@ -151,7 +151,7 @@ func (b *viewBuilder) userMessage(n *ViewNode, out *frontend.ViewNode) tui.Compo
 func (b *viewBuilder) assistantMessage(n *ViewNode, out *frontend.ViewNode) tui.Component {
 	inst, fresh := b.conversationInstance(n, nil, nil)
 	if fresh {
-		inst.assistant = tui.NewAssistantMessageComponent(nil, n.HideThinkingBlock, nil, "", nil, nil)
+		inst.assistant = tui.NewAssistantMessageComponent(nil, n.HideThinkingBlock, nil, "", nil, nil, "", "")
 	}
 	block, sent := inst.assistant, inst.sent
 	if !fresh && sent.HideThinkingBlock != n.HideThinkingBlock {
@@ -351,7 +351,7 @@ func (b *viewBuilder) bashExecution(n *ViewNode, out *frontend.ViewNode) tui.Com
 		if c.Truncated {
 			truncation = &tui.TruncationResult{Truncated: true}
 		}
-		block.SetComplete(c.ExitCode, c.Cancelled, truncation, c.FullOutputPath)
+		block.SetCompleteWithError(c.ExitCode, c.Cancelled, truncation, c.FullOutputPath, c.FullOutputError)
 	}
 	if loader := block.Loader(); loader != nil {
 		if n.Frame != nil && len(loader.Frames) > 0 && (fresh || sent.Frame == nil || *sent.Frame != *n.Frame) {
@@ -365,7 +365,7 @@ func (b *viewBuilder) bashExecution(n *ViewNode, out *frontend.ViewNode) tui.Com
 }
 
 func equalBashComplete(a, b ViewBashComplete) bool {
-	return equalIntPtr(a.ExitCode, b.ExitCode) && a.Cancelled == b.Cancelled && a.Truncated == b.Truncated && a.FullOutputPath == b.FullOutputPath
+	return equalIntPtr(a.ExitCode, b.ExitCode) && a.Cancelled == b.Cancelled && a.Truncated == b.Truncated && a.FullOutputPath == b.FullOutputPath && a.FullOutputError == b.FullOutputError
 }
 
 func equalIntPtr(a, b *int) bool {

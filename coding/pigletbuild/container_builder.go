@@ -13,13 +13,13 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/MichaelKinsy/PiG/internal/lazyregexp"
 	"github.com/MichaelKinsy/PiG/internal/linkerexec"
+	"github.com/MichaelKinsy/PiG/internal/sortx"
 
 	"go.yaml.in/yaml/v3"
 
@@ -80,7 +80,7 @@ func (b containerBuilder) Probe(ctx context.Context, request BuilderRequest) Bui
 		if _, ok := b.bootstrap.release(); !ok {
 			result.Code = "source-unavailable"
 			result.Message = "this PiG build is not a tagged release that the container can install"
-			result.Remedy = "build with --builder native from a Pig checkout, or configure a container builder whose image contains Pig"
+			result.Remedy = "build with --builder native from a PiG checkout, or configure a container builder whose image contains PiG"
 			return result
 		}
 	}
@@ -106,7 +106,7 @@ func (b containerBuilder) Probe(ctx context.Context, request BuilderRequest) Bui
 	if err != nil {
 		result.Code = "image-unavailable"
 		result.Message = fmt.Sprintf("digest-pinned builder image %s is not present locally", b.config.Image)
-		result.Remedy = fmt.Sprintf("authenticate with %s outside Pig if required, then run `%s pull %s`", imageRegistry(b.config.Image), engine, b.config.Image)
+		result.Remedy = fmt.Sprintf("authenticate with %s outside PiG if required, then run `%s pull %s`", imageRegistry(b.config.Image), engine, b.config.Image)
 		return result
 	}
 	metadata := strings.Fields(string(imageMetadata))
@@ -420,7 +420,11 @@ func localizeContainerPiglet(p *piglet.Piglet) ([]byte, []containerPigletMount, 
 		return nil, nil, fmt.Errorf("slots.frontend requires the native builder; the container builder cannot fuse a frontend member")
 	}
 	localized := piglet.Clone(p)
+	// The in-container build bakes this Piglet; it keeps build.closed (D202) so the Binary declares what the source did.
 	localized.Build = nil
+	if p.Build != nil && p.Build.Closed {
+		localized.Build = &piglet.BuildSpec{Closed: true}
+	}
 	localized.Packages = nil
 	mountSet := make(map[string]string)
 	var err error
@@ -522,7 +526,7 @@ func localizeContainerPiglet(p *piglet.Piglet) ([]byte, []containerPigletMount, 
 	for target, source := range mountSet {
 		mounts = append(mounts, containerPigletMount{Source: source, Target: target})
 	}
-	slices.SortFunc(mounts, func(a, b containerPigletMount) int {
+	sortx.Func(mounts, func(a, b containerPigletMount) int {
 		return strings.Compare(a.Target, b.Target)
 	})
 	localizedData, err := yaml.Marshal(localized)

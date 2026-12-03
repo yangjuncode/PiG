@@ -14,11 +14,12 @@ func (m *Model) CostRates() ModelCost {
 	}
 	c := m.Capabilities
 	return ModelCost{
-		Input:      c.InputCostPer1M,
-		Output:     c.OutputCostPer1M,
-		CacheRead:  c.CacheReadCostPer1M,
-		CacheWrite: c.CacheWriteCostPer1M,
-		Tiers:      c.CostTiers,
+		Input:       c.InputCostPer1M,
+		Output:      c.OutputCostPer1M,
+		CacheRead:   c.CacheReadCostPer1M,
+		CacheWrite:  c.CacheWriteCostPer1M,
+		ImageOutput: c.ImageOutputCostPer1M,
+		Tiers:       c.CostTiers,
 	}
 }
 
@@ -58,8 +59,19 @@ func calculateUsageCost(rates ModelCost, usage *Usage) UsageCost {
 		longWrite = *usage.CacheWrite1h
 	}
 	shortWrite := usage.CacheWrite - longWrite
+	// Image models price image tokens at imageOutput and the rest of output at output. Without the
+	// provider's split, all output counts as image tokens: the image price never undercharges.
+	imageTokens := 0
+	imageRate := 0.0
+	if rates.ImageOutput != nil {
+		imageRate = *rates.ImageOutput
+		imageTokens = usage.Output
+		if usage.ImageOutput != nil && *usage.ImageOutput < imageTokens {
+			imageTokens = *usage.ImageOutput
+		}
+	}
 	usage.Cost.Input = float64((input / 1000000) * float64(usage.Input))
-	usage.Cost.Output = float64((output / 1000000) * float64(usage.Output))
+	usage.Cost.Output = (float64(output*float64(usage.Output-imageTokens)) + float64(imageRate*float64(imageTokens))) / 1000000
 	usage.Cost.CacheRead = float64((cacheRead / 1000000) * float64(usage.CacheRead))
 	usage.Cost.CacheWrite = (float64(cacheWrite*float64(shortWrite)) + float64(input*2*float64(longWrite))) / 1000000
 	usage.Cost.Total = usage.Cost.Input + usage.Cost.Output + usage.Cost.CacheRead + usage.Cost.CacheWrite
@@ -87,6 +99,18 @@ func GetSupportedThinkingLevels(m *Model) []ModelThinkingLevel {
 	})
 }
 
+// NextThinkingLevel is the level the thinking shortcut moves to from current, and false when the model does not reason (agent-session.ts
+// cycleThinkingLevel: supportsThinking is model.reasoning, the next level is levels[(indexOf(current)+1) % levels.length]). A current level the model
+// does not list (off on a model whose thinkingLevelMap has off: null) has index -1, so the next level is the model's lowest. The Session's cycle and the
+// interactive shortcut both call it.
+func NextThinkingLevel(m *Model, current ModelThinkingLevel) (ModelThinkingLevel, bool) {
+	if m == nil || !m.ProviderMeta.Reasoning && m.Capabilities.MaxThinking == "" {
+		return "", false
+	}
+	levels := GetSupportedThinkingLevels(m)
+	return levels[(slices.Index(levels, current)+1)%len(levels)], true
+}
+
 // thinkingLevelUnsupported reports whether levelMap removes level from a reasoning model's supported levels.
 func thinkingLevelUnsupported(levelMap ThinkingLevelMap, level ModelThinkingLevel) bool {
 	mapped, ok := levelMap[level]
@@ -99,13 +123,22 @@ func thinkingLevelUnsupported(levelMap ThinkingLevelMap, level ModelThinkingLeve
 	return false
 }
 
+// thinkingLevelSupported reports whether level is one of GetSupportedThinkingLevels(m), without building the list: it is asked for every agent run
+// end of a coding Session, and the list is a fresh slice for each caller.
+func thinkingLevelSupported(m *Model, level ModelThinkingLevel) bool {
+	if m == nil || !m.ProviderMeta.Reasoning && m.Capabilities.MaxThinking == "" {
+		return level == ThinkingOff
+	}
+	return slices.Contains(extendedThinkingLevels, level) && !thinkingLevelUnsupported(m.ThinkingLevelMap, level)
+}
+
 // ClampThinkingLevel clamps level to the nearest supported thinking level.
 // Mirrors upstream models.ts:clampThinkingLevel.
 func ClampThinkingLevel(m *Model, level ModelThinkingLevel) ModelThinkingLevel {
-	available := GetSupportedThinkingLevels(m)
-	if slices.Contains(available, level) {
+	if thinkingLevelSupported(m, level) {
 		return level
 	}
+	available := GetSupportedThinkingLevels(m)
 	requestedIndex := slices.Index(extendedThinkingLevels, level)
 	if requestedIndex == -1 {
 		if len(available) == 0 {

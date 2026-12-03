@@ -41,6 +41,8 @@ type Settings struct {
 	Queue         inbox.QueueModes
 	// AfterFailedRun is settings.afterFailedRun: "keep", "continue" or "withdraw".
 	AfterFailedRun string
+	// RestartLimit is settings.restartLimit: how many times in a row a task may be cut off before it ends instead of running again.
+	RestartLimit float64
 }
 
 // Tool is a registered tool of the resolved agent: its transcript declaration, execution mode, replay policy and output limits.
@@ -108,6 +110,13 @@ type Agent struct {
 	Callable []Tool
 	// Instructions and Cwd are the agent's optional base instructions and working directory (the render input).
 	Instructions, Cwd string
+	// MaxTurns is the tool rounds one run takes at most (AgentState.maxTurns); 0: no limit (the stored value is an integer 1 or more).
+	MaxTurns int
+	// Compaction is the conversation's compaction settings (AgentState.compaction); nil without any.
+	Compaction *AgentCompaction
+	// CompactionStore is the value Compaction points to when the host that resolved the agent sets it: the settings live in the agent's
+	// own allocation, so a conversation's compaction settings cost the step no allocation of their own.
+	CompactionStore AgentCompaction
 	// HookHandlers are the hook handler tables of the selected extensions in extension order: hook name to handler index
 	// (agent.ts agentHooks).
 	HookHandlers []map[string]int
@@ -134,6 +143,17 @@ type StreamRequest struct {
 	Replaced     []*jv.Object
 	// Options are the request options without the signal: the pinned stream options, the provider session ID and the reasoning level.
 	Options *jv.Object
+	// Span is the host's handle of the span of the phase making the request: its Context.telemetry.
+	Span uint32
+	// PayloadHook runs generation.ts providerPayload: the beforeProviderRequest chain over one provider request body, each time the
+	// provider builds one. A request without it, as a compaction request, sets no onPayload.
+	PayloadHook PayloadHook
+}
+
+// PayloadHook is the beforeProviderRequest chain of a request. then receives the body to send; sent is false when the chain's
+// last result had no payload (the provider then keeps its own body); err is the abort that ended the chain.
+type PayloadHook interface {
+	BeforeProviderRequest(payload any, then func(payload any, sent bool, err error))
 }
 
 // CompleteRequest is a non-streaming model request (completeSimple): the compaction summarizer.
@@ -143,10 +163,12 @@ type CompleteRequest struct {
 	Context, Options *jv.Object
 }
 
-// KeptRange is the head marker entry (0: none) and newest entry of a kept context range; Ok is false when none is kept.
+// KeptRange is the bounds of a kept context range: the head marker entry (0: none), the entry its context starts from (0: the
+// first), the newest entry, and whether the range is kept current as commits append (session.ContextRange); Ok is false when none
+// is kept.
 type KeptRange struct {
-	Head, Tail ID
-	Ok         bool
+	Head, From, Tail ID
+	Current, Ok      bool
 }
 
 // Host is what the built-in tasks need of the surrounding Harness: the clock, settings, agent and model resolution,
@@ -214,6 +236,9 @@ type Host struct {
 	SnapshotLoaded func(def *session.DocDef, conversation ID) bool
 	// Entry reads one committed entry record, or nil.
 	Entry func(id ID) (*jv.Object, error)
+	// KeptEntry is the entry of the conversation that its kept context range holds, which is committed and visible from the
+	// conversation: runtime.entry answers it from the range, without a Storage read or a line job. nil when the range does not hold it.
+	KeptEntry func(conversation, id ID) *jv.Object
 	// AddTools adds tools to the agent's loadout in this commit (agent.ts addTools), for a tool result's addTools control.
 	AddTools func(tx *session.Tx, conversation ID, added []any) error
 	// After arms a volatile timer; the returned function cancels it.
@@ -236,25 +261,46 @@ type ResultFault struct{ Text string }
 
 func (e *ResultFault) Error() string { return e.Text }
 
-// CompactionFor is compaction.ts compactionPolicy: the model's modelOverrides entry over the Harness-wide policy, field by
-// field.
-func (s Settings) CompactionFor(model ModelRef) history.Policy {
+// AgentCompaction is a conversation's CompactionSettings: its own fields and its modelOverrides, keyed by exact "provider/modelId".
+type AgentCompaction struct {
+	Own       history.PolicyOverride
+	Overrides map[string]history.PolicyOverride
+}
+
+// CompactionFor is compaction.ts compactionPolicy, field by field: the conversation's modelOverrides entry for the model, the
+// Harness's, the conversation's own fields, then the Harness-wide policy. The conversation's own enabled: false also beats the
+// Harness's model override.
+func (s Settings) CompactionFor(model ModelRef, conversation *AgentCompaction) history.Policy {
+	key := model.Provider + "/" + model.ModelID
+	var layers [3]history.PolicyOverride
+	if conversation != nil {
+		layers[0], layers[2] = conversation.Overrides[key], conversation.Own
+	}
+	layers[1] = s.CompactionOverrides[key]
 	policy := s.Compaction
-	override, ok := s.CompactionOverrides[model.Provider+"/"+model.ModelID]
-	if !ok {
-		return policy
+	number := func(pick func(history.PolicyOverride) *float64, harness float64) float64 {
+		for _, layer := range layers {
+			if v := pick(layer); v != nil {
+				return *v
+			}
+		}
+		return harness
 	}
-	if override.Enabled != nil {
-		policy.Enabled = *override.Enabled
-	}
-	if override.ReserveTokens != nil {
-		policy.ReserveTokens = *override.ReserveTokens
-	}
-	if override.KeepRecentTokens != nil {
-		policy.KeepRecentTokens = *override.KeepRecentTokens
-	}
-	if override.BackgroundTokens != nil {
-		policy.BackgroundTokens = *override.BackgroundTokens
+	policy.ReserveTokens = number(func(l history.PolicyOverride) *float64 { return l.ReserveTokens }, policy.ReserveTokens)
+	policy.KeepRecentTokens = number(func(l history.PolicyOverride) *float64 { return l.KeepRecentTokens }, policy.KeepRecentTokens)
+	policy.BackgroundTokens = number(func(l history.PolicyOverride) *float64 { return l.BackgroundTokens }, policy.BackgroundTokens)
+	switch {
+	case layers[0].Enabled != nil:
+		policy.Enabled = *layers[0].Enabled
+	case layers[2].Enabled != nil && !*layers[2].Enabled:
+		policy.Enabled = false
+	default:
+		for _, layer := range layers {
+			if layer.Enabled != nil {
+				policy.Enabled = *layer.Enabled
+				break
+			}
+		}
 	}
 	return policy
 }

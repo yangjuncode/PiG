@@ -1,4 +1,5 @@
-// Ports importFromJsonl from packages/coding-agent/src/core/agent-session-runtime.ts.
+// Ports packages/coding-agent/src/core/agent-session-runtime.ts importFromJsonl.
+
 package coding
 
 import (
@@ -14,7 +15,7 @@ import (
 	"github.com/MichaelKinsy/PiG/coding/extension"
 	icodingagent "github.com/MichaelKinsy/PiG/internal/codingagent"
 	"github.com/MichaelKinsy/PiG/internal/nodeerrno"
-	"github.com/MichaelKinsy/PiG/internal/nodepath"
+	"github.com/MichaelKinsy/PiG/internal/resolvepath"
 )
 
 // ImportFromJsonl copies the session file at inputPath into the session
@@ -63,6 +64,10 @@ func (s *Session) ImportFromJsonl(ctx context.Context, inputPath, cwdOverride st
 		return extension.CancelledResult{}, err
 	}
 	if err := icodingagent.AssertSessionCwdExists(next, s.services.CWD()); err != nil {
+		// The import did not happen; drop the copy so a retry with a cwd override or a fork leaves no stray file (Pi #11060).
+		if !sourceAlreadyStored {
+			_ = os.Remove(destinationPath)
+		}
 		return extension.CancelledResult{}, err
 	}
 	return s.finishExtensionReplacement(ctx, next, "resume")
@@ -74,7 +79,7 @@ func (s *Session) ImportFromJsonl(ctx context.Context, inputPath, cwdOverride st
 // until the name is free.
 func importDestination(sessionDir, resolvedPath string) (destinationPath string, sourceAlreadyStored bool) {
 	destinationPath = filepath.Join(sessionDir, filepath.Base(resolvedPath))
-	if resolved, err := nodepath.Resolve(destinationPath); err == nil && resolved == resolvedPath {
+	if resolvepath.PathsEqual(destinationPath, resolvedPath) {
 		return destinationPath, true
 	}
 	base := filepath.Base(destinationPath)

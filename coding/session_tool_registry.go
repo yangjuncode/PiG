@@ -34,7 +34,18 @@ type sessionBoundTool struct {
 //
 // upstream: agent-session.ts:1551-1557 (declared = { ...tool, description })
 func (tool *sessionBoundTool) Schema() ai.ToolSchema {
-	schema := tool.AgentTool.Schema()
+	return tool.withDescription(tool.AgentTool.Schema())
+}
+
+// BorrowedSchema is Schema with the wrapped tool's parameters shared where it can share them; see agent.schemaBorrower.
+func (tool *sessionBoundTool) BorrowedSchema() ai.ToolSchema {
+	if borrower, ok := tool.AgentTool.(interface{ BorrowedSchema() ai.ToolSchema }); ok {
+		return tool.withDescription(borrower.BorrowedSchema())
+	}
+	return tool.Schema()
+}
+
+func (tool *sessionBoundTool) withDescription(schema ai.ToolSchema) ai.ToolSchema {
 	if tool.description != nil {
 		schema.Description = *tool.description
 	}
@@ -111,6 +122,20 @@ func (tool *sessionBoundTool) PrepareArguments(args json.RawMessage) (json.RawMe
 	return args, nil
 }
 
+func (tool *sessionBoundTool) LenientValidation() bool {
+	if lenient, ok := tool.AgentTool.(agent.LenientArgumentValidator); ok {
+		return lenient.LenientValidation()
+	}
+	return false
+}
+
+func (tool *sessionBoundTool) IntentField() string {
+	if provider, ok := tool.AgentTool.(agent.IntentFieldProvider); ok {
+		return provider.IntentField()
+	}
+	return ""
+}
+
 func (tool *sessionBoundTool) ReserveMutationOrder(args json.RawMessage) (*agent.MutationTicket, bool) {
 	if ordered, ok := tool.AgentTool.(agent.QueueOrderable); ok {
 		return ordered.ReserveMutationOrder(args)
@@ -159,8 +184,10 @@ type sessionToolRegistry struct {
 	// wrapped holds the tool of each registered extension tool by name, so a refresh builds a tool, which decodes the definition's schema, only for a registration it has not wrapped.
 	wrapped           map[string]wrappedTool
 	allowed, excluded map[string]struct{}
-	// filter is the compiled `--tools` and `--exclude-tools` entries, names or `*` patterns.
-	filter         extension.ToolFilter
+	// filter is the compiled `--tools` and `--exclude-tools` entries, names or `*` patterns, intersected with scope.
+	filter extension.ToolFilter
+	// scope is the Piglet tool scope (SessionOptions.ToolScope); nil places no restriction.
+	scope          *extension.ToolScope
 	skipExtensions bool
 	// usesDefaultTools reports that the initial tools come from the defaultTools setting, so a reload activates tools newly added to it.
 	// upstream: agent-session.ts:263-267 (usesDefaultTools), sdk.ts:448
@@ -207,6 +234,12 @@ func toolDefinition(tool agent.AgentTool) (extension.ToolDefinition, error) {
 	if preparer, ok := tool.(agent.ArgumentPreparer); ok {
 		definition.PrepareArguments = preparer.PrepareArguments
 	}
+	if lenient, ok := tool.(agent.LenientArgumentValidator); ok {
+		definition.LenientValidation = lenient.LenientValidation()
+	}
+	if provider, ok := tool.(agent.IntentFieldProvider); ok {
+		definition.IntentField = provider.IntentField()
+	}
 	// upstream: tool-definition-wrapper.ts:52 (createToolDefinitionFromAgentTool copies outputSchema)
 	// upstream: bash.ts:262 (outputSchema: bashOutputSchema); codemode resolves a nested call of such a tool to its structuredContent, also for a returned isError (codemode/execute.ts:201-209).
 	if provider, ok := tool.(agent.OutputSchemaProvider); ok {
@@ -216,7 +249,7 @@ func toolDefinition(tool agent.AgentTool) (extension.ToolDefinition, error) {
 }
 
 func createSessionToolRegistry(services *AgentSessionServices, opts SessionOptions) (sessionToolRegistry, []agent.AgentTool, error) {
-	registry := sessionToolRegistry{allowed: maps.Clone(opts.AllowedTools), excluded: maps.Clone(opts.ExcludedTools), skipExtensions: opts.skipExtensionTools,
+	registry := sessionToolRegistry{allowed: maps.Clone(opts.AllowedTools), excluded: maps.Clone(opts.ExcludedTools), scope: opts.ToolScope, skipExtensions: opts.skipExtensionTools,
 		usesDefaultTools: usesDefaultTools(opts), defaultToolModifiers: slices.Clone(opts.DefaultToolModifiers)}
 	if opts.toolRegistry != nil {
 		// Clone 路径：复用源会话的注册表，深拷贝各列表防共享修改。
@@ -228,7 +261,10 @@ func createSessionToolRegistry(services *AgentSessionServices, opts SessionOptio
 		registry.wrapped = maps.Clone(registry.wrapped)
 		registry.allowed = maps.Clone(registry.allowed)
 		registry.excluded = maps.Clone(registry.excluded)
-		registry.filter = extension.NewToolFilter(registry.allowed, registry.excluded)
+		registry.filter = registry.compileFilter()
+		if opts.InitialActiveToolNames != nil {
+			return registry, registry.selectTools(opts.InitialActiveToolNames), nil
+		}
 		return registry, registry.tools(), nil
 	}
 	// upstream: sdk.ts:280-281; the tools option that changes the default selection is DefaultToolModifiers here.
@@ -261,7 +297,7 @@ func createSessionToolRegistry(services *AgentSessionServices, opts SessionOptio
 			registry.allowed[name] = struct{}{}
 		}
 	}
-	registry.filter = extension.NewToolFilter(registry.allowed, registry.excluded)
+	registry.filter = registry.compileFilter()
 	var activeNames []string
 	if !opts.SkipBuiltinTools {
 		var baseTools []agent.AgentTool
@@ -306,6 +342,7 @@ func createSessionToolRegistry(services *AgentSessionServices, opts SessionOptio
 			activeNames = icodingagent.ApplyToolModifiers(services.SettingsManager().ResolvedDefaultTools(), opts.DefaultToolModifiers)
 		}
 	}
+	var customActiveNames []string
 	for _, tool := range opts.Tools {
 		definition, err := toolDefinition(tool)
 		if err != nil {
@@ -316,7 +353,7 @@ func createSessionToolRegistry(services *AgentSessionServices, opts SessionOptio
 			definition.PromptGuidelines = nil
 		}
 		registry.custom = append(registry.custom, sessionToolEntry{tool: tool, registration: extension.RegisteredTool{Definition: definition, SourceInfo: syntheticToolSource(tool.Name(), "sdk")}})
-		activeNames = append(activeNames, tool.Name())
+		customActiveNames = append(customActiveNames, tool.Name())
 	}
 	for _, definition := range opts.CustomTools {
 		registration := extension.RegisteredTool{Definition: definition, SourceInfo: syntheticToolSource(definition.Name, "sdk")}
@@ -325,11 +362,12 @@ func createSessionToolRegistry(services *AgentSessionServices, opts SessionOptio
 			return registry, nil, err
 		}
 		registry.custom = append(registry.custom, sessionToolEntry{tool: tool, registration: registration})
-		activeNames = append(activeNames, definition.Name)
+		customActiveNames = append(customActiveNames, definition.Name)
 	}
 	if err := registry.refresh(opts.Runner); err != nil {
 		return registry, nil, err
 	}
+	// upstream: agent-session.ts:3660-3666, 3702, 3733-3736: extension-registered tools precede caller custom tools.
 	if opts.Runner != nil && !registry.skipExtensions {
 		for _, tool := range opts.Runner.Tools() {
 			if ExtensionToolStartsActive(tool.Definition, registry.allowed) {
@@ -337,7 +375,23 @@ func createSessionToolRegistry(services *AgentSessionServices, opts SessionOptio
 			}
 		}
 	}
+	activeNames = append(activeNames, customActiveNames...)
 	return registry, registry.selectTools(activeNames), nil
+}
+
+// compileFilter compiles `--tools` and `--exclude-tools` with the Piglet tool scope.
+func (r *sessionToolRegistry) compileFilter() extension.ToolFilter {
+	return extension.NewToolFilter(r.allowed, r.excluded).WithScope(r.scope)
+}
+
+// scopeInfo is the part of a tool's info the registry scope reads.
+func scopeInfo(entry sessionToolEntry) extension.ToolInfo {
+	definition := entry.registration.Definition
+	info := extension.ToolInfo{Name: entry.tool.Name(), SourceInfo: entry.registration.SourceInfo, Exposure: toolExposureOf(definition)}
+	if definition.Namespace != nil {
+		info.Namespace = definition.Namespace
+	}
+	return info
 }
 
 func (r *sessionToolRegistry) refresh(runner *inproc.Runner) error {
@@ -368,9 +422,17 @@ func (r *sessionToolRegistry) refresh(runner *inproc.Runner) error {
 	entries = append(entries, r.custom...)
 	indexes := make(map[string]int)
 	var admitted []sessionToolEntry
+	var hidden []extension.HiddenTool
 	for _, entry := range entries {
 		name := entry.tool.Name()
-		if !r.filter.Allows(name) {
+		info := scopeInfo(entry)
+		if !r.filter.AllowsTool(info) {
+			// The scope's own removals are the startup notice's subject; `--tools` and `--exclude-tools` removals are not.
+			if r.scope != nil && r.filter.Allows(name) {
+				if tool, ok := r.scope.HiddenInfo(info); ok {
+					hidden = append(hidden, tool)
+				}
+			}
 			continue
 		}
 		if index, exists := indexes[name]; exists {
@@ -379,6 +441,9 @@ func (r *sessionToolRegistry) refresh(runner *inproc.Runner) error {
 			indexes[name] = len(admitted)
 			admitted = append(admitted, entry)
 		}
+	}
+	if r.scope != nil {
+		r.scope.SetHidden(hidden)
 	}
 	r.entries = admitted
 	r.index = make(map[string]int, len(admitted))
@@ -460,6 +525,13 @@ func (s *Session) GetAllTools() []extension.ToolInfo {
 	return result
 }
 
+// ToolScope is the Piglet tool scope the Session was created with (SessionOptions.ToolScope), nil without one.
+func (s *Session) ToolScope() *extension.ToolScope {
+	s.toolRegistryMu.RLock()
+	defer s.toolRegistryMu.RUnlock()
+	return s.toolRegistry.scope
+}
+
 // GetToolDefinition returns the admitted definition for name.
 func (s *Session) GetToolDefinition(name string) (extension.ToolDefinition, bool) {
 	s.toolRegistryMu.RLock()
@@ -467,13 +539,15 @@ func (s *Session) GetToolDefinition(name string) (extension.ToolDefinition, bool
 	return s.toolDefinitionLocked(name)
 }
 
-// BindExtensions stores the mode bindings the argument defines, always applies the stored bindings to the runner, awaits the configured session_start event and admits tools registered by its handlers before returning (upstream bindExtensions, agent-session.ts:3258-3282). Attach an event consumer before binding when handlers can send messages.
+// BindExtensions stores the mode bindings the argument defines, always applies the stored bindings to the runner, awaits the configured session_start event and admits tools registered by its handlers before returning (upstream bindExtensions, agent-session.ts:3258-3282). A host that binds with empty bindings still marks the extensions bound: Reload then restarts them (Pi e03dca7a3843 _extensionsBound). Attach an event consumer before binding when handlers can send messages.
 func (s *Session) BindExtensions(ctx context.Context, bindings ExtensionBindings) error {
+	merged := s.mergeExtensionBindings(bindings)
+	s.extensionsBound.Store(true)
 	runner := s.currentRunner()
 	if runner == nil {
 		return nil
 	}
-	s.bindSessionExtensions(runner, s.mergeExtensionBindings(bindings))
+	s.bindSessionExtensions(runner, merged)
 	event := s.sessionStartEvent
 	if event.Type == "" {
 		event = extension.SessionStartEvent{Type: "session_start", Reason: "startup"}
@@ -524,6 +598,7 @@ func (s *Session) refreshTools(includeAllExtensionTools bool) error {
 	if includeAllExtensionTools {
 		// The active tools become pending under the same locks as the rebuild, as reload() marks them and calls _buildRuntime without yielding, so no loadout change or registry refresh runs in between.
 		s.addPendingTools(s.ActiveToolNames())
+		s.restoredToolNames = s.ActiveToolNames()
 	}
 	// upstream: agent-session.ts:3457-3459: only tools that were already activated on registration count as known, so a tool whose exposure changes to `direct` or `model-only` is activated like a new tool.
 	previous := make(map[string]struct{}, len(s.tools))
@@ -539,6 +614,7 @@ func (s *Session) refreshTools(includeAllExtensionTools bool) error {
 		return err
 	}
 	s.tools = s.toolRegistry.tools()
+	s.refreshPartialArgToolsLocked()
 	// upstream: agent-session.ts:3507-3510: a reload without an allowlist activates every extension or SDK tool that activates on registration.
 	var reactivated map[string]struct{}
 	if includeAllExtensionTools && !s.toolRegistry.filter.HasAllowlist() {
@@ -585,9 +661,9 @@ func WithBeforeSessionStart(fn func(context.Context) error) ReloadOption {
 	return func(o *reloadOptions) { o.beforeSessionStart = fn }
 }
 
-// Reload is AgentSession.reload (agent-session.ts:3640-3685): the old extensions receive session_shutdown with reason reload and go stale;
+// Reload is AgentSession.reload (agent-session.ts:3640-3685): a session that is running or compacting rejects it first; otherwise the old extensions receive session_shutdown with reason reload and go stale;
 // the settings and the resource loader are read again; the loader's extensions build a new runner that keeps the previous flag values; the
-// tools a settings reload newly added to defaultTools activate; and, when the mode bound its UI or command actions, the new runner gets them
+// tools a settings reload newly added to defaultTools activate; and, when the host bound the extensions (BindExtensions, also with empty bindings), the new runner gets the stored bindings
 // and session_start with reason reload, then the resources its resources_discover handlers contribute. A failure before the new runner exists
 // leaves the old one stale, as Pi does.
 // Reload 即 AgentSession.reload 的全流程：旧扩展收
@@ -597,6 +673,14 @@ func WithBeforeSessionStart(fn func(context.Context) error) ReloadOption {
 // UI/命令动作时再补 session_start(reason=reload) 与资源发现。
 // 新 runner 建成前失败则旧 runner 保持陈旧（与上游一致）。
 func (s *Session) Reload(ctx context.Context, options ...ReloadOption) error {
+	// Pi c3b938e3e rejects a reload while the session is running or compacting, before session_shutdown or any
+	// runner invalidation, so a running extension tool keeps its context (Pi 1.5.0 reloads and the tool fails with a stale-context error).
+	if s.IsStreaming() {
+		return errors.New("Wait for the current response to finish before reloading.")
+	}
+	if s.IsCompacting() {
+		return errors.New("Wait for compaction to finish before reloading.")
+	}
 	var reload reloadOptions
 	for _, option := range options {
 		option(&reload)
@@ -612,8 +696,11 @@ func (s *Session) Reload(ctx context.Context, options ...ReloadOption) error {
 				return err
 			}
 		}
-		// upstream: agent-session.ts:3663-3664 marks the old runner stale right after session_shutdown. Its runtime stays active until the reload knows whether the rebuilt runner keeps it: a loader whose extensions registered against the same runtime hands it to the new runner, and invalidating it would make the new runner stale too.
-		previous.InvalidateKeepingRuntime("")
+		// upstream: agent-session.ts:3663-3664 marks the old runner stale right after session_shutdown. Its runtime stays active until the reload knows whether the rebuilt runner keeps it: a loader whose extensions registered against the same runtime hands it to the new runner, and invalidating it would make the new runner stale too. A runtime an earlier failed reload invalidated is made active again here, for the loader that registers against it.
+		if previous.Runtime() != nil {
+			previous.Runtime().Reactivate()
+		}
+		previous.InvalidateForReload("")
 		defer func() {
 			if !keepsRuntime && previous.Runtime() != nil {
 				previous.Runtime().Invalidate(previous.StaleMessage())
@@ -643,8 +730,8 @@ func (s *Session) Reload(ctx context.Context, options ...ReloadOption) error {
 		return nil
 	}
 	s.bindSessionExtensions(runner, *bindings)
-	// upstream: agent-session.ts:3688-3698: only a session whose mode bound a UI context, command actions, a shutdown handler or an error listener replays session_start on reload.
-	if !bindings.hasBindings() {
+	// upstream: agent-session.ts:3865-3870 (Pi e03dca7a3843): only a session whose host called bindExtensions, even with empty bindings, replays session_start on reload.
+	if !s.extensionsBound.Load() {
 		return nil
 	}
 	if reload.beforeSessionStart != nil {

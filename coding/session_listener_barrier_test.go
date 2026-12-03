@@ -22,6 +22,7 @@ func TestSessionPublicListenersPrecedePersistenceAndTools(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	_ = s.Events()
 	t.Cleanup(func() {
 		if err := s.Close(); err != nil {
 			t.Error(err)
@@ -39,7 +40,7 @@ func TestSessionPublicListenersPrecedePersistenceAndTools(t *testing.T) {
 		}
 		// A listener may inspect protected Session state without deadlocking the producer.
 		s.mu.Lock()
-		entries := s.inner.GetEntries()
+		entries := s.inner.Load().GetEntries()
 		s.mu.Unlock()
 		observed.Add(1)
 		for _, entry := range entries {
@@ -81,11 +82,13 @@ func BenchmarkSessionSendWithSubscriber(b *testing.B) {
 		if err != nil {
 			b.Fatal(err)
 		}
+		_ = s.Events()
 		s.Subscribe(func(agent.AgentEvent) {})
 		drained := make(chan struct{})
+		eventsCh := s.Events()
 		go func() {
 			defer close(drained)
-			for event := range s.Events() {
+			for event := range eventsCh {
 				AcknowledgeEvent(event)
 			}
 		}()

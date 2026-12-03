@@ -113,7 +113,7 @@ func NewScopedModelsList(cfg ScopedModelsConfig) *ScopedModelsList {
 	s.footerText = NewPaddedText("", 0, 0, nil)
 	s.Add(NewDynamicBorder())
 	s.Add(NewSpacer(1))
-	s.Add(NewPaddedText(fg(th.Accent, "\x1b[1mModel Configuration"+SGRBoldDimReset), 0, 0, nil))
+	s.Add(NewPaddedText(fg(th.Accent, ChalkBold("Model Configuration")), 0, 0, nil))
 	s.Add(NewPaddedText(fg(th.Muted, "Session-only. "+ActionKeyDisplayTextOr("app.models.save", "ctrl+s")+" to save to settings."), 0, 0, nil))
 	s.Add(NewSpacer(1))
 	s.Add(s.searchInput)
@@ -389,13 +389,19 @@ func (s *ScopedModelsList) renderRow(i int) string {
 			status = fg(th.Accent, "✓ ")
 		}
 	} else {
-		id = "\x1b[9m" + id + SGRStrikeReset
+		id = ChalkStrikethrough(id)
 	}
 	if i == s.cursor {
 		prefix = fg(th.Accent, "→ ")
 		id = fg(th.Accent, id)
 	}
-	return prefix + status + id + badge
+	nameText := ""
+	if available {
+		if name := GetDistinctModelName(ModelSearchItem{ID: strings.TrimPrefix(m.FullID, m.Provider+"/"), Name: m.Name}); name != "" {
+			nameText = fg(th.Muted, " ("+name+")")
+		}
+	}
+	return prefix + status + id + nameText + badge
 }
 
 // footerParts mirrors upstream getFooterText's key hints and enabled count.
@@ -467,8 +473,8 @@ func (s *ScopedModelsList) NativeNode() (frontend.Node, bool) {
 	return node, true
 }
 
-// CapturesSelectPageInput reports that the list handles tui.select.pageUp and tui.select.pageDown.
-func (s *ScopedModelsList) CapturesSelectPageInput() bool { return true }
+// CapturesViewportInput reports that fullscreen viewport keys go to the selector (scoped-models-selector.ts capturesViewportInput).
+func (s *ScopedModelsList) CapturesViewportInput() bool { return true }
 
 // HandleInput processes a keystroke.
 func (s *ScopedModelsList) HandleInput(data string) {
@@ -478,6 +484,7 @@ func (s *ScopedModelsList) HandleInput(data string) {
 	defer s.updateList()
 
 	kb := GetTUIKeybindings()
+	pageIndex, isPage := GetSelectPageIndex(kb, data, s.cursor, len(s.filteredItems), s.maxVisible)
 	switch {
 	// Navigation.
 	case kb.Matches(data, KBSelectUp):
@@ -504,8 +511,11 @@ func (s *ScopedModelsList) HandleInput(data string) {
 		s.fixScroll()
 		s.Invalidate()
 
-	case pageSelectionKey(kb, data):
-		s.cursor, _ = PageSelectionIndex(kb, data, s.cursor, len(s.filteredItems), s.maxVisible)
+	case isPage:
+		if len(s.filteredItems) == 0 {
+			return
+		}
+		s.cursor = pageIndex
 		s.fixScroll()
 		s.Invalidate()
 
@@ -619,6 +629,10 @@ func (s *ScopedModelsList) HandleInput(data string) {
 		before := s.searchInput.Text()
 		s.searchInput.HandleInput(data)
 		if s.searchInput.Text() != before {
+			// Ports scoped-models-selector.ts handleInput (Pi 37b74c546, #12246): a non-empty query moves the selection to the top row; toggles and reorders call refresh() too, so the reset lives here and not there.
+			if s.searchInput.Text() != "" {
+				s.cursor = 0
+			}
 			s.refresh()
 			s.Invalidate()
 		}

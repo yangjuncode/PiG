@@ -48,7 +48,7 @@ pub struct TruncationResult {
     pub total_bytes: usize,
     pub output_lines: usize,
     pub output_bytes: usize,
-    /// The last line was cut: the tail edge case where the final line alone exceeds the byte limit.
+    /// The first output line was cut: an over-long line at the end (possibly followed by blank lines) exceeded the byte limit.
     pub last_line_partial: bool,
     /// The first line alone exceeded the byte limit (head truncation).
     pub first_line_exceeds_limit: bool,
@@ -58,7 +58,10 @@ pub struct TruncationResult {
 
 impl TruncationOptions {
     fn limits(self) -> (usize, usize) {
-        (self.max_lines.unwrap_or(DEFAULT_MAX_LINES), self.max_bytes.unwrap_or(DEFAULT_MAX_BYTES))
+        (
+            self.max_lines.unwrap_or(DEFAULT_MAX_LINES),
+            self.max_bytes.unwrap_or(DEFAULT_MAX_BYTES),
+        )
     }
 }
 
@@ -91,7 +94,13 @@ fn tenths(bytes: usize, unit: usize) -> String {
     format!("{}.{}", scaled / 10, scaled % 10)
 }
 
-fn unchanged(content: &str, total_lines: usize, total_bytes: usize, max_lines: usize, max_bytes: usize) -> TruncationResult {
+fn unchanged(
+    content: &str,
+    total_lines: usize,
+    total_bytes: usize,
+    max_lines: usize,
+    max_bytes: usize,
+) -> TruncationResult {
     TruncationResult {
         content: content.to_string(),
         truncated: false,
@@ -163,8 +172,25 @@ pub fn truncate_head(content: &str, options: TruncationOptions) -> TruncationRes
     }
 }
 
-/// Keep the last lines and bytes of `content` (command output, where errors and final results come last). When the
-/// last line alone exceeds the byte limit it keeps the end of that line and sets `last_line_partial`.
+fn is_blank_line(line: &str) -> bool {
+    line.chars().all(|c| {
+        matches!(
+            c,
+            '\t' | '\n' | '\x0b' | '\x0c' | '\r' | ' ' | '\u{00a0}' | '\u{1680}' | '\u{2000}'
+                ..='\u{200a}'
+                    | '\u{2028}'
+                    | '\u{2029}'
+                    | '\u{202f}'
+                    | '\u{205f}'
+                    | '\u{3000}'
+                    | '\u{feff}'
+        )
+    })
+}
+
+/// Keep the last lines and bytes of `content` (command output, where errors and final results come last). When an
+/// over-long line at the end (possibly followed by blank lines) exceeds the byte limit it keeps the end of that line
+/// and sets `last_line_partial`.
 pub fn truncate_tail(content: &str, options: TruncationOptions) -> TruncationResult {
     let (max_lines, max_bytes) = options.limits();
     let total_bytes = content.len();
@@ -184,9 +210,15 @@ pub fn truncate_tail(content: &str, options: TruncationOptions) -> TruncationRes
         let line_bytes = line.len() + usize::from(!kept.is_empty());
         if output_bytes + line_bytes > max_bytes {
             truncated_by = TruncatedBy::Bytes;
-            if kept.is_empty() {
-                let partial = truncate_str_to_bytes_from_end(line, max_bytes);
-                output_bytes = partial.len();
+            let extra = usize::from(!kept.is_empty());
+            let remaining_bytes = max_bytes.saturating_sub(output_bytes + extra);
+            if kept.is_empty()
+                || (!is_blank_line(line)
+                    && kept.iter().all(|l| is_blank_line(l))
+                    && max_bytes > output_bytes + extra)
+            {
+                let partial = truncate_str_to_bytes_from_end(line, remaining_bytes);
+                output_bytes += line_bytes - line.len() + partial.len();
                 kept.push(partial);
                 last_line_partial = true;
             }
@@ -229,7 +261,7 @@ fn truncate_str_to_bytes_from_end(s: &str, max_bytes: usize) -> &str {
 
 /// Cut a line longer than `max_chars` UTF-16 code units (a JavaScript string's length) to that many units plus
 /// `... [truncated]`. Returns the text and whether it was cut. Pass [`GREP_MAX_LINE_LENGTH`] for Pi's default. A cut
-/// inside a surrogate pair leaves U+FFFD where JavaScript keeps a lone surrogate.
+/// inside a surrogate pair drops the whole pair, as Pi's `sliceHead` does.
 pub fn truncate_line(line: &str, max_chars: usize) -> (String, bool) {
     if line.chars().map(char::len_utf16).sum::<usize>() <= max_chars {
         return (line.to_string(), false);
@@ -239,9 +271,6 @@ pub fn truncate_line(line: &str, max_chars: usize) -> (String, bool) {
     for c in line.chars() {
         let n = c.len_utf16();
         if used + n > max_chars {
-            if used < max_chars {
-                out.push('\u{FFFD}');
-            }
             break;
         }
         out.push(c);
@@ -257,7 +286,16 @@ mod tests {
 
     #[test]
     fn format_size_rounds_half_up_like_to_fixed() {
-        let cases = [(0, "0B"), (1023, "1023B"), (1024, "1.0KB"), (1280, "1.3KB"), (1536, "1.5KB"), (1048575, "1024.0KB"), (1048576, "1.0MB"), (5505024, "5.3MB")];
+        let cases = [
+            (0, "0B"),
+            (1023, "1023B"),
+            (1024, "1.0KB"),
+            (1280, "1.3KB"),
+            (1536, "1.5KB"),
+            (1048575, "1024.0KB"),
+            (1048576, "1.0MB"),
+            (5505024, "5.3MB"),
+        ];
         for (bytes, want) in cases {
             assert_eq!(format_size(bytes), want, "format_size({bytes})");
         }
@@ -265,21 +303,143 @@ mod tests {
 
     #[test]
     fn tail_keeps_the_end_of_an_oversized_last_line() {
-        let r = truncate_tail("日本語のテキスト", TruncationOptions { max_bytes: Some(7), ..Default::default() });
-        assert_eq!((r.content.as_str(), r.last_line_partial, r.truncated_by, r.output_bytes), ("スト", true, Some(TruncatedBy::Bytes), 6));
+        let r = truncate_tail(
+            "日本語のテキスト",
+            TruncationOptions {
+                max_bytes: Some(7),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            (
+                r.content.as_str(),
+                r.last_line_partial,
+                r.truncated_by,
+                r.output_bytes
+            ),
+            ("スト", true, Some(TruncatedBy::Bytes), 6)
+        );
     }
 
     #[test]
     fn head_never_returns_a_partial_line() {
-        let r = truncate_head("no newline at all", TruncationOptions { max_bytes: Some(4), ..Default::default() });
-        assert_eq!((r.content.as_str(), r.first_line_exceeds_limit, r.truncated_by), ("", true, Some(TruncatedBy::Bytes)));
-        let r = truncate_head("a\nb\nc\n", TruncationOptions { max_lines: Some(2), ..Default::default() });
-        assert_eq!((r.content.as_str(), r.truncated_by, r.total_lines, r.output_lines), ("a\nb", Some(TruncatedBy::Lines), 3, 2));
+        let r = truncate_head(
+            "no newline at all",
+            TruncationOptions {
+                max_bytes: Some(4),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            (
+                r.content.as_str(),
+                r.first_line_exceeds_limit,
+                r.truncated_by
+            ),
+            ("", true, Some(TruncatedBy::Bytes))
+        );
+        let r = truncate_head(
+            "a\nb\nc\n",
+            TruncationOptions {
+                max_lines: Some(2),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            (
+                r.content.as_str(),
+                r.truncated_by,
+                r.total_lines,
+                r.output_lines
+            ),
+            ("a\nb", Some(TruncatedBy::Lines), 3, 2)
+        );
     }
 
     #[test]
     fn line_counts_utf16_units() {
-        assert_eq!(truncate_line("😀😀😀😀", 6), ("😀😀😀... [truncated]".to_string(), true));
+        assert_eq!(
+            truncate_line("😀😀😀😀", 6),
+            ("😀😀😀... [truncated]".to_string(), true)
+        );
         assert_eq!(truncate_line("😀😀😀", 6), ("😀😀😀".to_string(), false));
+        // Pi 9e870f6f0: a cut inside a surrogate pair drops the pair.
+        assert_eq!(
+            truncate_line("a😀b", 2),
+            ("a... [truncated]".to_string(), true)
+        );
+    }
+
+    #[test]
+    fn tail_keeps_end_of_over_long_line_followed_by_blank_line() {
+        let input = format!("first\n{}END\n\n", "y".repeat(20));
+        let r = truncate_tail(
+            &input,
+            TruncationOptions {
+                max_bytes: Some(10),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            (
+                r.content.as_str(),
+                r.output_lines,
+                r.output_bytes,
+                r.last_line_partial,
+                r.truncated_by
+            ),
+            ("yyyyyyEND\n", 2, 10, true, Some(TruncatedBy::Bytes))
+        );
+        let r_nbsp = truncate_tail(
+            "\u{00a0}\u{00a0}\u{00a0}\n\n",
+            TruncationOptions {
+                max_bytes: Some(5),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            (
+                r_nbsp.content.as_str(),
+                r_nbsp.output_lines,
+                r_nbsp.output_bytes,
+                r_nbsp.last_line_partial,
+                r_nbsp.truncated_by
+            ),
+            ("", 1, 0, false, Some(TruncatedBy::Bytes))
+        );
+        let r_blank = truncate_tail(
+            "    \n\n",
+            TruncationOptions {
+                max_bytes: Some(3),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            (
+                r_blank.content.as_str(),
+                r_blank.output_lines,
+                r_blank.output_bytes,
+                r_blank.last_line_partial,
+                r_blank.truncated_by
+            ),
+            ("", 1, 0, false, Some(TruncatedBy::Bytes))
+        );
+        let r_back = truncate_tail(
+            "x    \n\n",
+            TruncationOptions {
+                max_bytes: Some(3),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            (
+                r_back.content.as_str(),
+                r_back.output_lines,
+                r_back.output_bytes,
+                r_back.last_line_partial,
+                r_back.truncated_by
+            ),
+            ("  \n", 2, 3, true, Some(TruncatedBy::Bytes))
+        );
     }
 }

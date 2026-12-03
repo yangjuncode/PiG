@@ -41,9 +41,22 @@ const bashOutputSchema = Type.Object({
     output: Type.String({ description: "Combined stdout and stderr, possibly truncated" }),
     truncated: Type.Boolean(),
     full_output_path: Type.Optional(Type.String({ description: "Full output, when truncated" })),
+    full_output_error: Type.Optional(Type.String({ description: "Why the full output could not be saved, when truncated and saving failed" })),
     exit_code: Type.Number(),
     wall_time_seconds: Type.Number(),
 });
+/**
+ * Timeout of the local shell backend. Its message keeps the `timeout:<seconds>` form custom operations throw.
+ * `shellExit` is set when the shell itself exited before the deadline, so the tool was only still waiting
+ * because background processes kept writing to the inherited stdout/stderr pipes (#11613).
+ */
+class ShellTimeoutError extends Error {
+    shellExit;
+    constructor(timeout, shellExit) {
+        super(`timeout:${timeout}`);
+        this.shellExit = shellExit;
+    }
+}
 /** Shared process execution used by the built-in shell tools. */
 export function createLocalShellOperations(shellName, resolveShellConfig) {
     return {
@@ -73,7 +86,13 @@ export function createLocalShellOperations(shellName, resolveShellConfig) {
             }
             if (child.pid)
                 trackDetachedChildPid(child.pid);
+            const startedAt = performance.now();
+            let shellExitedAfterMs;
+            child.once("exit", () => {
+                shellExitedAfterMs = performance.now() - startedAt;
+            });
             let timedOut = false;
+            let exitedBeforeDeadlineAfterMs;
             let timeoutHandle;
             const onAbort = () => {
                 if (child.pid)
@@ -84,6 +103,9 @@ export function createLocalShellOperations(shellName, resolveShellConfig) {
                 if (timeoutMs !== undefined) {
                     timeoutHandle = setTimeout(() => {
                         timedOut = true;
+                        exitedBeforeDeadlineAfterMs = shellExitedAfterMs;
+                        // Also when the shell already exited: on Unix the group kill still reaches background
+                        // processes holding the pipes. Windows cannot find them once the shell pid is gone.
                         if (child.pid)
                             killProcessTree(child.pid);
                     }, timeoutMs);
@@ -104,13 +126,16 @@ export function createLocalShellOperations(shellName, resolveShellConfig) {
                 if (signal?.aborted) {
                     throw new Error("aborted");
                 }
-                if (timedOut) {
-                    throw new Error(`timeout:${timeout}`);
-                }
                 // A signal-killed shell has no exit code. Use the standard shell convention so
                 // callers do not mistake the termination for a successful command.
                 const signalCode = child.signalCode;
-                return { exitCode: exitCode ?? (signalCode ? 128 + (osConstants.signals[signalCode] ?? 0) : 1) };
+                const resolvedExitCode = exitCode ?? (signalCode ? 128 + (osConstants.signals[signalCode] ?? 0) : 1);
+                if (timedOut) {
+                    throw new ShellTimeoutError(timeout, exitedBeforeDeadlineAfterMs !== undefined
+                        ? { exitCode: resolvedExitCode, afterSeconds: Math.round(exitedBeforeDeadlineAfterMs / 100) / 10 }
+                        : undefined);
+                }
+                return { exitCode: resolvedExitCode };
             }
             finally {
                 if (child.pid)
@@ -187,7 +212,7 @@ export function createShellToolDefinition(cwd, config, options) {
                     content: [{ type: "text", text: snapshot.content || "" }],
                     details: {
                         truncation: snapshot.truncation.truncated ? snapshot.truncation : undefined,
-                        fullOutputPath: snapshot.fullOutputPath,
+                        ...outputFileDetails(snapshot),
                     },
                 });
             };
@@ -226,27 +251,31 @@ export function createShellToolDefinition(cwd, config, options) {
                 output.finish();
                 clearUpdateTimer();
                 emitOutputUpdate();
-                const snapshot = output.snapshot({ persistIfTruncated: true });
+                // The file path is only final after closing: a write can still fail while the file flushes.
                 await output.closeTempFile();
-                return snapshot;
+                return output.snapshot({ persistIfTruncated: true });
             };
             const formatOutput = (snapshot, emptyText = "(no output)") => {
                 const truncation = snapshot.truncation;
                 let text = snapshot.content || emptyText;
                 let details;
                 if (truncation.truncated) {
-                    details = { truncation, fullOutputPath: snapshot.fullOutputPath };
+                    details = { truncation, ...outputFileDetails(snapshot) };
+                    const file = snapshot.fullOutputFile;
+                    const fullOutput = file?.kind === "failed"
+                        ? `Could not save the full output: ${file.error}`
+                        : `Full output: ${file?.path}`;
                     const startLine = truncation.totalLines - truncation.outputLines + 1;
                     const endLine = truncation.totalLines;
                     if (truncation.lastLinePartial) {
                         const lastLineSize = formatSize(output.getLastLineBytes());
-                        text += `\n\n[Showing last ${formatSize(truncation.outputBytes)} of line ${endLine} (line is ${lastLineSize}). Full output: ${snapshot.fullOutputPath}]`;
+                        text += `\n\n[Showing last ${formatSize(truncation.outputBytes)} of line ${startLine} (line is ${lastLineSize}). ${fullOutput}]`;
                     }
                     else if (truncation.truncatedBy === "lines") {
-                        text += `\n\n[Showing lines ${startLine}-${endLine} of ${truncation.totalLines}. Full output: ${snapshot.fullOutputPath}]`;
+                        text += `\n\n[Showing lines ${startLine}-${endLine} of ${truncation.totalLines}. ${fullOutput}]`;
                     }
                     else {
-                        text += `\n\n[Showing lines ${startLine}-${endLine} of ${truncation.totalLines} (${formatSize(DEFAULT_MAX_BYTES)} limit). Full output: ${snapshot.fullOutputPath}]`;
+                        text += `\n\n[Showing lines ${startLine}-${endLine} of ${truncation.totalLines} (${formatSize(DEFAULT_MAX_BYTES)} limit). ${fullOutput}]`;
                     }
                 }
                 return { text, details };
@@ -272,7 +301,13 @@ export function createShellToolDefinition(cwd, config, options) {
                     }
                     if (err instanceof Error && err.message.startsWith("timeout:")) {
                         const timeoutSecs = err.message.split(":")[1];
-                        throw new Error(appendStatus(text, `Command timed out after ${timeoutSecs} seconds`));
+                        let status = `Command timed out after ${timeoutSecs} seconds`;
+                        if (err instanceof ShellTimeoutError && err.shellExit) {
+                            // Both facts matter: the command's real result, and that its background processes
+                            // were still writing output when the timeout hit (#11613).
+                            status += `. The shell exited with code ${err.shellExit.exitCode} after ${err.shellExit.afterSeconds} seconds, but background processes it started kept writing output until the timeout.`;
+                        }
+                        throw new Error(appendStatus(text, status));
                     }
                     throw err;
                 }
@@ -286,8 +321,11 @@ export function createShellToolDefinition(cwd, config, options) {
                 const structuredContent = {
                     output: fullOutput.content,
                     truncated: fullOutput.truncated,
-                    ...(fullOutput.truncated && snapshot.fullOutputPath
-                        ? { full_output_path: snapshot.fullOutputPath }
+                    ...(fullOutput.truncated && snapshot.fullOutputFile?.kind === "saved"
+                        ? { full_output_path: snapshot.fullOutputFile.path }
+                        : {}),
+                    ...(fullOutput.truncated && snapshot.fullOutputFile?.kind === "failed"
+                        ? { full_output_error: snapshot.fullOutputFile.error }
                         : {}),
                     exit_code: exitCode,
                     wall_time_seconds: wallTimeSeconds,
@@ -308,6 +346,13 @@ export function createShellToolDefinition(cwd, config, options) {
         },
         ...createShellRenderers(config.prompt),
     };
+}
+/** Where a snapshot's full output went: its file, or why it could not be saved. */
+function outputFileDetails(snapshot) {
+    const file = snapshot.fullOutputFile;
+    if (file === undefined)
+        return {};
+    return file.kind === "saved" ? { fullOutputPath: file.path } : { fullOutputError: file.error };
 }
 const bashToolConfig = {
     name: "bash",

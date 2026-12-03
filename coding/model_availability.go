@@ -194,6 +194,35 @@ func (runtime *ModelRuntime) GetAvailableSnapshot() []*ai.Model {
 	return runtime.virtuals.overlayAvailable(available, runtime.HasConfiguredAuth, runtime.providerOrder())
 }
 
+// AvailableRuntimeModels is GetAvailableSnapshot as selection metadata: the entries of models, a RuntimeModels listing, that the published availability lists, in the order of that availability. Selection reads it where Pi reads getAvailableSnapshot (model-resolver.ts findInitialModel): a provider's configured auth does not make every model of it available, because a provider may narrow its models per credential (filterModels, as GitHub Copilot does with the account's availableModelIds).
+//
+// upstream: packages/coding-agent/src/core/model-resolver.ts:findInitialModel, model-runtime.ts:getAvailableSnapshot
+func (runtime *ModelRuntime) AvailableRuntimeModels(models []icodingagent.RuntimeModel) []icodingagent.RuntimeModel {
+	type key struct{ provider, id string }
+	available := runtime.GetAvailableSnapshot()
+	out := make([]icodingagent.RuntimeModel, 0, len(available))
+	if len(available) == 0 {
+		return out
+	}
+	// The index holds the available entries only, so its size follows the availability and not the catalog: one pass over models records the last position of each key the availability names, as a map from every model to its position did.
+	index := make(map[key]int, len(available))
+	for _, model := range available {
+		index[key{model.ProviderMeta.ProviderID, model.ID}] = -1
+	}
+	for i, model := range models {
+		k := key{model.Provider, model.ID}
+		if _, wanted := index[k]; wanted {
+			index[k] = i
+		}
+	}
+	for _, model := range available {
+		if i := index[key{model.ProviderMeta.ProviderID, model.ID}]; i >= 0 {
+			out = append(out, models[i])
+		}
+	}
+	return out
+}
+
 // GetError joins model configuration errors and the latest non-cancelled availability failure.
 func (runtime *ModelRuntime) GetError() string {
 	var messages []string
@@ -232,10 +261,14 @@ func (runtime *ModelRuntime) GetProviderAuthStatus(providerID string) ai.AuthSta
 	state := &runtime.availability
 	state.mu.RLock()
 	stored := state.snapshot.storedProviders[providerID]
+	configured := state.snapshot.configured[providerID]
 	auth := state.snapshot.auth[providerID]
 	state.mu.RUnlock()
+	// A stored credential owns the provider, so it is configured only when it resolves. A failing
+	// `!command` key leaves it unresolved, and requests fail with it (#12164). The source still says
+	// that a stored credential exists, so the UI can tell this apart from no credential at all.
 	if stored {
-		return ai.AuthStatus{Configured: true, Source: ai.AuthSourceStored}
+		return ai.AuthStatus{Configured: configured, Source: ai.AuthSourceStored}
 	}
 	if configured, ok := runtime.services.Registry().ConfiguredRequestAuthStatus(providerID); ok {
 		return configured
@@ -258,12 +291,12 @@ func (runtime *ModelRuntime) loadAvailableModels(ctx context.Context, providerID
 }
 
 // queueAvailabilityRefresh assigns publication generations when the availability pass starts, after any catalog work. Only a later availability pass invalidates this pass.
+// The pass reads auth.json through one view (AvailabilityReadContext).
 //
 // 全量可用性刷新：开工时先取 refreshSeq（只有自己这代能提交）
 // 并把所有 providerSeq 加一（作废旧 provider 级刷新）；三路凭证
 // I/O 经 AwaitModelTasks 排队串行化进模型任务组；写回前验 seq——
 // 更新的刷新存在就静默丢弃这次结果，"最新赢"不回流。
-// The pass reads auth.json through one view (AvailabilityReadContext) unless an extension provider takes part.
 func (runtime *ModelRuntime) queueAvailabilityRefresh(ctx context.Context) error {
 	ctx = runtime.services.Registry().AvailabilityReadContext(runtime.services.Registry().ModelTaskContext(ctx))
 	state := &runtime.availability

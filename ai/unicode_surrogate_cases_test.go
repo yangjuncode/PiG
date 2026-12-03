@@ -69,17 +69,17 @@ func unicodeUpstreamCases() []unicodeUpstreamCase {
 		// .upstream/v0.87.1/packages/ai/test/unicode-surrogate.test.ts:495
 		{"should handle unpaired high surrogate (0xD83D) in tool results", "cerebras", "gpt-oss-120b", 2, false, ""},
 		// .upstream/v0.87.1/packages/ai/test/unicode-surrogate.test.ts:503
-		{"should handle emoji in tool results", "cloudflare-workers-ai", "@cf/moonshotai/kimi-k2.6", 0, false, ""},
+		{"should handle emoji in tool results", "cloudflare-workers-ai", "@cf/zai-org/glm-5.3", 0, false, ""},
 		// .upstream/v0.87.1/packages/ai/test/unicode-surrogate.test.ts:507
-		{"should handle real-world LinkedIn comment data with emoji", "cloudflare-workers-ai", "@cf/moonshotai/kimi-k2.6", 1, false, ""},
+		{"should handle real-world LinkedIn comment data with emoji", "cloudflare-workers-ai", "@cf/zai-org/glm-5.3", 1, false, ""},
 		// .upstream/v0.87.1/packages/ai/test/unicode-surrogate.test.ts:511
-		{"should handle unpaired high surrogate (0xD83D) in tool results", "cloudflare-workers-ai", "@cf/moonshotai/kimi-k2.6", 2, false, ""},
+		{"should handle unpaired high surrogate (0xD83D) in tool results", "cloudflare-workers-ai", "@cf/zai-org/glm-5.3", 2, false, ""},
 		// .upstream/v0.87.1/packages/ai/test/unicode-surrogate.test.ts:519
-		{"should handle emoji in tool results", "cloudflare-ai-gateway", "workers-ai/@cf/moonshotai/kimi-k2.6", 0, false, ""},
+		{"should handle emoji in tool results", "cloudflare-ai-gateway", "workers-ai/@cf/zai-org/glm-5.3", 0, false, ""},
 		// .upstream/v0.87.1/packages/ai/test/unicode-surrogate.test.ts:523
-		{"should handle real-world LinkedIn comment data with emoji", "cloudflare-ai-gateway", "workers-ai/@cf/moonshotai/kimi-k2.6", 1, false, ""},
+		{"should handle real-world LinkedIn comment data with emoji", "cloudflare-ai-gateway", "workers-ai/@cf/zai-org/glm-5.3", 1, false, ""},
 		// .upstream/v0.87.1/packages/ai/test/unicode-surrogate.test.ts:527
-		{"should handle unpaired high surrogate (0xD83D) in tool results", "cloudflare-ai-gateway", "workers-ai/@cf/moonshotai/kimi-k2.6", 2, false, ""},
+		{"should handle unpaired high surrogate (0xD83D) in tool results", "cloudflare-ai-gateway", "workers-ai/@cf/zai-org/glm-5.3", 2, false, ""},
 		// .upstream/v0.87.1/packages/ai/test/unicode-surrogate.test.ts:535
 		{"should handle emoji in tool results", "huggingface", "moonshotai/Kimi-K2.5", 0, false, ""},
 		// .upstream/v0.87.1/packages/ai/test/unicode-surrogate.test.ts:539
@@ -105,11 +105,11 @@ func unicodeUpstreamCases() []unicodeUpstreamCase {
 		// .upstream/v0.87.1/packages/ai/test/unicode-surrogate.test.ts:593
 		{"should handle unpaired high surrogate (0xD83D) in tool results", "zai", "glm-5.2", 2, false, ""},
 		// .upstream/v0.87.1/packages/ai/test/unicode-surrogate.test.ts:601
-		{"should handle emoji in tool results", "mistral", "devstral-medium-latest", 0, false, ""},
+		{"should handle emoji in tool results", "mistral", "mistral-medium-latest", 0, false, ""},
 		// .upstream/v0.87.1/packages/ai/test/unicode-surrogate.test.ts:605
-		{"should handle real-world LinkedIn comment data with emoji", "mistral", "devstral-medium-latest", 1, false, ""},
+		{"should handle real-world LinkedIn comment data with emoji", "mistral", "mistral-medium-latest", 1, false, ""},
 		// .upstream/v0.87.1/packages/ai/test/unicode-surrogate.test.ts:609
-		{"should handle unpaired high surrogate (0xD83D) in tool results", "mistral", "devstral-medium-latest", 2, false, ""},
+		{"should handle unpaired high surrogate (0xD83D) in tool results", "mistral", "mistral-medium-latest", 2, false, ""},
 		// .upstream/v0.87.1/packages/ai/test/unicode-surrogate.test.ts:617
 		{"should handle emoji in tool results", "minimax", "MiniMax-M2.7", 0, false, ""},
 		// .upstream/v0.87.1/packages/ai/test/unicode-surrogate.test.ts:621
@@ -152,6 +152,9 @@ func unicodeUpstreamCases() []unicodeUpstreamCase {
 		{"should handle real-world LinkedIn comment data with emoji", "qwen-token-plan-individual", "qwen3.8-max", 1, false, ""},
 		// .upstream/v0.87.1/packages/ai/test/unicode-surrogate.test.ts:742
 		{"should handle unpaired high surrogate (0xD83D) in tool results", "qwen-token-plan-individual", "qwen3.8-max", 2, false, ""},
+		{"should handle emoji in tool results", "qwen-token-plan-individual-cn", "qwen3.8-max", 0, false, ""},
+		{"should handle real-world LinkedIn comment data with emoji", "qwen-token-plan-individual-cn", "qwen3.8-max", 1, false, ""},
+		{"should handle unpaired high surrogate (0xD83D) in tool results", "qwen-token-plan-individual-cn", "qwen3.8-max", 2, false, ""},
 		// .upstream/v0.87.1/packages/ai/test/unicode-surrogate.test.ts:750
 		{"should handle emoji in tool results", "qwen-token-plan-cn", "qwen3.7-max", 0, false, ""},
 		// .upstream/v0.87.1/packages/ai/test/unicode-surrogate.test.ts:754

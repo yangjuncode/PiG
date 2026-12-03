@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"maps"
+
+	"github.com/MichaelKinsy/PiG/internal/jsstring"
 )
 
 // Message is the closed provider-facing transcript union.
@@ -153,6 +156,9 @@ type AssistantMessage struct {
 	// that lists the keys in that order decodes. JavaScript keeps the order its source wrote, so the order is part of the
 	// message; both encoders write it.
 	ErrorBeforeTimestamp bool `json:"-"`
+	// FailureResponse holds non-serialized response metadata for a failed request (status, headers, stream phase) so a
+	// custom retry policy can inspect Retry-After and stream state without altering JSON wire encodings.
+	FailureResponse *FailureResponse `json:"-"`
 	// DurationMs is the milliseconds from the start of the request to the final message, measured with a monotonic clock by the AssistantMessageEventStream. Nil for legacy messages and for deferred results fetched later.
 	// upstream: ai/src/types.ts:582 AssistantMessage.durationMs
 	DurationMs *int64 `json:"durationMs,omitempty"`
@@ -169,10 +175,10 @@ func (message AssistantMessage) cloneMessage() Message {
 }
 
 func cloneAssistantMessage(message AssistantMessage) AssistantMessage {
-	return cloneAssistantMessageWith(message, cloneJSONValue)
+	return cloneAssistantMessageWith(message, cloneArgumentsValue)
 }
 
-// clonePublishedAssistantMessage is cloneAssistantMessage for a snapshot a message cell published. Publication already copied its tool arguments through cloneJSONValue, so their strings are valid and a copy need not read them again: without that, every observation of a streaming tool call would read all of its arguments so far.
+// clonePublishedAssistantMessage is cloneAssistantMessage for a snapshot a message cell published. Publication already copied its tool arguments through cloneArgumentsValue, so their strings are valid and a copy need not read them again: without that, every observation of a streaming tool call would read all of its arguments so far.
 func clonePublishedAssistantMessage(message AssistantMessage) AssistantMessage {
 	return cloneAssistantMessageWith(message, clonePublishedJSONValue)
 }
@@ -188,6 +194,11 @@ func cloneAssistantMessageWith(message AssistantMessage, cloneArguments func(any
 	}
 	if message.DurationMs != nil {
 		message.DurationMs = new(*message.DurationMs)
+	}
+	if message.FailureResponse != nil {
+		copied := *message.FailureResponse
+		copied.Headers = maps.Clone(message.FailureResponse.Headers)
+		message.FailureResponse = &copied
 	}
 	return message
 }
@@ -251,7 +262,7 @@ func (record NestedToolCallRecord) MarshalJSON() ([]byte, error) {
 		}
 		wire.Arguments = arguments
 	}
-	return json.Marshal(wire)
+	return jsstring.MarshalKeepingSurrogates(wire)
 }
 
 // UnmarshalJSON decodes the record and keeps the member order of its arguments.
@@ -334,7 +345,7 @@ func cloneNestedToolCalls(calls *NestedToolCalls) *NestedToolCalls {
 	cloned := &NestedToolCalls{Calls: make([]NestedToolCallRecord, len(calls.Calls)), Complete: calls.Complete}
 	for i, call := range calls.Calls {
 		if call.Arguments != nil {
-			call.Arguments = cloneJSONValue(map[string]any(call.Arguments)).(map[string]any)
+			call.Arguments = cloneArgumentsValue(map[string]any(call.Arguments)).(map[string]any)
 		}
 		if call.ArgumentsBytes != nil {
 			call.ArgumentsBytes = new(*call.ArgumentsBytes)
@@ -348,7 +359,9 @@ func cloneNestedToolCalls(calls *NestedToolCalls) *NestedToolCalls {
 }
 
 func marshalMessage(role string, value any) ([]byte, error) {
-	body, err := json.Marshal(value)
+	// A lone surrogate in a string (Details, an id, a name) is written as its escape, as the content blocks write it. Marshal, not
+	// MarshalStringify: a value that is not JSON (NaN in Details) stays an error, as it was with encoding/json.
+	body, err := jsstring.MarshalKeepingSurrogates(value)
 	if err != nil {
 		return nil, err
 	}
@@ -441,7 +454,7 @@ func (message *ToolResultMessage) UnmarshalJSON(data []byte) error {
 		Content []json.RawMessage `json:"content"`
 		Details json.RawMessage   `json:"details"`
 	}
-	if err := json.Unmarshal(data, &wire); err != nil {
+	if err := jsstring.UnmarshalKeepingSurrogates(data, &wire); err != nil {
 		return err
 	}
 	decoded := ToolResultMessage(wire.plain)
@@ -460,7 +473,7 @@ func (message *ToolResultMessage) UnmarshalJSON(data []byte) error {
 		}
 	}
 	if wire.Details != nil {
-		if err := json.Unmarshal(wire.Details, &decoded.Details); err != nil {
+		if err := jsstring.UnmarshalKeepingSurrogates(wire.Details, &decoded.Details); err != nil {
 			return fmt.Errorf("tool result details: %w", err)
 		}
 		decoded.DetailsNull = decoded.Details == nil
@@ -495,14 +508,18 @@ func cloneUserContentBlock(block UserContentBlock) UserContentBlock {
 }
 
 func cloneAssistantContent(blocks []AssistantContentBlock) []AssistantContentBlock {
-	return cloneAssistantContentWith(blocks, cloneJSONValue)
+	return cloneAssistantContentWith(blocks, cloneArgumentsValue)
 }
 
 func cloneAssistantContentWith(blocks []AssistantContentBlock, cloneArguments func(any) any) []AssistantContentBlock {
 	if blocks == nil {
 		return nil
 	}
-	out := make([]AssistantContentBlock, len(blocks))
+	return cloneAssistantContentInto(make([]AssistantContentBlock, len(blocks)), blocks, cloneArguments)
+}
+
+// cloneAssistantContentInto fills out, which has len(blocks) elements, with the copy cloneAssistantContentWith makes, and returns it.
+func cloneAssistantContentInto(out, blocks []AssistantContentBlock, cloneArguments func(any) any) []AssistantContentBlock {
 	for i, block := range blocks {
 		switch value := block.(type) {
 		case TextContent, ThinkingContent:
@@ -579,6 +596,9 @@ func cloneUsage(usage Usage) Usage {
 	}
 	if usage.Reasoning != nil {
 		usage.Reasoning = new(*usage.Reasoning)
+	}
+	if usage.ImageOutput != nil {
+		usage.ImageOutput = new(*usage.ImageOutput)
 	}
 	return usage
 }

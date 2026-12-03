@@ -45,15 +45,17 @@ const (
 // EditorPayload is the argument of the editor notifies; each carries the
 // fields its method uses.
 type EditorPayload struct {
-	Key                string   `json:"key"`
-	Data               string   `json:"data,omitempty"`
-	Text               string   `json:"text,omitempty"`
-	Expanded           string   `json:"expanded,omitempty"`
-	Lines              []string `json:"lines,omitempty"`
-	Width              int      `json:"width,omitempty"`
-	Seq                uint64   `json:"seq,omitempty"`
-	WantsKeyRelease    bool     `json:"wantsKeyRelease,omitempty"`
-	EmbedWorkingStatus bool     `json:"embedWorkingStatus,omitempty"`
+	Key             string   `json:"key"`
+	Data            string   `json:"data,omitempty"`
+	Text            string   `json:"text,omitempty"`
+	Expanded        string   `json:"expanded,omitempty"`
+	Lines           []string `json:"lines,omitzero"`
+	Width           int      `json:"width,omitempty"`
+	Seq             uint64   `json:"seq,omitempty"`
+	WantsKeyRelease bool     `json:"wantsKeyRelease,omitempty"`
+	// CapturesViewportInput is the editor component's capturesViewportInput when the frame was drawn.
+	CapturesViewportInput bool `json:"capturesViewportInput,omitempty"`
+	EmbedWorkingStatus    bool `json:"embedWorkingStatus,omitempty"`
 	// Delegated marks a component that subclasses the host's stock editor: its base calls arrive as ui.editor.base.
 	Delegated bool   `json:"delegated,omitempty"`
 	ID        uint64 `json:"id,omitempty"`
@@ -258,6 +260,9 @@ func (p *editorProxy) handle(method string, args json.RawMessage) {
 			lines = []string{}
 		}
 		p.deliver(func(host extension.RemoteEditorHost) {
+			if viewport, ok := host.(extension.RemoteEditorViewportHost); ok {
+				viewport.EditorCapturesViewportInput(payload.CapturesViewportInput)
+			}
 			host.EditorFrame(lines, payload.Width, payload.WantsKeyRelease)
 		})
 	case NotifyEditorOptions:
@@ -384,6 +389,37 @@ func (b *UIBridge) activeEditor() extension.RemoteEditor {
 		return nil
 	}
 	return b.editor
+}
+
+// AwaitEditorInstalled returns once the editor an extension installed has been bound by the host (or has gone away), so that a caller that continues
+// after the install, as Pi's synchronous setCustomEditorComponent does, finds it in place. It waits on the proxy's bound, which the owner loop's bind, a
+// replacing install, a clear and the end of the extension's connection all release; ctx ends it otherwise. No editor, or a UI that is not ready (it installs
+// the editor when it becomes so): no wait. An editor that is bound wins over an ended ctx.
+func (b *UIBridge) AwaitEditorInstalled(ctx context.Context) error {
+	for {
+		b.mu.RLock()
+		editor, ready := b.editor, b.uiReady
+		b.mu.RUnlock()
+		if editor == nil || !ready {
+			return nil
+		}
+		select {
+		case <-editor.bound:
+		default:
+			select {
+			case <-editor.bound:
+			case <-ctx.Done():
+				return context.Cause(ctx)
+			}
+		}
+		// A replacing install released this proxy: the editor to wait for is the new one.
+		b.mu.RLock()
+		current := b.editor
+		b.mu.RUnlock()
+		if current == editor {
+			return nil
+		}
+	}
 }
 
 // handleEditorBase runs a delegated component's base-editor call on the host's stock editor.

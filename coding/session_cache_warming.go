@@ -1,8 +1,9 @@
 package coding
 
+// Ports packages/coding-agent/src/core/sdk.ts (the CacheWarmer each session gets, the streamFn that restarts it, and buildRequestOptions).
+
 import (
 	"context"
-	"encoding/json"
 	"reflect"
 	"slices"
 	"sync"
@@ -73,6 +74,10 @@ func cacheWarmingStreamFn(session func() *Session) agent.StreamFn {
 			if err != nil {
 				return nil, err
 			}
+			// pig additive (D654): a request keeps the status, headers and stream state of its failure only when a retry decider is installed.
+			if icodingagent.DefaultRetryDecider() != nil {
+				ctx = ai.WithFailureResponse(ctx)
+			}
 			s.startCacheWarming(model, transcript, options)
 			// The transcript is validated and immutable, so the runtime shares its messages and does not validate them again.
 			return s.modelRuntime.StreamSimple(ctx, model, transcript.FrozenContext(), options), nil
@@ -117,7 +122,7 @@ func (s *Session) buildRequestOptions(model *ai.Model, options ai.StreamOptions)
 	}
 	options.Headers = mergeRuntimeHeaders(model.ProviderMeta.Headers, options.Headers)
 	// Replaces the agent loop's default identity; read per request so telemetry changes apply at once (sdk.ts buildRequestOptions).
-	options.Identity = getClientIdentity(settings)
+	options.Identity = getClientIdentity()
 	options.TransformHeaders = s.extensionProviderHeadersHook
 	return options, nil
 }
@@ -197,7 +202,8 @@ func (s *Session) startCacheWarming(model *ai.Model, transcript ai.TranscriptCon
 		return
 	}
 	request := icodingagent.CacheWarmRequest{Model: model, Context: transcript, Options: options}
-	warmer.Start(request, s.cacheContextIsCurrent(model))
+	// The copy of the messages that cacheContextIsCurrent takes is made only for a request the warmer keeps.
+	warmer.StartCapturing(request, func() func() bool { return s.cacheContextIsCurrent(model) })
 }
 
 // cacheContextIsCurrent keeps warming while the current transcript still
@@ -241,7 +247,8 @@ func (s *Session) decideCacheWarming(ctx context.Context, event icodingagent.Cac
 // wait on channel capacity: the goroutine keeps trying to deliver the event
 // until either it succeeds or the event executor ends.
 func (s *Session) emitEntryAppended(ctx context.Context, entry icodingagent.UsageEntry) {
-	raw, err := json.Marshal(entry)
+	// The entry as the session line wrote it (JSON.stringify: a lone surrogate an escape, `<`, `>` and `&` literal); json.Marshal would re-encode those bytes with HTML escapes.
+	raw, err := entry.MarshalJSON()
 	if err != nil || ctx.Err() != nil {
 		return
 	}
@@ -272,6 +279,7 @@ func (s *Session) CacheWarmingStatus() *icodingagent.CacheWarmingStatus {
 // reconciles active warming. Mirrors upstream AgentSession.setCacheWarmingMode.
 func (s *Session) SetCacheWarmingMode(mode icodingagent.CacheWarmingMode) error {
 	if err := s.SettingsManager().SetCacheWarmingMode(mode); err != nil {
+		// pig divergence (D633): a failed save of the mode is returned and the warmer is not told; Pi's setCacheWarmingMode (agent-session.ts:1520-1523) cannot fail and always tells it.
 		return err
 	}
 	if warmer := s.cacheWarmerHooks(); warmer != nil {

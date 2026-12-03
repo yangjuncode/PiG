@@ -7,6 +7,7 @@ package tui
 
 import (
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -391,8 +392,8 @@ func TestExtensionSelectorComponentOptions(t *testing.T) {
 	}
 }
 
-// Pig's preview column (D2) draws only beside at least one option row, and the selector reports that it handles the page keys itself (D155).
-func TestExtensionSelectorComponentHasNoPreviewWithoutOptionsAndCapturesThePageKeys(t *testing.T) {
+// Pig's preview column (D2) draws only beside at least one option row, and the selector does not capture viewport input, as in Pi.
+func TestExtensionSelectorComponentHasNoPreviewWithoutOptionsAndDoesNotCaptureViewportInput(t *testing.T) {
 	preview := func(int) []string { return []string{"preview line"} }
 	build := func(options []string) *ExtensionSelectorComponent {
 		selector := NewExtensionSelectorComponent("Pick", options, nil, nil)
@@ -406,7 +407,57 @@ func TestExtensionSelectorComponentHasNoPreviewWithoutOptionsAndCapturesThePageK
 	if !strings.Contains(strings.Join(build([]string{"a"}).Render(120), "\n"), "preview line") {
 		t.Error("a selector with an option lost the preview")
 	}
-	if !build([]string{"a"}).CapturesSelectPageInput() {
-		t.Error("the selector must capture tui.select.pageUp and pageDown")
+	if CapturesViewportInput(build([]string{"a"})) {
+		t.Error("the selector must not capture viewport input")
+	}
+}
+
+func selectorOptionRows(selector *ExtensionSelectorComponent) (rows []string, output string) {
+	output = widthx.StripAnsi(strings.Join(selector.Render(80), "\n"))
+	for line := range strings.SplitSeq(output, "\n") {
+		if strings.Contains(line, "option-") {
+			rows = append(rows, strings.TrimPrefix(strings.TrimSpace(line), "→ "))
+		}
+	}
+	return rows, output
+}
+
+// pi main 3b57ed7e2 test/extension-selector.test.ts "windows long option lists around the selection" (#6688).
+func TestExtensionSelectorWindowsLongOptionListsAroundTheSelection(t *testing.T) {
+	options := make([]string, 15)
+	for i := range options {
+		options[i] = "option-" + strconv.Itoa(i+1)
+	}
+	selector := NewExtensionSelectorComponent("Choose", options, nil, nil)
+	check := func(first, last int, selected, indicator string) {
+		t.Helper()
+		rows, output := selectorOptionRows(selector)
+		if !slices.Equal(rows, options[first:last]) {
+			t.Fatalf("rows = %v, want %v", rows, options[first:last])
+		}
+		if !strings.Contains(output, "→ "+selected) || !strings.Contains(output, "  ("+indicator+")") {
+			t.Fatalf("selection %s / indicator %s missing:\n%s", selected, indicator, output)
+		}
+	}
+	check(0, 10, "option-1", "1/15")
+	for range 7 {
+		selector.HandleInput("\x1b[B")
+	}
+	check(2, 12, "option-8", "8/15")
+	for range 7 {
+		selector.HandleInput("\x1b[B")
+	}
+	check(5, 15, "option-15", "15/15")
+}
+
+func TestExtensionSelectorShortAndEmptyListsHaveNoScrollIndicator(t *testing.T) {
+	short := []string{"option-1", "option-2", "option-3"}
+	rows, output := selectorOptionRows(NewExtensionSelectorComponent("Choose", short, nil, nil))
+	if !slices.Equal(rows, short) || !strings.Contains(output, "→ option-1") || strings.Contains(output, "(1/3)") {
+		t.Fatalf("short list rendered:\n%s", output)
+	}
+	_, output = selectorOptionRows(NewExtensionSelectorComponent("Choose", nil, nil, nil))
+	if !strings.Contains(output, "Choose") || !strings.Contains(output, "↑↓ navigate") || strings.Contains(output, "→") {
+		t.Fatalf("empty list rendered:\n%s", output)
 	}
 }

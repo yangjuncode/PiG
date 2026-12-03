@@ -210,7 +210,11 @@ func (h *Host) trackVirtualModel(me *managedExt, ref VirtualModelRef) {
 	if h.virtualModelOwners == nil {
 		h.virtualModelOwners = make(map[VirtualModelRef]*managedExt)
 	}
+	previous := h.virtualModelOwners[ref]
 	h.virtualModelOwners[ref] = me
+	if previous != nil && previous != me {
+		h.endLingerIfEmptyLocked(previous)
+	}
 }
 
 // untrackVirtualModel records an unregistration. Pi's unregisterVirtualModel removes the model whoever registered it (model-runtime.ts:963-970), so nobody owns it afterwards.
@@ -218,25 +222,27 @@ func (h *Host) untrackVirtualModel(me *managedExt, ref VirtualModelRef) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	me.virtualModels = slices.DeleteFunc(me.virtualModels, func(r VirtualModelRef) bool { return r == ref })
+	previous := h.virtualModelOwners[ref]
 	delete(h.virtualModelOwners, ref)
+	if previous != nil && previous != me {
+		h.endLingerIfEmptyLocked(previous)
+	}
 }
 
 // releaseExtensionAPI removes the registrations of an extension that stopped. A replacement generation that registered the same server or virtual model keeps it: reload registers the successor before it stops its predecessor. A virtual model another extension registered after this one is that extension's and stays.
 func (h *Host) releaseExtensionAPI(me, successor *managedExt) {
+	h.releaseMcpServers(me, successor)
+	h.releaseVirtualModels(me, successor)
+}
+
+// releaseMcpServers removes the MCP servers an extension registered, but those a replacement generation registered too.
+func (h *Host) releaseMcpServers(me, successor *managedExt) {
 	h.mu.Lock()
 	servers := slices.Clone(me.mcpServerNames)
-	var models []VirtualModelRef
-	for _, ref := range me.virtualModels {
-		if h.virtualModelOwners[ref] == me {
-			models = append(models, ref)
-			delete(h.virtualModelOwners, ref)
-		}
-	}
-	me.mcpServerNames, me.virtualModels = nil, nil
+	me.mcpServerNames = nil
 	var keepServers []string
-	var keepModels []VirtualModelRef
 	if successor != nil && successor != me {
-		keepServers, keepModels = successor.mcpServerNames, successor.virtualModels
+		keepServers = successor.mcpServerNames
 	}
 	h.mu.Unlock()
 	path := extConfigOrigin(me.config)
@@ -245,6 +251,24 @@ func (h *Host) releaseExtensionAPI(me, successor *managedExt) {
 			h.providerRuntime.UnregisterMcpServer(path, name)
 		}
 	}
+}
+
+// releaseVirtualModels removes the virtual models an extension registered last, but those a replacement generation registered too.
+func (h *Host) releaseVirtualModels(me, successor *managedExt) {
+	h.mu.Lock()
+	var models []VirtualModelRef
+	for _, ref := range me.virtualModels {
+		if h.virtualModelOwners[ref] == me {
+			models = append(models, ref)
+			delete(h.virtualModelOwners, ref)
+		}
+	}
+	me.virtualModels = nil
+	var keepModels []VirtualModelRef
+	if successor != nil && successor != me {
+		keepModels = successor.virtualModels
+	}
+	h.mu.Unlock()
 	for _, ref := range models {
 		if !slices.Contains(keepModels, ref) {
 			h.providerRuntime.UnregisterVirtualModel(ref.Provider, ref.ID)
@@ -322,6 +346,84 @@ func (h *Host) handleLoadingExec(ctx context.Context, call *CallPayload) (*CallR
 }
 
 // handleMcpServerCheck serves CallCheckMcpServer: the validation and ownership checks of registerMcpServer, which throw to the factory when the call is made (loader.ts:456-468). The registration itself waits for the register frame.
+// handleListMcpResources serves CallListMcpResources through the runtime's registered McpResourceClient.
+func (h *Host) handleListMcpResources(ctx context.Context, call *CallPayload) (*CallResultPayload, error) {
+	var args ListMcpResourcesArgs
+	if len(call.Args) > 0 && string(call.Args) != "null" {
+		if err := json.Unmarshal(call.Args, &args); err != nil {
+			return nil, fmt.Errorf("decode %s: %w", call.Method, err)
+		}
+	}
+	client := h.providerRuntime.McpResourceClient()
+	if client == nil {
+		if args.Server != "" {
+			return nil, errors.New("MCP resources are not available")
+		}
+		result, err := json.Marshal(extension.McpResourcesListResult{Resources: []extension.McpResource{}})
+		return &CallResultPayload{Result: result}, err
+	}
+	extension.CallInitiated(ctx)
+	listed, err := client.ListMcpResources(ctx, args.Server, args.Cursor)
+	if err != nil {
+		return nil, err
+	}
+	if listed.Resources == nil {
+		listed.Resources = []extension.McpResource{}
+	}
+	result, err := json.Marshal(listed)
+	return &CallResultPayload{Result: result}, err
+}
+
+// handleListMcpResourceTemplates serves CallListMcpResourceTemplates through the runtime's registered McpResourceClient.
+func (h *Host) handleListMcpResourceTemplates(ctx context.Context, call *CallPayload) (*CallResultPayload, error) {
+	var args ListMcpResourcesArgs
+	if len(call.Args) > 0 && string(call.Args) != "null" {
+		if err := json.Unmarshal(call.Args, &args); err != nil {
+			return nil, fmt.Errorf("decode %s: %w", call.Method, err)
+		}
+	}
+	client := h.providerRuntime.McpResourceClient()
+	if client == nil {
+		if args.Server != "" {
+			return nil, errors.New("MCP resources are not available")
+		}
+		result, err := json.Marshal(extension.McpResourceTemplatesListResult{ResourceTemplates: []extension.McpResourceTemplate{}})
+		return &CallResultPayload{Result: result}, err
+	}
+	extension.CallInitiated(ctx)
+	listed, err := client.ListMcpResourceTemplates(ctx, args.Server, args.Cursor)
+	if err != nil {
+		return nil, err
+	}
+	if listed.ResourceTemplates == nil {
+		listed.ResourceTemplates = []extension.McpResourceTemplate{}
+	}
+	result, err := json.Marshal(listed)
+	return &CallResultPayload{Result: result}, err
+}
+
+// handleReadMcpResource serves CallReadMcpResource through the runtime's registered McpResourceClient.
+func (h *Host) handleReadMcpResource(ctx context.Context, call *CallPayload) (*CallResultPayload, error) {
+	var args ReadMcpResourceArgs
+	if err := json.Unmarshal(call.Args, &args); err != nil {
+		return nil, fmt.Errorf("decode %s: %w", call.Method, err)
+	}
+	client := h.providerRuntime.McpResourceClient()
+	if client == nil {
+		return nil, errors.New("MCP resources are not available")
+	}
+	extension.CallInitiated(ctx)
+	read, err := client.ReadMcpResource(ctx, args.Server, args.URI)
+	if err != nil {
+		return nil, err
+	}
+	if read.Contents == nil {
+		read.Contents = []extension.McpResourceContents{}
+	}
+	result, err := json.Marshal(read)
+	return &CallResultPayload{Result: result}, err
+}
+
 func (h *Host) handleMcpServerCheck(me *managedExt, call *CallPayload) (*CallResultPayload, error) {
 	var decl McpServerDecl
 	if err := json.Unmarshal(call.Args, &decl); err != nil {
@@ -643,7 +745,7 @@ func (h *Host) makeToolPrepareLoadout(me *managedExt, toolName string) extension
 		if err != nil {
 			return nil
 		}
-		ctx := me.parentCtx
+		ctx := me.ownerContext()
 		if ctx == nil {
 			ctx = context.Background()
 		}

@@ -402,7 +402,7 @@ func (e *encodeState) WriteByte(c byte) error {
 // Grow makes room for n more bytes, doubling the capacity rather than growing by append's smaller steps.
 func (e *encodeState) Grow(n int) {
 	if cap(e.buf)-len(e.buf) < n {
-		grown := make([]byte, len(e.buf), 2*cap(e.buf)+n)
+		grown := make([]byte, len(e.buf), addSize(mulSize(2, cap(e.buf)), n))
 		copy(grown, e.buf)
 		e.buf = grown
 	}
@@ -488,6 +488,8 @@ type encOpts struct {
 	// jsStrings is the JSON.stringify mode of MarshalStringify: U+2028 and U+2029 stay raw, Marshaler output is rewritten by
 	// appendCompactJS, and a StringifyAppender appends its own text. pig additive (lw-json).
 	jsStrings bool
+	// order, when set, gives the member order of the maps it knows (MarshalJSOrdered). pig additive (key-order).
+	order KeyOrder
 }
 
 // stringEscapes is the set of optional escapes appendString writes for opts.
@@ -911,7 +913,7 @@ FieldLoop:
 			(f.omitZero && (f.isZero == nil && fv.IsZero() || (f.isZero != nil && f.isZero(fv)))) {
 			continue
 		}
-		e.WriteByte(next)
+		_ = e.WriteByte(next)
 		next = ','
 		if opts.escapeHTML {
 			e.WriteString(f.nameEscHTML)
@@ -924,7 +926,7 @@ FieldLoop:
 	if next == '{' {
 		e.WriteString("{}")
 	} else {
-		e.WriteByte('}')
+		_ = e.WriteByte('}')
 	}
 }
 
@@ -985,7 +987,14 @@ func (me mapEncoder) encode(e *encodeState, v reflect.Value, opts encOpts) {
 		e.ptrSeen[ptr] = struct{}{}
 		defer delete(e.ptrSeen, ptr)
 	}
-	e.WriteByte('{')
+	_ = e.WriteByte('{')
+
+	if m, keys, ok := orderedMapOf(v, opts); ok {
+		writeOrderedMap(e, m, keys, opts)
+		_ = e.WriteByte('}')
+		e.ptrLevel--
+		return
+	}
 
 	// Extract and sort the keys.
 	var (
@@ -1011,13 +1020,13 @@ func (me mapEncoder) encode(e *encodeState, v reflect.Value, opts encOpts) {
 
 	for i, kv := range sv {
 		if i > 0 {
-			e.WriteByte(',')
+			_ = e.WriteByte(',')
 		}
 		e.Write(appendString(e.AvailableBuffer(), kv.ks, opts.stringEscapes()))
-		e.WriteByte(':')
+		_ = e.WriteByte(':')
 		me.elemEnc(e, kv.v, opts)
 	}
-	e.WriteByte('}')
+	_ = e.WriteByte('}')
 	e.ptrLevel--
 }
 
@@ -1095,15 +1104,15 @@ type arrayEncoder struct {
 }
 
 func (ae arrayEncoder) encode(e *encodeState, v reflect.Value, opts encOpts) {
-	e.WriteByte('[')
+	_ = e.WriteByte('[')
 	n := v.Len()
-	for i := 0; i < n; i++ {
+	for i := range n {
 		if i > 0 {
-			e.WriteByte(',')
+			_ = e.WriteByte(',')
 		}
 		ae.elemEnc(e, v.Index(i), opts)
 	}
-	e.WriteByte(']')
+	_ = e.WriteByte(']')
 }
 
 func newArrayEncoder(t reflect.Type) encoderFunc {
@@ -1568,24 +1577,8 @@ func typeFields(t reflect.Type) structFields {
 		}
 	}
 
-	slices.SortFunc(fields, func(a, b field) int {
-		// sort field by name, breaking ties with depth, then
-		// breaking ties with "name came from json tag", then
-		// breaking ties with index sequence.
-		if c := strings.Compare(a.name, b.name); c != 0 {
-			return c
-		}
-		if c := cmp.Compare(len(a.index), len(b.index)); c != 0 {
-			return c
-		}
-		if a.tag != b.tag {
-			if a.tag {
-				return -1
-			}
-			return +1
-		}
-		return slices.Compare(a.index, b.index)
-	})
+	// Two fields compare equal only when one is the copy this loop made of the other (count[f.typ] > 1), so any sort gives this order.
+	sortFields(fields, compareFieldsByName)
 
 	// Delete all fields that are hidden by the Go rules for embedded fields,
 	// except that fields with JSON tags are promoted.
@@ -1616,9 +1609,8 @@ func typeFields(t reflect.Type) structFields {
 	}
 
 	fields = out
-	slices.SortFunc(fields, func(i, j field) int {
-		return slices.Compare(i.index, j.index)
-	})
+	// The index sequences of the fields that survive are distinct.
+	sortFields(fields, compareFieldsByIndex)
 
 	for i := range fields {
 		f := &fields[i]
@@ -1634,6 +1626,65 @@ func typeFields(t reflect.Type) structFields {
 		}
 	}
 	return structFields{fields, exactNameIndex, foldedNameIndex}
+}
+
+// compareFieldsByName orders fields by name, breaking ties with depth, then
+// breaking ties with "name came from json tag", then
+// breaking ties with index sequence.
+func compareFieldsByName(a, b *field) int {
+	if c := strings.Compare(a.name, b.name); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(len(a.index), len(b.index)); c != 0 {
+		return c
+	}
+	if a.tag != b.tag {
+		if a.tag {
+			return -1
+		}
+		return +1
+	}
+	return slices.Compare(a.index, b.index)
+}
+
+// compareFieldsByIndex orders fields by index sequence.
+func compareFieldsByIndex(a, b *field) int {
+	return slices.Compare(a.index, b.index)
+}
+
+// sortFields sorts fields in place by cmp with a heap sort: no allocation, no reflection, and no copy of package slices' sort compiled for field. typeFields runs it twice for each struct type, in the first use of the type:
+//   - sort.Slice allocated three objects a call (the slice in an interface, reflectlite's swapper and its temporary), six for each type: BenchmarkAgentMessageMarshalJSON read 145 allocs/op in the alloc-baseline gate where 136 is the baseline;
+//   - slices.SortFunc allocates nothing, but compiles a copy of pdqsort for field (28,672 bytes of the stripped pig);
+//   - internal/sortx, which does neither, cannot be imported from this module.
+//
+// A heap sort is not stable. Both calls give it keys that differ, except for the copy of a field that typeFields appends (a field reached twice at one depth), which is byte for byte the field it copies: every correct sort leaves the same fields in every place.
+func sortFields(fields []field, cmp func(a, b *field) int) {
+	n := len(fields)
+	for i := (n - 1) / 2; i >= 0; i-- {
+		siftDownFields(fields, i, n, cmp)
+	}
+	for end := n - 1; end > 0; end-- {
+		fields[0], fields[end] = fields[end], fields[0]
+		siftDownFields(fields, 0, end, cmp)
+	}
+}
+
+// siftDownFields restores the max-heap property of fields[:hi] below root.
+func siftDownFields(fields []field, root, hi int, cmp func(a, b *field) int) {
+	for {
+		child := 2*root + 1
+		if child >= hi {
+			return
+		}
+		if child+1 < hi && cmp(&fields[child], &fields[child+1]) < 0 {
+			child++
+		}
+		if cmp(&fields[root], &fields[child]) >= 0 {
+			return
+		}
+		fields[root], fields[child] = fields[child], fields[root]
+		root = child
+	}
 }
 
 // dominantField looks through the fields, all of which are known to

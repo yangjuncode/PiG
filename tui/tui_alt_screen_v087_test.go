@@ -91,8 +91,8 @@ func columnOf(row, needle string, last bool) int {
 
 func transcriptOverDock(transcript Component, dock Component, dockBasis *int) *VStack {
 	return NewVStack([]StackEntry{
-		{Component: transcript, StackEntryOptions: StackEntryOptions{Basis: new(0), Grow: new(1), MinSize: new(1)}},
-		{Component: dock, StackEntryOptions: StackEntryOptions{Basis: dockBasis, Shrink: new(0), MinSize: new(1)}},
+		{Component: transcript, Basis: new(0), Grow: new(1), MinSize: new(1)},
+		{Component: dock, Basis: dockBasis, Shrink: new(0), MinSize: new(1)},
 	}, StackOptions{})
 }
 
@@ -218,8 +218,8 @@ func TestAltScreenDoesNotRedispatchMissesThroughHorizontalLayouts(t *testing.T) 
 	h := newAltHarness(t, 20, 2, TuiAltScreenOptions{})
 	list := &mouseProbe{lines: []string{"A", "B"}, result: &TuiMouseEventResult{Handled: true}}
 	h.tui.SetLayoutRoot(NewHStack([]StackEntry{
-		{Component: list, StackEntryOptions: StackEntryOptions{Basis: new(10)}},
-		{Component: NewText("plain"), StackEntryOptions: StackEntryOptions{Basis: new(10)}},
+		{Component: list, Basis: new(10)},
+		{Component: NewText("plain"), Basis: new(10)},
 	}, StackOptions{}))
 	h.start()
 	h.send("\x1b[<0;15;1M", "\x1b[<0;15;1m")
@@ -283,6 +283,12 @@ func TestAltScreenRightClickPasteOnlyOnWindowsOutsideVSCode(t *testing.T) {
 	h.send("\x1b[<2;1;1M")
 	if pastes != 1 {
 		t.Fatal("VS Code handles its own right-click paste")
+	}
+	// Port of Pi main 165c70df953c62e82a2d0ea88f01af5267a39ef2
+	t.Setenv("TERM_PROGRAM", "Tabby")
+	h.send("\x1b[<2;1;1M")
+	if pastes != 1 {
+		t.Fatal("Tabby handles its own right-click paste")
 	}
 	altScreenPlatform = "linux"
 	unsetEnvForTest(t, "TERM_PROGRAM")
@@ -431,6 +437,17 @@ func TestAltScreenModifiedNavigationReachesFocusedComponent(t *testing.T) {
 // "supports configurable keyboard viewport navigation with four rows of page
 // overlap" with Ctrl+Home and Ctrl+End in rxvt form for the edges.
 func TestAltScreenKeyboardNavigationHasFourRowsOfPageOverlap(t *testing.T) {
+	checkAltScreenKeyboardNavigation(t)
+}
+
+// The same navigation in a terminal that scroll regions are trusted in (TERM set, as on a developer's Mac): the frames then scroll the rows that moved, and the harness must read the screen they leave.
+func TestAltScreenKeyboardNavigationOnAScrollRegionTerminal(t *testing.T) {
+	t.Setenv("TERM", "xterm-256color")
+	checkAltScreenKeyboardNavigation(t)
+}
+
+func checkAltScreenKeyboardNavigation(t *testing.T) {
+	t.Helper()
 	useAltScreenBindings(t, nil)
 	h := newAltHarness(t, 20, 8, TuiAltScreenOptions{})
 	h.tui.Add(NewText(numberedLines(12)))
@@ -735,6 +752,10 @@ func TestAltScreenDoubleClickJoinsSlashAndHyphenSegments(t *testing.T) {
 	for _, tc := range []struct{ line, needle string }{
 		{"extensions/starline/fixed-editor/compositor.ts", "starline"},
 		{"earendil-works/pi-tui", "works"},
+		// Pi ff6896471: iTerm2's word characters also join ~ . \\ + _ (tui-alt-screen.test.ts "double-click joins ...").
+		{"~/.pi/agent/settings.json", "agent"},
+		{"~\\Documents\\pi", "Documents"},
+		{"foo+bar", "bar"},
 	} {
 		var copied []string
 		h := newAltHarness(t, 80, 1, TuiAltScreenOptions{CopySelection: func(text string) error { copied = append(copied, text); return nil }})

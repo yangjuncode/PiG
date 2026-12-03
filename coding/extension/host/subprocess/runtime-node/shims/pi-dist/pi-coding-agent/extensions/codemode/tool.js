@@ -21,7 +21,7 @@
  * so each branch sees the values written on its own path.
  */
 import { join } from "node:path";
-import { renderToolOutputType, renderToolSample, toCodemodeIdentifier } from "../../../pi-codemode/declarations.js";
+import { renderToolOutputType, renderToolSample, resolveSchemaRef, toCodemodeIdentifier, } from "../../../pi-codemode/declarations.js";
 import { CODEMODE_SOURCE_GRAMMAR } from "../../../pi-codemode/source.js";
 import { Type } from "../../../../typebox.mjs";
 import { getDocsPath } from "../../config.js";
@@ -160,39 +160,86 @@ export function createCodemodeDescription(tools, options = {}) {
 }
 /**
  * The field names of an object schema, `{ output, exit_code, full_output_path? }`, with the fields of
- * object-typed fields `depth` levels deep: `{ content, structuredContent?: { results } }`. Undefined
- * for other schemas.
+ * object-typed fields `depth` levels deep: `{ content, structuredContent?: { results } }`, and the
+ * value of `const` fields: `{ action: "start", id }`. Undefined for other schemas. Local `$ref`s resolve
+ * against `root`.
  */
-function describeFields(schema, depth) {
-    if (typeof schema !== "object" || schema === null)
+function describeFields(schema, root, depth) {
+    const resolved = followRef(schema, root);
+    if (typeof resolved !== "object" || resolved === null)
         return undefined;
-    const { type, properties, required } = schema;
+    const { type, properties, required } = resolved;
     if (type !== "object" || typeof properties !== "object" || properties === null)
         return undefined;
     const requiredNames = new Set(Array.isArray(required) ? required : []);
     const fields = Object.entries(properties).map(([name, field]) => {
-        const nested = depth > 0 ? describeFields(field, depth - 1) : undefined;
+        const constValue = followRef(field, root)?.const;
+        const nested = constValue !== undefined
+            ? JSON.stringify(constValue)
+            : depth > 0
+                ? describeFields(field, root, depth - 1)
+                : undefined;
         return `${name}${requiredNames.has(name) ? "" : "?"}${nested ? `: ${nested}` : ""}`;
     });
     return `{ ${fields.join(", ")} }`;
 }
 /**
  * What a script call resolves to, in one line: `a string`, the field names of an object (see
- * {@link describeFields}), or the rendered type for anything else.
+ * {@link describeFields}), the field names of each object in a union, the rendered type when it
+ * fits on one line, or a pointer to `describeTool()` for anything longer. The full type of a large
+ * schema would otherwise be sent with every request (#11501).
  */
-function describeOutput(schema) {
+function describeOutput(name, schema) {
     const type = renderToolOutputType(schema);
     if (type === "string")
         return "a string";
-    const fields = describeFields(schema, 1);
-    return `\`${fields ?? type.replace(/\s+/g, " ")}\``;
+    const fields = schema === undefined ? undefined : (describeFields(schema, schema, 1) ?? describeUnionFields(schema, schema));
+    if (fields)
+        return `\`${fields}\``;
+    if (!type.includes("\n"))
+        return `\`${type}\``;
+    return `a value; \`await describeTool(${JSON.stringify(name)})\` shows its type`;
+}
+/**
+ * The field names of each variant of an `anyOf`/`oneOf` whose variants are all objects, joined by
+ * `|`.
+ */
+function describeUnionFields(schema, root) {
+    const resolved = followRef(schema, root);
+    if (typeof resolved !== "object" || resolved === null)
+        return undefined;
+    const { anyOf, oneOf } = resolved;
+    const variants = anyOf ?? oneOf;
+    if (!Array.isArray(variants) || variants.length === 0)
+        return undefined;
+    const described = variants.map((variant) => describeFields(variant, root, 0));
+    return described.every((fields) => fields !== undefined) ? described.join(" | ") : undefined;
+}
+/**
+ * The subschema the local `$ref` chain of `schema` names in `root`, so MCP output schemas that put their models in
+ * `$defs` still show field names. Remote, missing, and cyclic references stop at the schema holding them.
+ */
+function followRef(schema, root) {
+    const seen = new Set();
+    let current = schema;
+    while (typeof current === "object" && current !== null && !seen.has(current)) {
+        const ref = current.$ref;
+        if (typeof ref !== "string")
+            break;
+        const target = resolveSchemaRef(ref, root);
+        if (target === undefined)
+            break;
+        seen.add(current);
+        current = target;
+    }
+    return current;
 }
 /**
  * A declared tool's description followed by how scripts call it and what the call resolves to. The
  * arguments are the tool's declared parameters, so they are not repeated.
  */
 function describeScriptCall(tool) {
-    return `${tool.description.trim()}\n\nCodemode: \`tools.${toCodemodeIdentifier(tool.name)}(args)\` resolves to ${describeOutput(toCodemodeDeclaration(tool).outputSchema)}.`;
+    return `${tool.description.trim()}\n\nCodemode: \`tools.${toCodemodeIdentifier(tool.name)}(args)\` resolves to ${describeOutput(tool.name, toCodemodeDeclaration(tool).outputSchema)}.`;
 }
 /**
  * How the codemode tool presents tools that are both declared and callable from scripts:

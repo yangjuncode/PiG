@@ -1,5 +1,10 @@
 # Settings
 
+> **Differs from Pi, or easy to get wrong**
+> - Settings live in `~/.pig/agent/settings.json` and `<project>/.pig/settings.json`, never `~/.pi` or `.pi/` (D2).
+> - The project file loads only in a trusted project. With `-p` there is no prompt and PiG ignores it: pass `--approve` ([project trust](trust.md)).
+> - `pig status` shows the project trust decision and marks resources that an untrusted project's run ignores.
+
 PiG reads settings from `~/.pig/agent/settings.json`. The file is optional. Every
 key is optional, and a key you leave out keeps its default.
 
@@ -16,7 +21,10 @@ to move only this directory.
 ```
 
 Use `/settings` to change a setting from inside a session. PiG writes the file
-for you and applies the change without a restart.
+for you and applies the change without a restart. When the file cannot be
+written, PiG prints `Failed to save settings: <error>`, so you know the change
+will not survive a restart; Pi 1.7.0 reports the failed write only in the
+settings warnings of a later start (D633).
 
 ## Where PiG reads settings
 
@@ -42,7 +50,7 @@ the value depends on what it detects.
 |---|---|---|---|
 | `defaultProvider` | string |  | Provider for the saved default model. Set it with `defaultModel`. |
 | `defaultModel` | string |  | Model ID within `defaultProvider`, without a provider prefix. A qualified ID such as `github-copilot/gpt-6-sol` is not supported here. |
-| `defaultThinkingLevel` | string |  | Thinking level applied to a new session. |
+| `defaultThinkingLevel` | string | `medium` | Thinking level applied to a new session: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`. |
 | `modelThinkingLevels` | object |  | Thinking level for a new session per model, keyed by `provider/modelId`. It overrides `defaultThinkingLevel`. |
 | `enabledModels` | string[] | `all` | Models offered in the model selector. |
 | `thinkingBudgets` | object |  | Token budget per thinking level: `minimal`, `low`, `medium`, `high`. |
@@ -51,7 +59,7 @@ the value depends on what it detects.
 | `httpProxy` | string | unset | Global HTTP/HTTPS proxy URL. Sets only absent `HTTP_PROXY` and `HTTPS_PROXY` environment variables. Provider requests use CONNECT tunnels; `NO_PROXY` controls bypasses. |
 | `websocketConnectTimeoutMs` | number | provider default | WebSocket opening-handshake timeout in milliseconds. `0` or `"disabled"` turns it off. Explicit request options override the setting. |
 | `httpIdleTimeoutMs` | number | `300000` | Idle timeout for provider requests, in milliseconds. `0` or `"disabled"` turns it off. |
-| `cacheWarming` | string | `streaming` | `off`, `streaming`, or `idle`. Keeps the provider's prompt cache warm with periodic requests. Global setting only: PiG ignores it in a project file. See [cache warming](#cache-warming). |
+| `cacheWarming` | string | `idle` | `off`, `streaming`, or `idle`. Keeps the provider's prompt cache warm with periodic requests. Global setting only: PiG ignores it in a project file. See [cache warming](#cache-warming). |
 
 ### Cache warming
 
@@ -61,9 +69,9 @@ limit shortly before the prompt cache expires, so the next request reads the
 cache instead of writing it again at full price.
 
 - `off`: PiG never sends refreshes.
-- `streaming`: only while the agent is running. This is the default.
+- `streaming`: only while the agent is running.
 - `idle`: while the agent runs, and between runs for up to 30 minutes after
-  the last request.
+  the last request. This is the default.
 
 A refresh is sent only when the model declares a prompt cache lifetime and PiG
 expects it to save at least $0.05 in avoided cache-miss cost. Warming stops when
@@ -115,8 +123,9 @@ set it in `~/.pig/agent/settings.json`:
 | `showHardwareCursor` | boolean | `false` | Show the terminal's own cursor. |
 | `markdown` | object |  | Markdown rendering: `codeBlockIndent`, `mermaid`. |
 | `quietStartup` | boolean | `false` | Suppress the startup banner. |
-| `collapseChangelog` | boolean | `false` | Show a condensed changelog. |
+| `collapseChangelog` | boolean | `false` | Show a condensed changelog. Also condenses extension Package changelogs to one line per Package. |
 | `lastChangelogVersion` | string |  | Last changelog version shown. PiG writes this. |
+| `extensionChangelogVersions` | object |  | Last seen changelog version per extension package, keyed by package source and scope. PiG writes this. |
 
 ## Images and terminal
 
@@ -163,6 +172,7 @@ in the 256-color palette, as Pi does. See [terminal setup](terminal-setup.md).
 | `shellCommandPrefix` | string |  | Prefix applied to every shell command. |
 | `externalEditor` | string |  | Editor opened by `app.editor.external`. |
 | `npmCommand` | string[] | `["npm"]` | Command and arguments used to run npm for package lookup and installation. |
+| `selfUpdateCommand` | string[] | none | Command and arguments `pig update` runs to update PiG itself, with `{packageName}`, `{version}` and `{installSpec}` placeholders. `PI_SELF_UPDATE_COMMAND` takes precedence. **Can only be set in agent-directory settings.** |
 
 ## Tools
 
@@ -185,13 +195,12 @@ The built-in tools are `read`, `bash`, `powershell`, `edit`, `write`, `grep`,
 `find`, and `ls`. The CLI tool options override this setting for one run. See
 [Tools](commands.md#tools).
 
-## Notices
+## Updates and warnings
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `warnings` | object | see meaning | Warning toggles: `anthropicExtraUsage` (default `true`) warns when Anthropic subscription auth may use paid extra usage. |
-| `showCacheMissNotices` | boolean |  | Report a prompt cache miss and each successful cache-warming refresh. |
-| `enableInstallTelemetry` | boolean | `true` | Gate for the anonymous install/update ping and the pig-branded OpenRouter, NVIDIA, and Cloudflare attribution headers. When on, PiG sends one HTTPS GET carrying only your PiG version (`?version=<version>`) and PiG's `User-Agent` header to `https://pi-in-go.dev/api/report-install`, after a fresh install and after an update that has new changelog entries, and at no other time. The site stores one data point (the version and arrival time) per call and never logs your IP address or User-Agent. Set to `false`, or set `PI_TELEMETRY=0`, to opt out; `PI_OFFLINE=1` also stops it. Override with `PI_TELEMETRY`. |
+| `notices` | object |  | Transcript notice toggles (`notices.cacheMisses`, `notices.cacheWarming`, `notices.compactionCosts`, `notices.reasoningDrops`), all `false` by default. Legacy `showCacheMissNotices` is migrated to all four. |
 | `enableAnalytics` | boolean | `false` | Opt in to analytics data sharing. PiG stores the choice; nothing sends data. |
 | `trackingId` | string |  | Analytics tracking identifier. PiG writes this on the first opt-in and keeps it when you toggle `enableAnalytics`. Bug reports omit it. |
 | `deviceId` | string |  | Stable random ID of this installation. PiG writes it to the global settings file the first time a sign-in needs it and ignores a `deviceId` in a project file. Bug reports omit it. |

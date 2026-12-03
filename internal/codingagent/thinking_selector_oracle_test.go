@@ -32,12 +32,11 @@ type thinkingResult struct {
 }
 
 // randomThinkingProbes draws a subset of the levels in order, a current and a default level (or none), widths from 8 to 100, bindings and key
-// scripts mixing list keys, search text, cursor and word editing, paste, and the save key. PageUp and PageDown stay out: Pi 1.1.0 has no select
-// page keys and Pig pages the selection (D155, Pi PR #7680).
+// scripts mixing list keys, search text, cursor and word editing, paste, and the save key. PageUp and PageDown page the SelectList.
 func randomThinkingProbes(bindings []map[string][]string) []thinkingProbe {
 	rng := rand.New(rand.NewSource(20261028))
 	all := []string{"off", "minimal", "low", "medium", "high", "xhigh"}
-	keys := []string{"\x1b[A", "\x1b[B", "\r", "\n", "\x1b", "\x03", "\x13", "\x7f", "\x1b[3~", "\x1b[D", "\x1b[C", "\x01", "\x05", "\x17", "\x15", "h", "i", "m", "o", "x", "l", "e", "é", "日", " ", "\x1b[200~med\x1b[201~", "\x1b[1;5D", "\x1b[H", "\x1b[F", "\t"}
+	keys := []string{"\x1b[A", "\x1b[B", "\x1b[5~", "\x1b[6~", "\r", "\n", "\x1b", "\x03", "\x13", "\x7f", "\x1b[3~", "\x1b[D", "\x1b[C", "\x01", "\x05", "\x17", "\x15", "h", "i", "m", "o", "x", "l", "e", "é", "日", " ", "\x1b[200~med\x1b[201~", "\x1b[1;5D", "\x1b[H", "\x1b[F", "\t"}
 	var probes []thinkingProbe
 	for range 400 {
 		var levels []string
@@ -55,7 +54,7 @@ func randomThinkingProbes(bindings []map[string][]string) []thinkingProbe {
 		}
 		probe.Keys = make([]string, 1+rng.Intn(14))
 		for i := range probe.Keys {
-			probe.Keys[i] = keys[rng.Intn(len(keys))]
+			probe.Keys[i] = dictionaryFree(keys[rng.Intn(len(keys))])
 		}
 		probes = append(probes, probe)
 	}
@@ -66,6 +65,7 @@ func randomThinkingProbes(bindings []map[string][]string) []thinkingProbe {
 // highlighted level, up/down/confirm/cancel drive the list (wrapping), and every other key edits the search whose Input submit
 // (LF or tui.input.submit) selects, then the list is rebuilt around the previously highlighted level.
 func TestThinkingSelectorInputMatchesPi(t *testing.T) {
+	restoreStartupTheme(t)
 	levels := []string{"off", "minimal", "low", "medium", "high", "xhigh"}
 	scripts := [][]string{
 		{"\x1b[A"},
@@ -83,6 +83,8 @@ func TestThinkingSelectorInputMatchesPi(t *testing.T) {
 		{"\x13"},
 		{"\x1b[B", "\x13", "\x1b[B", "\x13"},
 		{"m", "\x1b[D", "x", "\x17", "\r"},
+		// Pi 5bcf370a5 (#12334): a key that leaves the query unchanged does not rebuild the list.
+		{"m", "\x1b[B", "\x1b[D", "\x1b[H", "\x1b[F", "\r"},
 	}
 	bindings := []map[string][]string{
 		nil,
@@ -128,11 +130,7 @@ func TestThinkingSelectorInputMatchesPi(t *testing.T) {
 	if err := json.Unmarshal(output, &expected); err != nil {
 		t.Fatal(err)
 	}
-	previousTheme, previousCaps := tui.ActiveTheme(), tui.GetCapabilities()
-	t.Cleanup(func() {
-		tui.SetCapabilities(previousCaps)
-		tui.SetTheme(previousTheme.Name)
-	})
+	restoreStartupTheme(t)
 	failures := 0
 	for i, probe := range probes {
 		tui.SetCapabilities(tui.TerminalCapabilities{TrueColor: true})

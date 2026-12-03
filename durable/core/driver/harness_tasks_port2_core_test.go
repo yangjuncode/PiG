@@ -78,8 +78,8 @@ type (
 // harness-tasks.test.ts:188 "commits results with entries atomically, keeps memos until terminal, and retires task documents".
 func TestCoreTaskCommitsResultsWithEntriesKeepsMemosUntilTerminalAndRetiresDocuments(t *testing.T) {
 	progress := durable.DefineDoc(durable.DocDefinition[progressLines]{
-		CommonDocDefinition: durable.CommonDocDefinition[progressLines]{Kind: "test.task-progress", Version: 1, Initial: func() progressLines { return progressLines{Lines: []string{}} }, CheckpointWhen: func(progressLines, []durable.Op, durable.CheckpointInfo) bool { return false }},
-		DocumentSemantics:   durable.DocumentSemantics{Scope: durable.ScopeTask},
+		Kind: "test.task-progress", Version: 1, Initial: func() progressLines { return progressLines{Lines: []string{}} }, CheckpointWhen: func(progressLines, []durable.Op, durable.CheckpointInfo) bool { return false },
+		Scope: durable.ScopeTask,
 	})
 	answer := durable.DefineEntry[durable.Never]("answer")
 	child := quickTask("test.child")
@@ -282,8 +282,8 @@ type runtimeNotes struct {
 // harness-tasks.test.ts:579 "reads committed documents and context through the runtime, and forwards the clock and reports".
 func TestCoreTaskReadsCommittedDocumentsAndContextThroughTheRuntimeAndForwardsClockAndReports(t *testing.T) {
 	notes := durable.DefineDoc(durable.DocDefinition[runtimeNotes]{
-		CommonDocDefinition: durable.CommonDocDefinition[runtimeNotes]{Kind: "test.runtime-notes", Version: 1, Initial: func() runtimeNotes { return runtimeNotes{} }, CheckpointWhen: func(runtimeNotes, []durable.Op, durable.CheckpointInfo) bool { return false }},
-		DocumentSemantics:   durable.DocumentSemantics{Scope: durable.ScopeConversation, History: durable.HistoryRewindable, Fork: durable.ForkAsOf},
+		Kind: "test.runtime-notes", Version: 1, Initial: func() runtimeNotes { return runtimeNotes{} }, CheckpointWhen: func(runtimeNotes, []durable.Op, durable.CheckpointInfo) bool { return false },
+		Scope: durable.ScopeConversation, History: durable.HistoryRewindable, Fork: durable.ForkAsOf,
 	})
 	captured := make(chan stepRuntime, 1)
 	var mu sync.Mutex
@@ -321,9 +321,9 @@ func TestCoreTaskReadsCommittedDocumentsAndContextThroughTheRuntimeAndForwardsCl
 	var reports []string
 	h, root := openTasksWith(t, harness.HarnessOptions{
 		Now: func() float64 { return 1234 },
-		OnReport: func(err error, _ durable.ReportInfo) {
+		OnReport: func(report durable.Report) {
 			reportsMu.Lock()
-			reports = append(reports, err.Error())
+			reports = append(reports, report.Error.Error())
 			reportsMu.Unlock()
 		},
 	}, reader.Erased())
@@ -356,22 +356,20 @@ func TestCoreTaskReadsCommittedDocumentsAndContextThroughTheRuntimeAndForwardsCl
 		t.Fatalf("reports %v, want [reported]", reports)
 	}
 	reportsMu.Unlock()
-	// The step after the phase ends the invocation (upstream awaits one flush before it looks).
+	// The step after the phase ends the invocation, after the outcome the wait returned on; the end marks the invocation ended before it
+	// cancels the runtime signal.
 	rt := <-captured
-	endedBy := func(what string, call func() error) {
+	<-rt.Signal().Done()
+	ended := func(what string, err error) {
 		t.Helper()
-		var err error
-		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
-			if err = call(); err != nil {
-				break
-			}
-		}
 		if err == nil || !strings.Contains(err.Error(), "invocation has ended") {
 			t.Fatalf("%s after the end = %v", what, err)
 		}
 	}
-	endedBy("snapshot", func() error { _, err := rt.SnapshotErased(t.Context(), notes, root.Id()); return err })
-	endedBy("context", func() error { _, err := rt.Context(t.Context(), root.Id(), nil); return err })
+	_, err := rt.SnapshotErased(t.Context(), notes, root.Id())
+	ended("snapshot", err)
+	_, err = rt.Context(t.Context(), root.Id(), nil)
+	ended("context", err)
 }
 
 // The ContextView of a conversation with entries: contributions and messages are ai.Message values, decoded by role (the plain
@@ -602,7 +600,7 @@ func TestCoreCloseSealsAdmissionBeforeSignallingHandlersAndStopsWatchesBeforeJoi
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if watchEnd.Reason != durable.WatchEnded {
+	if watchEnd.Kind != durable.WatchEnded {
 		t.Fatalf("watch ended %+v, want ended", watchEnd)
 	}
 }

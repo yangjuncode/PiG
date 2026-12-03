@@ -44,12 +44,29 @@ func hashGoModule(root string) string {
 	if !info.IsDir() {
 		return hashTree(abs)
 	}
-	return hashGoModuleFS(os.DirFS(abs), abs)
+	return hashGoModuleFS(newSharedDirFS(abs), abs)
 }
 
 // GoModuleSourceDigest is hashGoModule's identity as a digest for build locks: an error identity is returned as an error.
 func GoModuleSourceDigest(root string) (string, error) {
 	digest := hashGoModule(root)
+	if after, ok := strings.CutPrefix(digest, "error:"); ok {
+		return "", errors.New(after)
+	}
+	return digest, nil
+}
+
+// GoModuleContentDigest is the digest of hashGoModule's source set alone, without the module's location: two copies of one module at
+// different paths have the same digest, and a file whose time changed keeps it.
+func GoModuleContentDigest(root string) (string, error) {
+	abs, err := filepath.Abs(root)
+	if err != nil {
+		return "", err
+	}
+	if abs, err = filepath.EvalSymlinks(abs); err != nil {
+		return "", err
+	}
+	digest := hashGoModuleFS(newSharedDirFS(abs), "")
 	if after, ok := strings.CutPrefix(digest, "error:"); ok {
 		return "", errors.New(after)
 	}
@@ -65,11 +82,7 @@ func hashGoModuleFSTracked(fsys fs.FS, label string, vanish *VanishTracker) stri
 	h := sha256.New()
 	h.Write([]byte(label))
 	h.Write([]byte{0})
-	add := func(name string) error {
-		data, err := fs.ReadFile(fsys, name)
-		if err != nil {
-			return err
-		}
+	add := func(name string, data []byte) error {
 		h.Write([]byte(name))
 		h.Write([]byte{0})
 		h.Write(data)
@@ -85,7 +98,7 @@ func hashGoModuleFSTracked(fsys fs.FS, label string, vanish *VanishTracker) stri
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-func hashGoModuleDir(fsys fs.FS, dir string, add func(string) error, vanish *VanishTracker) error {
+func hashGoModuleDir(fsys fs.FS, dir string, add func(name string, data []byte) error, vanish *VanishTracker) error {
 	entries, err := fs.ReadDir(fsys, dir)
 	if err != nil {
 		// A directory deleted after its parent listed it held no source of this build.
@@ -115,41 +128,63 @@ func hashGoModuleDir(fsys fs.FS, dir string, add func(string) error, vanish *Van
 			return err
 		}
 	}
-	var sources []string
+	// A .go source is read once, for its //go:embed patterns, and those bytes are the ones hashed; the other sources are read where they are hashed.
+	type source struct {
+		name   string
+		data   []byte
+		loaded bool
+	}
+	var sources []source
 	var embeds []string
 	hasGo := false
 	for _, name := range files {
 		switch {
 		case dir == "." && (name == "go.mod" || name == "go.sum"):
-			sources = append(sources, name)
+			sources = append(sources, source{name: name})
 		case ignoredByGo(name):
 		case strings.HasSuffix(name, "_test.go"):
 		case strings.HasSuffix(name, ".go"):
 			hasGo = true
-			sources = append(sources, name)
 			data, err := fs.ReadFile(fsys, path.Join(dir, name))
 			if err != nil {
 				return err
 			}
+			sources = append(sources, source{name: name, data: data, loaded: true})
 			embeds = append(embeds, embedPatterns(data)...)
 		case goSourceExtensions[path.Ext(name)]:
-			sources = append(sources, name)
+			sources = append(sources, source{name: name})
 		}
 	}
+	addSource := func(s source) error {
+		//portlint:allow pathseparators fsys is an io/fs.FS: dir and s.name are slash-separated fs names on every platform
+		name := path.Join(dir, s.name)
+		if s.loaded {
+			return add(name, s.data)
+		}
+		data, err := fs.ReadFile(fsys, name)
+		if err != nil {
+			return err
+		}
+		return add(name, data)
+	}
 	if hasGo {
-		for _, name := range sources {
-			if err := add(path.Join(dir, name)); err != nil {
+		for _, s := range sources {
+			if err := addSource(s); err != nil {
 				return err
 			}
 		}
 		for _, name := range embeddedFiles(fsys, dir, embeds) {
-			if err := add(name); err != nil {
+			data, err := fs.ReadFile(fsys, name)
+			if err != nil {
+				return err
+			}
+			if err := add(name, data); err != nil {
 				return err
 			}
 		}
 	} else if dir == "." {
-		for _, name := range sources {
-			if err := add(name); err != nil {
+		for _, s := range sources {
+			if err := addSource(s); err != nil {
 				return err
 			}
 		}

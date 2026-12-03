@@ -1,7 +1,7 @@
 // The context read an invocation gets: Pi's options object ({at}) and immutable records (context.ts kept ranges).
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import type { Context } from "@earendil-works/chord"
+import type { Context } from "@earendil-works/chord/context"
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context"
 import { invocationApi } from "../src/facade/hostapi.ts"
 
@@ -28,7 +28,7 @@ import { invocationBinding } from "../src/facade/hostapi.ts"
 
 test("an invocation's reads reject as 'invocation has ended' once it ended, including a wait the core cancelled for it", async () => {
   let fail!: (error: Error) => void
-  const client = { api: (_op: string) => new Promise((_, reject) => { fail = reject }) } as never
+  const client = { api: (_op: string) => new Promise((_, reject) => { fail = reject }), awaitWait: (promise: Promise<unknown>) => promise } as never
   const { binding, end } = invocationBinding(7, undefined)
   const api = invocationApi({ client }, { taskId: 7, conversationId: 3 }, binding)
   const waiting = api.waitForTask(9, BACKGROUND_CONTEXT)

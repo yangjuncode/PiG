@@ -12,7 +12,7 @@ import (
 
 	"github.com/MichaelKinsy/PiG/coding/source"
 	"github.com/MichaelKinsy/PiG/internal/changeobservers"
-	"github.com/MichaelKinsy/PiG/internal/jsstring"
+	"github.com/MichaelKinsy/PiG/internal/jsstring/localecompare"
 	"github.com/MichaelKinsy/PiG/tui/widthx"
 )
 
@@ -155,10 +155,7 @@ func (t *Theme) WithColorMode(mode TerminalColorMode) *Theme {
 // currentColorMode mirrors createTheme's default mode:
 // getCapabilities().trueColor ? "truecolor" : "256color".
 func currentColorMode() TerminalColorMode {
-	if GetCapabilities().TrueColor {
-		return TerminalColorModeTrueColor
-	}
-	return TerminalColorMode256
+	return GetTerminalColorMode()
 }
 
 // storeActiveTheme activates t in the color mode the terminal supports now,
@@ -214,13 +211,6 @@ const (
 
 type TerminalTheme string
 
-// RgbColor preserves JavaScript numeric channels, including NaN when an overflowing channel is scaled by an infinite maximum.
-type RgbColor struct {
-	R float64
-	G float64
-	B float64
-}
-
 // GetFgAnsi returns the opening escape sequence of a foreground token; faint tokens include SGR 2, which "\x1b[22m" closes.
 // Mirrors upstream theme.getFgAnsi(tokenName).
 // Like upstream it panics with `Unknown theme color: <token>` for a token the theme does not define (theme.ts:tokenAnsi).
@@ -235,7 +225,12 @@ func (t *Theme) GetFgAnsi(token string) string {
 	return ansi
 }
 
-func unknownThemeColor(token string) error { return fmt.Errorf("Unknown theme color: %s", token) }
+// unknownThemeColorError is the Error theme.ts fg, bg, getFgAnsi and getBgAnsi throw for a token the theme does not define.
+type unknownThemeColorError struct{ token string }
+
+func (e unknownThemeColorError) Error() string { return "Unknown theme color: " + e.token }
+
+func unknownThemeColor(token string) error { return unknownThemeColorError{token} }
 
 // GetBgAnsi returns the opening escape sequence of a background token.
 // Mirrors upstream theme.getBgAnsi(tokenName).
@@ -487,11 +482,13 @@ func SetThemeByName(name string, enableWatcher ...bool) {
 }
 
 // SetThemeByNameChecked is SetThemeByName that reports why a theme could not be activated; the system theme is active then (theme.ts setTheme's `{ success: false, error }`).
+// A name that is neither built in nor registered is the file <custom themes directory>/<name>.json (theme.ts loadTheme, loadThemeJson): it loads by its file name, and when it exists and fails the error is the loader's reason, not "Theme not found".
 func SetThemeByNameChecked(name string, enableWatcher ...bool) error {
 	themeMutationMu.Lock()
 	defer themeMutationMu.Unlock()
 	watch := len(enableWatcher) > 0 && enableWatcher[0]
 	if r := globalRegistry.Load(); r != nil {
+		// pig divergence (D645): the registry holds own entries, so a theme named like an Object.prototype member (constructor, toString, __proto__) is a theme that does not exist; Pi's `name in builtinThemes` on a plain object takes it for a built-in theme and setTheme fails with "Cannot convert undefined or null to object".
 		if t := r.Get(name); t != nil {
 			storeActiveTheme(t)
 			noteSelectedTheme(name, watch && name != SystemThemeName)
@@ -501,8 +498,22 @@ func SetThemeByNameChecked(name string, enableWatcher ...bool) error {
 		setBuiltinTheme(name, watch && name != SystemThemeName)
 		return nil
 	}
-	setBuiltinTheme(SystemThemeName, false)
-	return fmt.Errorf("Theme not found: %s", name)
+	t, err := loadUnregisteredTheme(name)
+	if err != nil {
+		setBuiltinTheme(SystemThemeName, false)
+		return err
+	}
+	storeActiveTheme(t)
+	noteSelectedTheme(name, watch)
+	return nil
+}
+
+// customThemesDir is the agent directory's themes directory (config.ts getCustomThemesDir), where a name that is not registered is looked up.
+var customThemesDir atomic.Pointer[string]
+
+// SetCustomThemesDir sets the directory in which SetThemeByName looks for the file of a theme that is not registered; "" means there is none.
+func SetCustomThemesDir(dir string) {
+	customThemesDir.Store(&dir)
 }
 
 // globalRegistry holds the theme registry for /theme command. It is read on
@@ -678,7 +689,7 @@ func (r *ThemeRegistry) Names() []string {
 	names := slices.Clone(r.names)
 	r.mu.RUnlock()
 	// The system theme comes first: it is the default and adapts to every terminal. The others follow in localeCompare order (theme.ts getAvailableThemesWithPaths).
-	collator := jsstring.NewCollator()
+	collator := localecompare.NewCollator()
 	slices.SortStableFunc(names, func(a, b string) int {
 		switch {
 		case a == SystemThemeName:

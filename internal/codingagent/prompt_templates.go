@@ -32,38 +32,57 @@ type PromptTemplate struct {
 
 // ─── Argument parsing ────────────────────────────────────────────────────────
 
-// ParsePromptArgs splits arguments using ECMAScript whitespace outside single- and double-quoted runs. Empty quoted strings are omitted, and backslashes are literal.
-// Upstream: packages/coding-agent/src/core/prompt-templates.ts:24-55.
+// ParsePromptArgs splits arguments using ECMAScript whitespace outside single- and double-quoted runs. A quote only opens a quoted
+// argument at the start of an argument, so an apostrophe inside a word stays text; a quote with no closing match is kept as text and the
+// rest is parsed normally. Inside a quoted argument a backslash before that argument's quote character gives a literal quote, and every
+// other backslash is kept as typed. Empty quoted strings are arguments.
+// Upstream: packages/coding-agent/src/core/prompt-templates.ts parseCommandArgs (Pi main 96667f342).
 func ParsePromptArgs(s string) []string {
+	runes := []rune(s)
 	args := make([]string, 0, 4)
 	var cur strings.Builder
 	var quote rune // 0 = not in quotes
+	// quoteStart is where the open quote started, so an unclosed quote can be re-read as literal text.
+	quoteStart := 0
 	// hasToken records that a token has started, so quoted empty strings ("" or '') are kept as arguments (Pi 9fe3f371).
 	hasToken := false
-	for _, char := range s {
-		if quote != 0 {
-			if char == quote {
+	for i := 0; i < len(runes); i++ {
+		char := runes[i]
+		switch {
+		case quote != 0:
+			switch {
+			case char == '\\' && i+1 < len(runes) && runes[i+1] == quote:
+				// A backslash before the open quote's character keeps it as text: "say \"hi\"" gives say "hi".
+				cur.WriteRune(quote)
+				i++
+			case char == quote:
 				quote = 0
-				continue
+			default:
+				cur.WriteRune(char)
 			}
-			cur.WriteRune(char)
-			continue
-		}
-		if char == '"' || char == '\'' {
+		case (char == '"' || char == '\'') && !hasToken:
+			// Quotes only open at the start of an argument, so apostrophes inside words stay literal.
 			quote = char
+			quoteStart = i
 			hasToken = true
-			continue
-		}
-		if isJSWhitespace(char) {
+		case isJSWhitespace(char):
 			if hasToken {
 				args = append(args, cur.String())
 				cur.Reset()
 				hasToken = false
 			}
-			continue
+		default:
+			cur.WriteRune(char)
+			hasToken = true
 		}
-		cur.WriteRune(char)
-		hasToken = true
+		if quote != 0 && i == len(runes)-1 {
+			// Unclosed quote: keep the quote character as text and parse the rest normally (cur was empty when the quote opened,
+			// because quotes only open a new argument).
+			quote = 0
+			cur.Reset()
+			cur.WriteRune(runes[quoteStart])
+			i = quoteStart
+		}
 	}
 	if hasToken {
 		args = append(args, cur.String())
@@ -105,7 +124,7 @@ func SubstitutePromptArgs(content string, args []string) string {
 			var value string
 			if defaultTarget == "@" || defaultTarget == "ARGUMENTS" {
 				value = allArgs
-			} else if n, err := strconv.Atoi(defaultTarget); err == nil && n >= 1 && n <= len(args) {
+			} else if n, err := strconv.Atoi(defaultTarget); err == nil && n >= 1 && n <= len(args) { //portlint:allow numbers the group is \d+ (ASCII digits in RE2 and JS): Atoi differs from parseInt only on overflow (error, saturated max vs a huge float), and both exceed len(args) and take the same out-of-range branch (node differential, 798 cases)
 				value = args[n-1]
 			}
 			if value == "" {
@@ -115,6 +134,7 @@ func SubstitutePromptArgs(content string, args []string) string {
 		}
 
 		if sliceStart != "" {
+			//portlint:allow numbers the group is \d+ (ASCII digits in RE2 and JS): Atoi differs from parseInt only on overflow (error, saturated max vs a huge float), and both exceed len(args) and take the same out-of-range branch (node differential, 798 cases)
 			start, _ := strconv.Atoi(sliceStart)
 			start-- // 1-indexed -> 0-indexed
 			if start < 0 {
@@ -124,6 +144,7 @@ func SubstitutePromptArgs(content string, args []string) string {
 				return ""
 			}
 			if sliceLength != "" {
+				//portlint:allow numbers the group is \d+ (ASCII digits in RE2 and JS): Atoi differs from parseInt only on overflow (error, saturated max vs a huge float), and both exceed len(args) and take the same out-of-range branch (node differential, 798 cases)
 				length, _ := strconv.Atoi(sliceLength)
 				// args.slice(start, start + length): a length past the end (up to Atoi's saturated maximum) takes the rest without overflowing.
 				end := len(args)
@@ -138,6 +159,7 @@ func SubstitutePromptArgs(content string, args []string) string {
 		if simple == "ARGUMENTS" || simple == "@" {
 			return allArgs
 		}
+		//portlint:allow numbers the group is \d+ (ASCII digits in RE2 and JS): Atoi differs from parseInt only on overflow (error, saturated max vs a huge float), and both exceed len(args) and take the same out-of-range branch (node differential, 798 cases)
 		if n, err := strconv.Atoi(simple); err == nil && n >= 1 && n <= len(args) {
 			return args[n-1]
 		}
@@ -181,6 +203,7 @@ func LoadPromptTemplates(cwd, agentDir string, extraPaths ...string) LoadPromptT
 
 // DedupePromptTemplates keeps the first template of each name, in order, and reports each later one as a collision with the first.
 //
+// Ports packages/coding-agent/src/core/resource-loader.ts (dedupePrompts).
 // upstream: resource-loader.ts:1156-1181 (dedupePrompts)
 func DedupePromptTemplates(templates []PromptTemplate) ([]PromptTemplate, []extension.ResourceDiagnostic) {
 	var kept []PromptTemplate

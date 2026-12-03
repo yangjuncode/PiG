@@ -1,12 +1,16 @@
 # Durable core conformance gate
 
-The gate every lane of the Durable core uses ([CONTRACT.md](../../docs/plan/durable-core/CONTRACT.md) sections 5-7). It runs the corpus (E00-E31, U, SC, I, W1-W4, X1, H) against pi-durable at the pinned reference commit (`PIN`, Pi 1.2.0 `06a46693`, which writes task `startedAt`/`endedAt` and message `durationMs`) and against a candidate, and compares the two at the store, commit, context, output and order levels (order: the scenario's API calls and the commits in one sequence, CONTRACT 5.8). One Pi commit is one row of `commit` lines, so a difference names the first divergent commit seq, the table, the column and whether the text differs in value, key order or number format.
+The gate every lane of the Durable core uses ([CONTRACT.md](../../docs/plan/durable-core/CONTRACT.md) sections 5-7). It runs the corpus (E00-E37, U, SC, I, W1-W4, X1, H) against pi-durable at the pinned reference commit (`PIN` `main`, Pi v1.7.0 `fb0fe823`, the commit PiG pins) and against a candidate, and compares the two at the store, commit, context, output and order levels (order: the scenario's API calls and the commits in one sequence, CONTRACT 5.8). One Pi commit is one row of `commit` lines, so a difference names the first divergent commit seq, the table, the column and whether the text differs in value, key order or number format.
+
+## References
+
+`PIN` names the reference: `main` is Pi v1.7.0 `fb0fe823` (the commit PiG pins), the reference of every E, U, SC, I, W, X, H and F row (the tick rows F-ticks-*, F-split-* and `tools/gen-hopticks.mjs` included); the candidate runs over the same checkout. `release` names v1.0.4, whose stores the R rows read.
 
 ## Run it
 
 ```sh
 make durable-contract-setup                 # clone Pi at the pin into durable/contract/.cache, npm ci (needs git, npm, Node >= 24.19)
-make durable-contract-test                  # the tooling's own tests, negative controls included (about 1 minute)
+make durable-contract-test                  # the tooling's own tests, negative controls included (about 18 minutes at 8 CPUs; dominated by robust-memory.test.mjs)
 make durable-contract                       # the gate: pi (control), wasm-tinygo, wasm-go, native (E/U/SC through the JS host, W/X1/H through the bench host), native-bench (the bench-slice reference engine); a per-lane table
 make durable-contract DURABLE_CONTRACT_ARGS="--impls ts --lane dcore-loop"
 ```
@@ -36,7 +40,7 @@ A row is `pass`, `fail`, `pending` (the implementation cannot run it yet, with t
 | inject | `lib/inject.mjs` | unknown-field injection (X1): entry, `pi.usage` and `pi.live` bases at rest; live task, state, checkpoint, input and submission at the crash |
 | gate | `lib/gate.mjs`, `cli/contract.mjs` | runs rows, memoises the reference captures, summarises per lane |
 
-Every scenario runs in its own process with `HOME` and `TMPDIR` set to one fixed directory per scenario (`<tmp>/pig-contract/<id>`, serialised by a lock), so a path a scenario stores is the same for every implementation. A run always starts from an empty store directory.
+Every scenario runs in its own process with `HOME` and `TMPDIR` set to one fixed directory per scenario (`<tmp>/pig-contract/<id>`, serialised by a lock), so a path a scenario stores is the same for every implementation. A run always starts from an empty store directory. The scenarios' working directory is the reference's `packages/durable`, which E17 and E18 list with `ls`, so no run writes the reference checkout: a U row's vitest keeps its cache (`CONTRACT_VITEST_CACHE`, `cacheDir`) in the run's output directory, where its default, `packages/durable/node_modules/.vite`, made the first U row add `node_modules` to that listing and `contract all` (which captures the reference once, in its first pass) failed E17 and E18 on every fresh clone.
 
 ### Trace format
 
@@ -48,8 +52,8 @@ JSON Lines (CONTRACT 7.6): `meta`, `store` (path of each store opened), `sql` (s
 
 | rows | runner | what is compared |
 |---|---|---|
-| E00-E31 | `example` | the upstream example runs under the hooks; store, commit, context, output, order. E16 needs a provider key and is skipped |
-| U-* (49) | `vitest` | the upstream test files, run from source; a row passes when every test the reference passes passes, the reference running the same file at the same time (a test both fail under the load of the moment is named, not counted) |
+| E00-E37 | `example` | the upstream example runs under the hooks; store, commit, context, output, order. E16 needs a provider key and is skipped |
+| U-* (99) | `vitest` | the upstream test files, run from source; a row passes when every test the reference passes passes, the reference running the same file at the same time (a test both fail under the load of the moment is named, not counted) |
 | SC | `vitest` | `registerStorageConformance` over the candidate's write encoder (pending until the encoder exists) |
 | I | `interop` | `durable/interop/scenario.mjs` under the hooks |
 | W1-*, W2-* | `bench` | `scenarios/bench.mjs`: ten 8-tool turns on a copy of the fixture, full-walk and incremental scripted model |
@@ -70,7 +74,7 @@ The F rows that differ from Pi today are listed in `baseline.toml` with owner, c
 1. **`candidate_dir`**: a directory laid out like `packages/durable/src` (the JS API of ADR D12). Every module it has replaces the reference's module of the same path; the rest come from the reference. This runs E, U, SC and I rows. Its storage modules open stores through `globalThis[Symbol.for("pig.contract")]`: `openStore(path)` returns a host-loop store (`run`, `all`, one `tx(work)` per commit), `openDatabase(path)` returns pi-durable's `SqliteDatabase` facade. Both write through capsql, so the candidate cannot write a row the contract does not see.
 2. **`bench`**: a Node module exporting `runBench(options)` that runs the bench scenario and returns what `lib/run.mjs` `runScenario` returns (`trace`, `stores`, `code`, `signal`, `stdout`, `stderr`). The options are in `lib/impl.mjs`. `contexts: ["bench"]` limits the context comparison to the bench fingerprint for a core that does not build the full pi-ai Context. Scenarios outside a core's slice exit with status 3 and are reported as a failed run, never as a pass.
 
-`ts` (`impls/ts-driver.mjs`, the vendored durable-core-ts control, `impls/ts-core/`) is the reference candidate: it passes W1, W2, W4c, X1, the H-50 matrix (77 crash points, 3 orders, plus the clean restart) and X1-live against Pi main. `test/matrix.test.mjs` breaks it four ways (key order, a missing `endedAt`, a usage total, recovery that does not requeue a task) and requires the matrix to fail naming the cause.
+`ts` (`impls/ts-driver.mjs`, the vendored durable-core-ts control, `impls/ts-core/`) is the reference candidate: it passes W1, W2, W4c, X1, the H-50 matrix (68 crash points, 3 orders, plus the clean restart) and X1-live against Pi main. `test/matrix.test.mjs` breaks it four ways (key order, a missing `endedAt`, a usage total, recovery that does not requeue a task) and requires the matrix to fail naming the cause.
 
 ## What is not done
 
@@ -105,6 +109,26 @@ A facade candidate also names `wasm` (the core module its build produces, passed
 ## Real-time tests (`real_time_tests`)
 
 A U row may name tests whose assertion depends on a real-time window the reference shares, for example a test that sleeps 20 ms inside the 100 ms output throttle window. A process stall longer than the window fails such a test in the reference as well as in the candidate. When the candidate fails only tests named in `real_time_tests`, the row reruns the file once and passes only if those tests pass the second time. The row's detail then says `retried once`. A second failure fails the row. Add a test to the list only after measuring that the reference fails it at the same stall.
+
+## Exclusive rows (`exclusive`)
+
+A U row carries `exclusive = true` for one of two reasons, and the reasons are not the same kind. (1) Its upstream test asserts inside a real-time window that the run itself has to fill (`U-codemode`, `U-harness-tools`). `U-codemode`'s `times a script out across a restart` gives a script 300 ms to start the QuickJS sandbox and reach its first tool call, which costs the reference 150-230 ms of CPU; a process the host gives under about 65% of a CPU in that stretch misses the window, and the test then hangs until vitest's 5 s limit. The window binds the reference as well as the candidate. (2) Its upstream test has a total CPU budget that the reference clears with headroom and the candidate, which costs more CPU for the same test, does not clear once the gate's own load takes CPU away (`U-harness-ownership`, `U-harness-scheduler-retention`, `U-harness-idle-scopes`). Pi's 60 s for the 20,000-task chain costs the reference 24 s and the candidate 24.5 s (1.02x); vitest's default 5 s for 201 subagent cycles costs the reference 0.5-0.7 s and the candidate 1.4-2.0 s at 8 CPUs, 4.6 s at 1. No other row's reference misses such a budget; it is the candidate that does, so the pairing of the two runs cannot excuse it.
+
+The gate's own load did both: its rows run `-j 8`, each U row with two vitest runs of four forks, so a full run starved either side (of six full runs at `-j 8` the candidate missed the `U-codemode` window in four and the reference in one; 8 concurrent runs of the retention row on 4 CPUs all ended at 10-11 s). The gate therefore runs an exclusive row alone, before any other row starts (`runRows`), and its reference run and candidate run one after the other, the reference first (`runVitestRow`). Nothing is retried and nothing is excused: a window or budget the reference misses is still a failure of that run and is named, and a window or budget only the candidate misses fails the row. `test/exclusive.test.mjs` fixes the order with stand-in rows, no clock involved. Mark a row only after probing that the test's window binds the reference too, or that the candidate alone cannot clear the budget under the gate's load, and keep that work out of the other rows.
+
+### Cost bound (`cost_test`, `cost_max_ratio`)
+
+Running a row alone removes the load that made a slow candidate miss Pi's budget, so a candidate that became several times slower would pass until it crossed the budget by itself. A row whose candidate costs more than about twice the reference's time for a test therefore records a bound: `cost_test` names the test (a prefix of its full name) and `cost_max_ratio` the largest candidate/reference ratio of that test's duration. Each side's time is the smaller of its run of the file and a second run of the test alone, taken after the candidate's first run, so a stalled run on either side moves neither the reference down nor the candidate up; a second run counts only when the test passed in it. The runs take turns on an idle host. `costOf` (`lib/gate.mjs`) fails the row when the ratio is above the bound, with both times in the result, and a passing row says its ratio. The corpus check requires an exclusive vitest row, a test prefix and a number above 1.
+
+`U-harness-scheduler-retention` records `forgets ended subagent chains` at 5x. Its measured ratio is 2.1-3.9 (median 2.9) in 20 paired runs at 8 CPUs, so the bound is 1.3 times the largest. A ratio, not an absolute time, because the host's speed moves both times together. The bound sees a candidate about 1.6 times slower than it is now; a smaller slowdown is the budget's to catch. `U-harness-ownership` (1.02x) and `U-harness-idle-scopes` (1.5-2.1x) are under about 2x and record none. Pi's own 5 s budget for this test has about 3x margin for the native candidate, which pays a pipe round trip per core call (the shipped Go Durable path has no such hop), so the row can still miss that budget at a host load above about 100; that is recorded here, not excused by the gate.
+
+## Measured divergences (`measured_test`, `measured_failure`, `measured_divergence`)
+
+A U row may state the measured value of an approved divergence in a test of the reference's own file. `measured_test` names the test (a prefix of its full name), `measured_failure` the text the candidate's failure carries, and `measured_divergence` the divergence whose record (`docs/parity/divergences/D<N>.md`, `SCRUTINIZED:approved`) the corpus check requires. The row passes only when the candidate fails that test with that failure: a pass fails the row (the divergence is over; delete the fields and the record), and any other failure fails it like every other test. The control never takes it. `U-harness-restart-failure` carries D206: Pi's test counts 49 reads of `extensions` for a round, and the core's host reads them 6 times (`expected 6 to be 49`).
+
+## Skipped tests (`skip_tests`)
+
+A ready U row may name tests the candidate cannot run yet, by exact full name (`skip_tests`), with the row's `reason`: the owner's written exception, generated from `SKIP_TESTS` in `tools/gen-corpus.mjs`. The row passes only when every other test of the file passes and the named tests are the only failures; the row's detail lists them under `skipped by name`. A name the reference no longer passes (renamed or removed), or one the candidate now passes, fails the row, so the exception cannot go stale unseen. The control never skips. `U-harness-tasks` skips the two Pi #11892 tests that release a held publication from inside a monkeypatched `session.touch` (0.8.0).
 
 ## Count budgets (`cli/counts.mjs`)
 

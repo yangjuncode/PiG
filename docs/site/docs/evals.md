@@ -4,6 +4,8 @@ Every harness below talks to the same local mock model. The mock answers each re
 
 These numbers do not measure model quality or task success. `pigeval live` runs fixed coding tasks with a real model for that.
 
+> **Historical snapshot:** The table below is a point-in-time capture from 2026-09-23 against Pi `0.87.1` on a 1-CPU host. For current release benchmark results, see [/benchmarks/](/benchmarks/) or run `make evals` locally.
+
 Measured 2026-09-23T11:11:39Z on Linux-6.18.44-fc-v37-x86_64-with-glibc2.39 (x86_64, 1 CPUs). Each scenario ran 1 warm-up run and 10 measured runs. Prompt: `Say hello`.
 
 ## Harnesses
@@ -13,7 +15,7 @@ Measured 2026-09-23T11:11:39Z on Linux-6.18.44-fc-v37-x86_64-with-glibc2.39 (x86
 | PiG | not recorded | `pig --version`: `0.87.1` | measured |
 | Pi | `0.87.1` | `pi --version`: `0.87.1` | measured |
 
-Version is each harness's own version. Version command output records the startup command separately. The PiG binary measured in this run predates the composite version string and printed only the pinned Pi release. Current PiG's `--version` prints its composite version, `<PiG release>+<Pi release>` (D63).
+Version is each harness's own version. Version command output records the startup command separately.
 
 ## Startup (--version)
 
@@ -58,4 +60,4 @@ go run ./cmd/pig-evals docs --provider openai-codex --model gpt-5.6-sol --runs-p
 
 Both values of provider and model are required, from the flags or from `PI_PROVIDER` and `PI_MODEL`. The credential comes from `auth.json` in the agent directory. An API key stays in the harness; an OAuth credential is written to the run's isolated `auth.json`, where the agent's file tools can read it (D98). The `without_docs` run removes the documentation section from the system prompt and the documentation PiG writes into the run's home. The agent runs as an unprivileged user and receives only the `read`, `write`, `edit`, `grep`, `find` and `ls` tools. Artifacts can contain prompts, responses, generated code and tool output.
 
-Host evals (a smoke test and a per-page audit of the documentation PiG ships, `internal/pigdocs/content`) run on this machine with `go run ./cmd/pig-evals host`. Documentation eval files end in `.docs.eval.go`.
+Host evals (a smoke test) run on this machine with `go run ./cmd/pig-evals host`. The per-page audit of the documentation PiG ships (`internal/pigdocs/content`) is expensive and has its own command, `go run ./cmd/pig-evals audit`: for each page the agent must read the page and the implementation before it submits a verdict. Documentation eval files end in `.docs.eval.go`.

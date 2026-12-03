@@ -115,6 +115,17 @@ type Args struct {
 	// NoContextFiles disables AGENTS.md/CLAUDE.md discovery.
 	// Mirrors upstream --no-context-files (args.ts:116).
 	NoContextFiles bool
+	// ContextFilesTrustedOnly withholds the project's context files until the project is trusted. A Piglet's contextFiles: trusted-only sets it; no command-line flag does.
+	// pig additive (D211).
+	ContextFilesTrustedOnly bool
+	// TerminalViewClient attaches the TUI as a client of the interactive session's plugin view registry. A Piglet's viewClient: terminal sets it; no command-line flag does.
+	// pig additive (D614).
+	TerminalViewClient bool
+	// ViewEndpoint serves the view carrier of an interactive session on a Unix socket. A Piglet's viewEndpoint: socket sets it; no command-line flag does. Print, JSON and RPC mode do not read it.
+	// pig additive (D614).
+	ViewEndpoint bool
+	// packages is how the package installs of the process's loads run: where git and npm write and how an install is announced. The builder sets it on the resource flags of every load; nil inherits the output and announces nothing.
+	packages *packageRun
 	// Export exports a session file to HTML and exits.
 	// Mirrors upstream --export (args.ts:106).
 	Export string
@@ -127,6 +138,10 @@ type Args struct {
 	// NoStdin skips the startup read of piped stdin, so a stdin pipe whose writer never closes does not block startup.
 	// pig divergence (D150): Pi has no such flag.
 	NoStdin bool
+	// Listen is the Unix socket path --listen serves one RPC session per connection on; pig additive (D232).
+	Listen string
+	// ListenShareExtensions makes the --listen server's sessions share extension processes through one cell registry, so module-level extension state is shared between sessions; without it every session has its own extension processes. pig additive (D232).
+	ListenShareExtensions bool
 	// ProjectTrustOverride controls project-local resource loading for this run.
 	// nil uses saved/default trust; true is --approve; false is --no-approve.
 	ProjectTrustOverride *bool
@@ -146,6 +161,9 @@ type Args struct {
 	TuiMode  string
 	// Diagnostics mirrors Pi parseArgs diagnostics. Any error exits before
 	// version or mode handling.
+	// ResumeFlags holds restriction and resource flags with their values, as typed and in order (OSC 7577).
+	// Ports packages/coding-agent/src/cli/args.ts Args.resumeFlags (Pi 145785f0d).
+	ResumeFlags []string
 	Diagnostics []argDiagnostic
 }
 
@@ -213,6 +231,7 @@ func parseArgs(args []string) Args {
 	i := 0
 	for i < len(args) {
 		arg := args[i]
+		flagStart := i
 		switch {
 		case arg == "--":
 			for _, positionalArg := range args[i+1:] {
@@ -354,6 +373,17 @@ func parseArgs(args []string) Args {
 		case arg == "--no-stdin":
 			// pig divergence (D150): Pi reads stdin until EOF with no opt-out (main.ts:80-97).
 			flags.NoStdin = true
+		case arg == "--listen":
+			// pig additive (D232): --listen path for the multi-session RPC server.
+			if i+1 >= len(args) || strings.HasPrefix(args[i+1], "-") {
+				flags.Diagnostics = append(flags.Diagnostics, argDiagnostic{Type: "error", Message: "--listen requires a socket path"})
+			} else {
+				i++
+				flags.Listen = args[i]
+			}
+		case arg == "--listen-share-extensions":
+			// pig additive (D232): opt in to one extension process per cell for every session of the --listen server.
+			flags.ListenShareExtensions = true
 		case arg == "--approve" || arg == "-a":
 			flags.ProjectTrustOverride = new(true)
 		case arg == "--no-approve" || arg == "-na":
@@ -407,7 +437,22 @@ func parseArgs(args []string) Args {
 		default:
 			flags.Messages = append(flags.Messages, arg)
 		}
+		if isResumeFlag(arg) {
+			flags.ResumeFlags = append(flags.ResumeFlags, args[flagStart:i+1]...)
+		}
 		i++
+	}
+	if flags.Listen != "" {
+		// pig additive (D232): --listen is valid only for a fresh rpc session per connection.
+		if flags.Mode != "rpc" {
+			flags.Diagnostics = append(flags.Diagnostics, argDiagnostic{Type: "error", Message: "--listen requires --mode rpc"})
+		}
+		if flags.Continue || flags.Resume || flags.Session != "" || flags.SessionID != "" || flags.Fork != "" {
+			flags.Diagnostics = append(flags.Diagnostics, argDiagnostic{Type: "error", Message: "--listen cannot be combined with --continue, --resume, --session, --session-id or --fork"})
+		}
+	}
+	if flags.ListenShareExtensions && flags.Listen == "" {
+		flags.Diagnostics = append(flags.Diagnostics, argDiagnostic{Type: "error", Message: "--listen-share-extensions requires --listen"})
 	}
 	return flags
 }
@@ -422,7 +467,7 @@ const pigCommands = `PiG Commands:
   pig logout [provider]         Sign out of a provider
   pig piglet <command>          List, show, validate, and build Piglets (run without arguments for usage)
   pig package <command>         List, validate, and publish Packages
-  pig extension init <path>     Create a Go, Python, or Rust extension
+  pig extension init <path>     Create a Go, Python, Rust, or Lisp extension
   pig extension upgrade         Rewrite Go extensions written for an older SDK
   pig reload                    Stage the extension SDKs and drop builds an older SDK produced
   pig setup [go|container]      Show or install the toolchains that extensions and Piglet builds use
@@ -433,8 +478,13 @@ const pigCommands = `PiG Commands:
   pig diagnose                  Show resolved configuration and binary identity
 
 PiG Options:
-  --piglet <name|path>           Run the named Piglet, or the Piglet file at path
+  --piglet <name|path>           Run the named Piglet, or the Piglet file at path; a Piglet Binary
+                                 merges it onto its own Piglet as an extends child unless built with build.closed
   --no-stdin                     Ignore piped stdin (for a stdin pipe that never closes)
+  --listen <path>                Serve one RPC session per connection on the Unix socket at path (with --mode rpc);
+                                 every session has its own extension processes
+  --listen-share-extensions      With --listen, let the sessions share extension processes. WARNING: module-level
+                                 and package-level extension state is then shared between sessions
 
 PiG keeps its configuration in ~/.pig and never reads or writes ~/.pi.
 
@@ -560,4 +610,22 @@ func validateForkFlags(flags Args) []argDiagnostic {
 		return nil
 	}
 	return []argDiagnostic{{Type: "error", Message: "--fork cannot be combined with " + strings.Join(conflicts, ", ")}}
+}
+
+// isResumeFlag reports whether arg is a restriction or resource flag repeated in the OSC 7577 resume command.
+// Ports packages/coding-agent/src/cli/args.ts RESUME_FLAGS (Pi 145785f0d).
+func isResumeFlag(arg string) bool {
+	switch arg {
+	case "--tools", "-t", "--exclude-tools", "-xt", "--no-tools", "-nt", "--no-builtin-tools", "-nbt",
+		"--extension", "-e", "--no-extensions", "-ne", "--no-mcp",
+		"--skill", "--no-skills", "-ns",
+		"--prompt-template", "--no-prompt-templates", "-np",
+		"--theme", "--no-themes",
+		"--no-context-files", "-nc",
+		"--system-prompt", "--append-system-prompt",
+		"--approve", "-a", "--no-approve", "-na",
+		"--models":
+		return true
+	}
+	return false
 }

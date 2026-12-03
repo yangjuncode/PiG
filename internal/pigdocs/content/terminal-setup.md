@@ -97,11 +97,40 @@ them.
 | PiG exits with `Rendered line N exceeds terminal width` | a component wrote a row wider than the terminal | fix the component to truncate its rows to the render width; the crash log lists every rendered row with its width |
 | colors look wrong | the terminal reports no true color | set `COLORTERM=truecolor` if the terminal supports it |
 | a stray `[?62;22c` appears | the terminal answered a capability query late | PiG consumes this answer; report it with the terminal name |
+| in fullscreen mode, rows show text that belongs elsewhere after the transcript scrolls | the terminal does not move rows inside a scroll region correctly | set `PIG_TUI_SCROLL_ROWS=0`, and report it with the terminal name |
+
+In fullscreen mode, when the transcript grows or scrolls, PiG moves the rows that only moved with a scroll region and draws only the rows that changed. Pi draws every row that changed (D205). The screen is the same, and PiG writes a fraction of the bytes to the terminal, which matters most through tmux or ssh. Set `PIG_TUI_SCROLL_ROWS=0` to draw every changed row, as Pi does.
+
+Fullscreen mode can also send the terminal only the cells a frame changes (D624). It is opt-in in 0.8.0: set `"terminal": {"screenWriter": "writer"}` in the global settings file, or `PIG_TUI_SCREEN_WRITER=writer`, to turn it on (with neither, and with `PIG_TUI_SCREEN_WRITER=pi`, the terminal is sent what Pi sends). With it on, a row whose text changes is written from its first cell through its last changed cell, a frame that changes nothing is not written, and rows written in part are written whole once output has been quiet for 250 ms. The screen is the same; PiG writes about 10 % fewer bytes on a long streamed answer and about 80 % fewer when a file is written, which matters most through tmux or ssh. A program that reads PiG's raw output (`script`, `tmux pipe-pane`, a CI log) sees other bytes with the same text. `PIG_TUI_SCREEN_WRITER_LOG=path` records every write as it came and as it was sent, for bug reports. The file holds the screen's bytes, typed text included.
 
 Set `PIG_RENDER_DEBUG` to any value to write render diagnostics. Use it when you
 report a display problem.
 
 As in Pi, a row wider than the terminal is fatal only when it reaches a differential render. PiG then writes `pi-tui-crash.log` to the agent directory (the system temp directory when there is none) with the terminal width, the offending row and its width, and every rendered row, restores the terminal, prints the error with the log path, and exits with status 1. The first render, a forced full render, and the full render after a resize emit an over-wide row unchanged.
+
+## Recover the terminal after Pi was killed
+
+PiG turns on key, mouse, and paste reporting while it runs, and the alternate screen in fullscreen mode. It turns them off when it exits. If PiG is killed (`kill -9`, Task Manager, out of memory), they stay on and the shell types the reports into the prompt.
+
+The real fix is to find what kills PiG and stop it. Look for an out-of-memory kill in the terminal, or a script or IDE that ends the process, and report what you find.
+
+To reset the terminal, run this in the affected pane. Starting and quitting PiG again is not enough.
+
+bash or zsh:
+
+```bash
+printf '\e[<16u\e[=0;1u\e[>4;0m\e[?2004;1000;1002;1003;1004;1006l\e[?7;25h'
+```
+
+PowerShell:
+
+```powershell
+$e = [char]27; [Console]::Write("$e[<16u$e[=0;1u$e[>4;0m$e[?2004;1000;1002;1003;1004;1006l$e[?7;25h")
+```
+
+If the prompt still shows PiG's last screen, also run `printf '\e[?1049l'` or `[Console]::Write("$([char]27)[?1049l")`. Only in that case: otherwise it confuses the shell's line editor.
+
+If you cannot type in the pane, start PiG in another tab and ask it to reset your other terminal tab with the reset sequence from PiG's terminal-setup docs. Then press `Ctrl+C` in the fixed tab to clear the line.
 
 ## Related
 

@@ -11,50 +11,63 @@ import { homedir } from "os";
 import { basename, dirname, join } from "path";
 
 // pi-dist/pi-tui/fuzzy.js
+function scorePositions(textLower, positions) {
+  let score = 0;
+  let lastMatchIndex = -1;
+  let consecutiveMatches = 0;
+  for (const i of positions) {
+    if (lastMatchIndex === i - 1) {
+      consecutiveMatches++;
+      score -= consecutiveMatches * 5;
+    } else {
+      consecutiveMatches = 0;
+      if (lastMatchIndex >= 0) {
+        score += (i - lastMatchIndex - 1) * 2;
+      }
+    }
+    if (i === 0 || /[\s\-_./:]/.test(textLower[i - 1])) {
+      score -= 10;
+    }
+    score += i * 0.1;
+    lastMatchIndex = i;
+  }
+  return score;
+}
+__name(scorePositions, "scorePositions");
+function matchQuery(normalizedQuery, textLower) {
+  if (normalizedQuery.length === 0) {
+    return { matches: true, score: 0 };
+  }
+  if (normalizedQuery.length > textLower.length) {
+    return { matches: false, score: 0 };
+  }
+  const positions = [];
+  let lastMatchIndex = -1;
+  for (let queryIndex = 0; queryIndex < normalizedQuery.length; queryIndex++) {
+    const i = textLower.indexOf(normalizedQuery[queryIndex], lastMatchIndex + 1);
+    if (i === -1) {
+      return { matches: false, score: 0 };
+    }
+    positions.push(i);
+    lastMatchIndex = i;
+  }
+  let score = scorePositions(textLower, positions);
+  for (let start = textLower.indexOf(normalizedQuery); start !== -1; start = textLower.indexOf(normalizedQuery, start + 1)) {
+    for (let k = 0; k < positions.length; k++) {
+      positions[k] = start + k;
+    }
+    score = Math.min(score, scorePositions(textLower, positions));
+  }
+  if (normalizedQuery === textLower) {
+    score -= 100;
+  }
+  return { matches: true, score };
+}
+__name(matchQuery, "matchQuery");
 function fuzzyMatch(query, text) {
   const queryLower = query.toLowerCase();
   const textLower = text.toLowerCase();
-  const matchQuery = /* @__PURE__ */ __name((normalizedQuery) => {
-    if (normalizedQuery.length === 0) {
-      return { matches: true, score: 0 };
-    }
-    if (normalizedQuery.length > textLower.length) {
-      return { matches: false, score: 0 };
-    }
-    let queryIndex = 0;
-    let score = 0;
-    let lastMatchIndex = -1;
-    let consecutiveMatches = 0;
-    while (queryIndex < normalizedQuery.length) {
-      const i = textLower.indexOf(normalizedQuery[queryIndex], lastMatchIndex + 1);
-      if (i === -1)
-        break;
-      const isWordBoundary = i === 0 || /[\s\-_./:]/.test(textLower[i - 1]);
-      if (lastMatchIndex === i - 1) {
-        consecutiveMatches++;
-        score -= consecutiveMatches * 5;
-      } else {
-        consecutiveMatches = 0;
-        if (lastMatchIndex >= 0) {
-          score += (i - lastMatchIndex - 1) * 2;
-        }
-      }
-      if (isWordBoundary) {
-        score -= 10;
-      }
-      score += i * 0.1;
-      lastMatchIndex = i;
-      queryIndex++;
-    }
-    if (queryIndex < normalizedQuery.length) {
-      return { matches: false, score: 0 };
-    }
-    if (normalizedQuery === textLower) {
-      score -= 100;
-    }
-    return { matches: true, score };
-  }, "matchQuery");
-  const primaryMatch = matchQuery(queryLower);
+  const primaryMatch = matchQuery(queryLower, textLower);
   if (primaryMatch.matches) {
     return primaryMatch;
   }
@@ -64,7 +77,7 @@ function fuzzyMatch(query, text) {
   if (!swappedQuery) {
     return primaryMatch;
   }
-  const swappedMatch = matchQuery(swappedQuery);
+  const swappedMatch = matchQuery(swappedQuery, textLower);
   if (!swappedMatch.matches) {
     return primaryMatch;
   }
@@ -1171,7 +1184,7 @@ function styleTextWithAnsi(text, fgAnsi, bgAnsi, options) {
 __name(styleTextWithAnsi, "styleTextWithAnsi");
 
 // pi-dist/pi-tui/components/box.js
-import { dispatchMouseEvent } from "../tui.js";
+import { dispatchMouseToChildLines, renderChildLines } from "../tui.js";
 import { flattenLines, visibleWidth } from "../utils.js";
 var Box = class {
   static {
@@ -1183,7 +1196,7 @@ var Box = class {
   bgFn;
   // Cache for rendered output
   cache;
-  mouseLayout;
+  childLines;
   constructor(paddingX = 1, paddingY = 1, bgFn) {
     this.paddingX = paddingX;
     this.paddingY = paddingY;
@@ -1213,10 +1226,7 @@ var Box = class {
   }
   invalidateCache() {
     this.cache = void 0;
-  }
-  matchCache(width, childLines, bgSample) {
-    const cache = this.cache;
-    return !!cache && cache.width === width && cache.bgSample === bgSample && cache.childLines.length === childLines.length && cache.childLines.every((line, i) => line === childLines[i]);
+    this.childLines = void 0;
   }
   invalidate() {
     this.invalidateCache();
@@ -1230,21 +1240,8 @@ var Box = class {
     const contentX = event.x - this.paddingX;
     if (contentY < 0 || contentX < 0 || contentX >= contentWidth)
       return void 0;
-    const mouseChildren = this.mouseLayout?.width === contentWidth ? this.mouseLayout.children : this.children.map((component) => ({ component, height: component.render(contentWidth).length }));
-    let childY = 0;
-    for (const { component: child, height: childHeight } of mouseChildren) {
-      if (contentY >= childY && contentY < childY + childHeight) {
-        return dispatchMouseEvent(child, {
-          ...event,
-          x: contentX,
-          y: contentY - childY,
-          width: contentWidth,
-          height: childHeight
-        });
-      }
-      childY += childHeight;
-    }
-    return void 0;
+    const layout = this.childLines?.width === contentWidth ? this.childLines : renderChildLines(this.children, contentWidth, void 0);
+    return dispatchMouseToChildLines(layout, { ...event, x: contentX, y: contentY, width: contentWidth });
   }
   render(width) {
     if (this.children.length === 0) {
@@ -1252,22 +1249,15 @@ var Box = class {
     }
     const contentWidth = Math.max(1, width - this.paddingX * 2);
     const leftPad = " ".repeat(this.paddingX);
-    const childLines = [];
-    const mouseChildren = [];
-    for (const child of this.children) {
-      const lines = child.render(contentWidth);
-      mouseChildren.push({ component: child, height: lines.length });
-      for (const line of lines) {
-        childLines.push(line);
-      }
-    }
-    this.mouseLayout = { width: contentWidth, children: mouseChildren };
+    this.childLines = renderChildLines(this.children, contentWidth, this.childLines);
+    const childLines = this.childLines.lines;
     if (childLines.length === 0) {
       return [];
     }
     const bgSample = this.bgFn ? this.bgFn("test") : void 0;
-    if (this.matchCache(width, childLines, bgSample)) {
-      return this.cache.lines;
+    const cache = this.cache;
+    if (cache?.childLines === childLines && cache.width === width && cache.bgSample === bgSample) {
+      return cache.lines;
     }
     const result = [];
     for (let i = 0; i < this.paddingY; i++) {
@@ -1317,6 +1307,8 @@ var Text = class {
     this.customBgFn = customBgFn;
   }
   setText(text) {
+    if (text === this.text)
+      return;
     this.text = text;
     this.cachedText = void 0;
     this.cachedWidth = void 0;
@@ -1624,7 +1616,7 @@ function findWordForward(text, cursor, options) {
 __name(findWordForward, "findWordForward");
 
 // pi-dist/pi-tui/components/select-list.js
-import { getKeybindings as getKeybindings2 } from "../keybindings.js";
+import { getKeybindings as getKeybindings2, getSelectPageIndex } from "../keybindings.js";
 import { truncateToWidth, visibleWidth as visibleWidth3 } from "../utils.js";
 var DEFAULT_PRIMARY_COLUMN_WIDTH = 32;
 var PRIMARY_COLUMN_GAP = 2;
@@ -1635,6 +1627,7 @@ var SelectList = class {
   static {
     __name(this, "SelectList");
   }
+  capturesViewportInput = true;
   items = [];
   filteredItems = [];
   selectedIndex = 0;
@@ -1724,11 +1717,17 @@ var SelectList = class {
   }
   handleInput(keyData) {
     const kb = getKeybindings2();
+    const pageIndex = getSelectPageIndex(kb, keyData, this.selectedIndex, this.filteredItems.length, this.maxVisible);
     if (kb.matches(keyData, "tui.select.up")) {
       this.selectedIndex = this.selectedIndex === 0 ? this.filteredItems.length - 1 : this.selectedIndex - 1;
       this.notifySelectionChange();
     } else if (kb.matches(keyData, "tui.select.down")) {
       this.selectedIndex = this.selectedIndex === this.filteredItems.length - 1 ? 0 : this.selectedIndex + 1;
+      this.notifySelectionChange();
+    } else if (pageIndex !== void 0) {
+      if (this.filteredItems.length === 0 || pageIndex === this.selectedIndex)
+        return;
+      this.selectedIndex = pageIndex;
       this.notifySelectionChange();
     } else if (kb.matches(keyData, "tui.select.confirm")) {
       const selectedItem = this.filteredItems[this.selectedIndex];
@@ -1974,6 +1973,10 @@ var Editor = class {
   };
   /** Focusable interface - set by TUI when focus changes */
   focused = false;
+  /** The open autocomplete menu receives fullscreen viewport keys, such as PageUp/PageDown. */
+  get capturesViewportInput() {
+    return this.autocompleteState !== null;
+  }
   tui;
   theme;
   paddingX = 0;
@@ -2072,14 +2075,15 @@ var Editor = class {
   }
   /**
    * Add a prompt to history for up/down arrow navigation.
-   * Called after successful submission.
+   * A prompt already in history moves to the most recent position instead of being added twice.
    */
   addToHistory(text) {
     const trimmed = text.trim();
     if (!trimmed)
       return;
-    if (this.history.length > 0 && this.history[0] === trimmed)
-      return;
+    const existing = this.history.indexOf(trimmed);
+    if (existing !== -1)
+      this.history.splice(existing, 1);
     this.history.unshift(trimmed);
     if (this.history.length > 100) {
       this.history.pop();
@@ -2323,42 +2327,18 @@ var Editor = class {
         this.cancelAutocomplete();
         return;
       }
-      if (kb.matches(data, "tui.select.up") || kb.matches(data, "tui.select.down")) {
+      if (kb.matches(data, "tui.select.up") || kb.matches(data, "tui.select.down") || kb.matches(data, "tui.select.pageUp") || kb.matches(data, "tui.select.pageDown")) {
         this.autocompleteList.handleInput(data);
         return;
       }
       if (kb.matches(data, "tui.input.tab")) {
-        const selected = this.autocompleteList.getSelectedItem();
-        if (selected && this.autocompleteProvider) {
-          this.pushUndoSnapshot();
-          this.lastAction = null;
-          const result = this.autocompleteProvider.applyCompletion(this.state.lines, this.state.cursorLine, this.state.cursorCol, selected, this.autocompletePrefix);
-          this.state.lines = result.lines;
-          this.state.cursorLine = result.cursorLine;
-          this.setCursorCol(result.cursorCol);
-          this.cancelAutocomplete();
-          if (this.onChange)
-            this.onChange(this.getText());
-        }
+        if (this.applySelectedCompletion() && this.onChange)
+          this.onChange(this.getText());
         return;
       }
       if (kb.matches(data, "tui.select.confirm")) {
-        const selected = this.autocompleteList.getSelectedItem();
-        if (selected && this.autocompleteProvider) {
-          this.pushUndoSnapshot();
-          this.lastAction = null;
-          const result = this.autocompleteProvider.applyCompletion(this.state.lines, this.state.cursorLine, this.state.cursorCol, selected, this.autocompletePrefix);
-          this.state.lines = result.lines;
-          this.state.cursorLine = result.cursorLine;
-          this.setCursorCol(result.cursorCol);
-          if (this.autocompletePrefix.startsWith("/")) {
-            this.cancelAutocomplete();
-          } else {
-            this.cancelAutocomplete();
-            if (this.onChange)
-              this.onChange(this.getText());
-            return;
-          }
+        if (this.confirmAutocomplete() === "applied") {
+          return;
         }
       }
     }
@@ -2808,7 +2788,7 @@ var Editor = class {
           const x = Number(idGroup);
           if (x <= targetId)
             return fullMatch;
-          return `[paste #${x - 1}${suffixGroup}]`;
+          return `[paste #${x - 1}${suffixGroup ?? ""}]`;
         }));
       }
       line = this.state.lines[this.state.cursorLine] || "";
@@ -3364,6 +3344,10 @@ var Editor = class {
   isInSlashCommandContext(textBeforeCursor) {
     return this.isSlashMenuAllowed() && textBeforeCursor.trimStart().startsWith("/");
   }
+  // A slash command name is being typed: "/mo", not "/model cla" or "/open /tm".
+  isInSlashCommandNameContext(textBeforeCursor) {
+    return this.isInSlashCommandContext(textBeforeCursor) && !textBeforeCursor.trimStart().includes(" ");
+  }
   // Autocomplete methods
   /**
    * Find the best autocomplete item index for the given prefix.
@@ -3416,7 +3400,7 @@ var Editor = class {
       return;
     const currentLine = this.state.lines[this.state.cursorLine] || "";
     const beforeCursor = currentLine.slice(0, this.state.cursorCol);
-    if (this.isInSlashCommandContext(beforeCursor) && !beforeCursor.trimStart().includes(" ")) {
+    if (this.isInSlashCommandNameContext(beforeCursor)) {
       this.handleSlashCommandCompletion();
     } else {
       this.forceFileAutocomplete(true);
@@ -3544,6 +3528,42 @@ var Editor = class {
   cancelAutocomplete() {
     this.cancelAutocompleteRequest();
     this.clearAutocompleteUi();
+  }
+  /**
+   * Apply the currently selected autocomplete suggestion.
+   * Returns "none" if no completion was applied, "applied" if inserted without submitting,
+   * or "submit" if a slash command name was completed and should be submitted.
+   */
+  confirmAutocomplete() {
+    const beforeCursor = (this.state.lines[this.state.cursorLine] || "").slice(0, this.state.cursorCol);
+    const submitsCommand = this.autocompletePrefix.startsWith("/") && this.isInSlashCommandNameContext(beforeCursor);
+    if (!this.applySelectedCompletion()) {
+      return "none";
+    }
+    if (submitsCommand) {
+      return "submit";
+    }
+    if (this.onChange)
+      this.onChange(this.getText());
+    return "applied";
+  }
+  /** Insert the selected autocomplete suggestion and close the menu. Returns false if nothing was selected. */
+  applySelectedCompletion() {
+    if (!this.autocompleteState || !this.autocompleteList || !this.autocompleteProvider) {
+      return false;
+    }
+    const selected = this.autocompleteList.getSelectedItem();
+    if (!selected) {
+      return false;
+    }
+    this.pushUndoSnapshot();
+    this.lastAction = null;
+    const result = this.autocompleteProvider.applyCompletion(this.state.lines, this.state.cursorLine, this.state.cursorCol, selected, this.autocompletePrefix);
+    this.state.lines = result.lines;
+    this.state.cursorLine = result.cursorLine;
+    this.setCursorCol(result.cursorCol);
+    this.cancelAutocomplete();
+    return true;
   }
   isShowingAutocomplete() {
     return this.autocompleteState !== null;
@@ -5540,11 +5560,18 @@ __name(renderLatex, "renderLatex");
 
 // pi-dist/pi-tui/components/markdown.js
 import { getCapabilities as getCapabilities2, hyperlink, isImageLine } from "../terminal-image.js";
-import { applyBackgroundToLine as applyBackgroundToLine2, flattenLines as flattenLines3, visibleWidth as visibleWidth8, wrapTextWithAnsi as wrapTextWithAnsi2 } from "../utils.js";
+import { applyBackgroundToLine as applyBackgroundToLine2, cjkPunctuationRegex, flattenLines as flattenLines3, visibleWidth as visibleWidth8, wrapTextWithAnsi as wrapTextWithAnsi2 } from "../utils.js";
 var STRICT_STRIKETHROUGH_REGEX = /^(~~)(?=[^\s~])((?:\\.|[^\\])*?(?:\\.|[^\s~\\]))\1(?=[^~]|$)/;
-var StrictStrikethroughTokenizer = class extends Tokenizer {
+var MarkdownTokenizer = class extends Tokenizer {
   static {
-    __name(this, "StrictStrikethroughTokenizer");
+    __name(this, "MarkdownTokenizer");
+  }
+  url(src) {
+    const token = super.url(src);
+    if (!token)
+      return void 0;
+    const punctuationIndex = token.raw.search(cjkPunctuationRegex);
+    return punctuationIndex < 0 ? token : super.url(token.raw.slice(0, punctuationIndex));
   }
   del(src) {
     const match = STRICT_STRIKETHROUGH_REGEX.exec(src);
@@ -5604,7 +5631,7 @@ function tokenizeInlineLatex(source) {
   }
   if (closingIndex < 0) {
     const pendingSource = source.slice(opening.length);
-    if (opening.startsWith("\\") || looksLikePendingDollarMath(pendingSource)) {
+    if (opening.startsWith("\\") || !/^\d/.test(pendingSource) && !pendingSource.includes("\n") && looksLikePendingDollarMath(pendingSource)) {
       return { type: "latex", raw: source, text: pendingSource, pending: true };
     }
     return void 0;
@@ -5690,9 +5717,33 @@ function trimPartialClosingFences(tokens) {
   token.text = token.text.slice(0, -lastLine.length).replace(/\n$/, "");
 }
 __name(trimPartialClosingFences, "trimPartialClosingFences");
+var HTML_COMMENT_REGEX = /<!--[\s\S]*?(?:-->|$)/g;
+function stripHtmlComments(html) {
+  return html.replace(HTML_COMMENT_REGEX, "");
+}
+__name(stripHtmlComments, "stripHtmlComments");
+function removeHtmlCommentBlocks(tokens) {
+  for (let i = tokens.length - 1; i >= 0; i--) {
+    const token = tokens[i];
+    if (token.type === "list") {
+      for (const item of token.items)
+        removeHtmlCommentBlocks(item.tokens);
+    } else if (token.type === "blockquote") {
+      removeHtmlCommentBlocks(token.tokens ?? []);
+    } else if (token.type === "html" && stripHtmlComments(token.raw).trim() === "") {
+      tokens.splice(i, 1);
+      if (tokens[i]?.type === "space" && (i === 0 || tokens[i - 1]?.type === "space")) {
+        tokens.splice(i, 1);
+      } else if (i === tokens.length && tokens[i - 1]?.type === "space") {
+        tokens.splice(--i, 1);
+      }
+    }
+  }
+}
+__name(removeHtmlCommentBlocks, "removeHtmlCommentBlocks");
 var markdownParser = new Marked();
 markdownParser.setOptions({
-  tokenizer: new StrictStrikethroughTokenizer()
+  tokenizer: new MarkdownTokenizer()
 });
 markdownParser.use({
   tokenizer: { emStrong: markedCjkFriendly().tokenizer?.emStrong },
@@ -5719,6 +5770,13 @@ var Markdown = class {
   // about ten times the size of its source, and every message of a long transcript keeps a Markdown component. The
   // tokens survive a burst of re-renders, such as a theme preview, and are collected afterwards.
   cachedTokens;
+  // The last render's top-level blocks. While a message streams only its last block changes, so a render styles and
+  // wraps only that block. Each render keeps only the blocks it used, which drops a streamed block's earlier versions.
+  // Held weakly like the tokens: the blocks repeat the source in their keys and the code in their highlighting, and
+  // only a burst of renders, such as streaming or a resize, needs them.
+  blocks;
+  // Highlighted code of the block being rendered, only set while renderBlock runs.
+  blockHighlightedCode;
   constructor(text, paddingX, paddingY, theme, defaultTextStyle, options) {
     this.text = text;
     this.paddingX = paddingX;
@@ -5729,9 +5787,14 @@ var Markdown = class {
   }
   setText(text) {
     this.text = text;
-    this.invalidate();
+    this.clearRenderCache();
   }
   invalidate() {
+    this.clearRenderCache();
+    this.blocks = void 0;
+    this.defaultStylePrefix = void 0;
+  }
+  clearRenderCache() {
     this.cachedText = void 0;
     this.cachedWidth = void 0;
     this.cachedLines = void 0;
@@ -5743,6 +5806,7 @@ var Markdown = class {
     const contentWidth = Math.max(1, width - this.paddingX * 2);
     const text = this.options.transform?.(this.text, contentWidth) ?? this.text;
     if (!text || text.trim() === "") {
+      this.blocks = void 0;
       const result2 = [];
       this.cachedText = this.text;
       this.cachedWidth = width;
@@ -5755,57 +5819,70 @@ var Markdown = class {
     if (!tokens) {
       tokens = markdownParser.lexer(normalizedText);
       trimPartialClosingFences(tokens);
+      removeHtmlCommentBlocks(tokens);
       this.cachedTokens = new WeakRef({ source: normalizedText, tokens });
     }
-    const renderedLines = [];
+    const reuseBlocks = Object.keys(tokens.links).length === 0;
+    const previousBlocks = this.blocks?.deref();
+    const blocks = /* @__PURE__ */ new Map();
+    this.blocks = new WeakRef(blocks);
+    const contentLines = [];
     for (let i = 0; i < tokens.length; i++) {
       const token = tokens[i];
-      const nextToken = tokens[i + 1];
-      const tokenLines = this.renderToken(token, contentWidth, nextToken?.type);
-      for (const tokenLine of tokenLines) {
-        renderedLines.push(tokenLine);
+      const nextTokenType = tokens[i + 1]?.type;
+      const reused = reuseBlocks ? blocks.get(token.raw) ?? previousBlocks?.get(token.raw) : void 0;
+      const block = reused ?? { width: -1, nextTokenType, lines: [], highlightedCode: /* @__PURE__ */ new Map() };
+      if (block.width !== width || block.nextTokenType !== nextTokenType) {
+        this.renderBlock(block, token, nextTokenType, width, contentWidth);
       }
-    }
-    const wrappedLines = [];
-    for (const line of renderedLines) {
-      if (isImageLine(line)) {
-        wrappedLines.push(line);
-      } else {
-        for (const wrappedLine of wrapTextWithAnsi2(line, contentWidth)) {
-          wrappedLines.push(wrappedLine);
-        }
-      }
-    }
-    const leftMargin = " ".repeat(this.paddingX);
-    const rightMargin = " ".repeat(this.paddingX);
-    const bgFn = this.defaultTextStyle?.bgColor;
-    const contentLines = [];
-    for (const line of wrappedLines) {
-      if (isImageLine(line)) {
+      if (reuseBlocks)
+        blocks.set(token.raw, block);
+      for (const line of block.lines) {
         contentLines.push(line);
-        continue;
-      }
-      const lineWithMargins = leftMargin + line + rightMargin;
-      if (bgFn) {
-        contentLines.push(applyBackgroundToLine2(lineWithMargins, width, bgFn));
-      } else {
-        const visibleLen = visibleWidth8(lineWithMargins);
-        const paddingNeeded = Math.max(0, width - visibleLen);
-        contentLines.push(lineWithMargins + " ".repeat(paddingNeeded));
       }
     }
+    const bgFn = this.defaultTextStyle?.bgColor;
     const emptyLine = " ".repeat(width);
     const emptyLines = [];
     for (let i = 0; i < this.paddingY; i++) {
       const line = bgFn ? applyBackgroundToLine2(emptyLine, width, bgFn) : emptyLine;
       emptyLines.push(line);
     }
+    flattenLines3(emptyLines);
     const result = emptyLines.concat(contentLines, emptyLines);
-    flattenLines3(result);
     this.cachedText = this.text;
     this.cachedWidth = width;
     this.cachedLines = result;
     return result.length > 0 ? result : [""];
+  }
+  /** Render one top-level block to output lines: wrapped, with margins, and padded or backgrounded to the width. */
+  renderBlock(block, token, nextTokenType, width, contentWidth) {
+    this.blockHighlightedCode = block.highlightedCode;
+    const leftMargin = " ".repeat(this.paddingX);
+    const rightMargin = " ".repeat(this.paddingX);
+    const bgFn = this.defaultTextStyle?.bgColor;
+    const lines = [];
+    const tokenLines = this.renderToken(token, contentWidth, nextTokenType).flatMap((line) => isImageLine(line) ? line.split("\n") : [line]);
+    for (const line of tokenLines) {
+      if (isImageLine(line)) {
+        lines.push(line);
+        continue;
+      }
+      for (const wrappedLine of wrapTextWithAnsi2(line, contentWidth)) {
+        const lineWithMargins = leftMargin + wrappedLine + rightMargin;
+        if (bgFn) {
+          lines.push(applyBackgroundToLine2(lineWithMargins, width, bgFn));
+        } else {
+          const paddingNeeded = Math.max(0, width - visibleWidth8(lineWithMargins));
+          lines.push(lineWithMargins + " ".repeat(paddingNeeded));
+        }
+      }
+    }
+    this.blockHighlightedCode = void 0;
+    flattenLines3(lines);
+    block.lines = lines;
+    block.width = width;
+    block.nextTokenType = nextTokenType;
   }
   /**
    * Apply default text style to a string.
@@ -5912,7 +5989,10 @@ var Markdown = class {
         break;
       case "latexBlock": {
         const latexToken = token;
-        const rendered = !latexToken.pending && this.options.renderLatex !== false ? renderLatex(latexToken.text, { display: true }) ?? latexToken.raw.trim() : latexToken.raw.trim();
+        let rendered = !latexToken.pending && this.options.renderLatex !== false ? renderLatex(latexToken.text, { display: true }) : void 0;
+        if (rendered === void 0 || rendered.split("\n").some((line) => visibleWidth8(line) > width)) {
+          rendered = latexToken.raw.trim();
+        }
         for (const line of rendered.split("\n")) {
           lines.push(this.applyDefaultStyle(line));
         }
@@ -5925,8 +6005,13 @@ var Markdown = class {
         const indent = this.theme.codeBlockIndent ?? "  ";
         lines.push(this.theme.codeBlockBorder(`\`\`\`${token.lang || ""}`));
         if (this.theme.highlightCode) {
-          const highlightedLines = this.theme.highlightCode(token.text, token.lang);
-          for (const hlLine of highlightedLines) {
+          const key = `${token.lang ?? ""}\0${token.text}`;
+          let highlighted = this.blockHighlightedCode?.get(key);
+          if (!highlighted) {
+            highlighted = this.theme.highlightCode(token.text, token.lang);
+            this.blockHighlightedCode?.set(key, highlighted);
+          }
+          for (const hlLine of highlighted) {
             lines.push(`${indent}${hlLine}`);
           }
         } else {
@@ -5961,7 +6046,16 @@ var Markdown = class {
           const lineWithReappliedStyle = line.replace(/\x1b\[0m/g, `\x1B[0m${quoteStylePrefix}`);
           return quoteStyle(lineWithReappliedStyle);
         }, "applyQuoteStyle");
-        const quoteContentWidth = Math.max(1, width - 2);
+        if (width < 3) {
+          const quoteTokens2 = token.tokens || [];
+          for (let i = 0; i < quoteTokens2.length; i++) {
+            for (const line of this.renderToken(quoteTokens2[i], width, quoteTokens2[i + 1]?.type, styleContext)) {
+              lines.push(line);
+            }
+          }
+          break;
+        }
+        const quoteContentWidth = width - 2;
         const quoteInlineStyleContext = {
           applyText: /* @__PURE__ */ __name((text) => text, "applyText"),
           stylePrefix: quoteStylePrefix
@@ -5971,7 +6065,9 @@ var Markdown = class {
         for (let i = 0; i < quoteTokens.length; i++) {
           const quoteToken = quoteTokens[i];
           const nextQuoteToken = quoteTokens[i + 1];
-          renderedQuoteLines.push(...this.renderToken(quoteToken, quoteContentWidth, nextQuoteToken?.type, quoteInlineStyleContext));
+          for (const line of this.renderToken(quoteToken, quoteContentWidth, nextQuoteToken?.type, quoteInlineStyleContext)) {
+            renderedQuoteLines.push(line);
+          }
         }
         while (renderedQuoteLines.length > 0 && renderedQuoteLines[renderedQuoteLines.length - 1] === "") {
           renderedQuoteLines.pop();
@@ -5996,7 +6092,7 @@ var Markdown = class {
         break;
       case "html":
         if ("raw" in token && typeof token.raw === "string") {
-          lines.push(this.applyDefaultStyle(token.raw.trim()));
+          lines.push(this.applyDefaultStyle(stripHtmlComments(token.raw).trim()));
         }
         break;
       case "space":
@@ -6017,7 +6113,13 @@ var Markdown = class {
       const segments = text.split("\n");
       return segments.map((segment) => applyText(segment)).join("\n");
     }, "applyTextWithNewlines");
-    for (const token of tokens) {
+    let dropLeadingSpace = false;
+    for (let i = 0; i < tokens.length; i++) {
+      let token = tokens[i];
+      if (dropLeadingSpace && token.type === "text" && !token.tokens?.length && /^[ \t]/.test(token.text)) {
+        token = { ...token, text: token.text.replace(/^[ \t]+/, "") };
+      }
+      dropLeadingSpace = false;
       switch (token.type) {
         case "latex": {
           const latexToken = token;
@@ -6075,7 +6177,9 @@ var Markdown = class {
           break;
         }
         case "html":
-          if ("raw" in token && typeof token.raw === "string") {
+          if (token.raw.startsWith("<!--")) {
+            dropLeadingSpace = i === 0 || /[ \t]$/.test(tokens[i - 1].raw);
+          } else {
             result += applyTextWithNewlines(token.raw);
           }
           break;
@@ -6303,7 +6407,7 @@ var Markdown = class {
 };
 
 // pi-dist/pi-tui/components/mouse-region.js
-import { dispatchMouseEvent as dispatchMouseEvent2 } from "../tui.js";
+import { dispatchMouseEvent } from "../tui.js";
 var MouseRegion = class {
   static {
     __name(this, "MouseRegion");
@@ -6318,7 +6422,7 @@ var MouseRegion = class {
     return this.child.render(width);
   }
   handleMouse(event) {
-    const childResult = dispatchMouseEvent2(this.child, event);
+    const childResult = dispatchMouseEvent(this.child, event);
     return childResult ?? this.onMouse(event);
   }
   invalidate() {
@@ -6522,12 +6626,13 @@ var ScrollView = class extends Container2 {
 };
 
 // pi-dist/pi-tui/components/settings-list.js
-import { getKeybindings as getKeybindings5 } from "../keybindings.js";
+import { getKeybindings as getKeybindings5, getSelectPageIndex as getSelectPageIndex2 } from "../keybindings.js";
 import { truncateToWidth as truncateToWidth4, visibleWidth as visibleWidth9, wrapTextWithAnsi as wrapTextWithAnsi3 } from "../utils.js";
 var SettingsList = class {
   static {
     __name(this, "SettingsList");
   }
+  capturesViewportInput = true;
   items;
   filteredItems;
   theme;
@@ -6678,6 +6783,7 @@ var SettingsList = class {
     }
     const kb = getKeybindings5();
     const displayItems = this.getDisplayItems();
+    const pageIndex = getSelectPageIndex2(kb, data, this.selectedIndex, displayItems.length, this.maxVisible);
     if (kb.matches(data, "tui.select.up")) {
       if (displayItems.length === 0)
         return;
@@ -6686,13 +6792,20 @@ var SettingsList = class {
       if (displayItems.length === 0)
         return;
       this.selectedIndex = this.selectedIndex === displayItems.length - 1 ? 0 : this.selectedIndex + 1;
+    } else if (pageIndex !== void 0) {
+      if (displayItems.length === 0)
+        return;
+      this.selectedIndex = pageIndex;
     } else if (kb.matches(data, "tui.select.confirm") || data === " " && (!this.searchEnabled || this.searchInput?.getValue().length === 0)) {
       this.activateItem();
     } else if (kb.matches(data, "tui.select.cancel")) {
       this.onCancel();
     } else if (this.searchEnabled && this.searchInput) {
+      const previousQuery = this.searchInput.getValue();
       this.searchInput.handleInput(data);
-      this.applyFilter(this.searchInput.getValue());
+      const query = this.searchInput.getValue();
+      if (query !== previousQuery)
+        this.applyFilter(query);
     }
   }
   getDisplayItems() {
@@ -6744,8 +6857,11 @@ var SettingsList = class {
     this.selectedIndex = 0;
   }
   addHintLine(lines, width) {
+    const kb = getKeybindings5();
+    const confirm = [...kb.getKeys("tui.select.confirm"), "space"].join("/");
+    const keysHint = `${confirm} to change \xB7 ${kb.getKeys("tui.select.cancel").join("/")} to cancel`;
     lines.push("");
-    lines.push(truncateToWidth4(this.theme.hint(this.searchEnabled ? "  Type to search \xB7 Enter/Space to change \xB7 Esc to cancel" : "  Enter/Space to change \xB7 Esc to cancel"), width));
+    lines.push(truncateToWidth4(this.theme.hint(this.searchEnabled ? `  Type to search \xB7 ${keysHint}` : `  ${keysHint}`), width));
   }
 };
 
@@ -6845,18 +6961,72 @@ var VStack = class extends Stack {
 };
 
 // pi-dist/pi-tui/index.js
-import { getKeybindings as getKeybindings8, KeybindingsManager, setKeybindings, TUI_KEYBINDINGS } from "../keybindings.js";
+import { getKeybindings as getKeybindings8, getSelectPageIndex as getSelectPageIndex3, KeybindingsManager, setKeybindings, TUI_KEYBINDINGS } from "../keybindings.js";
 import { decodeKittyPrintable as decodeKittyPrintable2, isKeyRelease as isKeyRelease2, isKeyRepeat, isKittyProtocolActive, Key, matchesKey as matchesKey2, parseKey, setKittyProtocolActive as setKittyProtocolActive2 } from "../keys.js";
 import { getNativeClipboard } from "../native-platform.js";
 
+// pi-dist/pi-tui/program-resume.js
+import { createHash } from "node:crypto";
+import { isAbsolute } from "node:path";
+var PROGRAM_RESUME_TOKEN_ENV = "OSC7577_TOKEN";
+function takeProgramResumeToken(env = process.env) {
+  const token = env[PROGRAM_RESUME_TOKEN_ENV];
+  delete env[PROGRAM_RESUME_TOKEN_ENV];
+  return token || void 0;
+}
+__name(takeProgramResumeToken, "takeProgramResumeToken");
+var MAX_SEQUENCE_BYTES = 2048;
+var MAX_ARGV_ELEMENTS = 64;
+function formatProgramResume(command, sender) {
+  if (!isReportableCommand(command))
+    return void 0;
+  const pairs = [`argv=${command.argv.map(encodeText).join(",")}`];
+  if (command.cwd !== void 0)
+    pairs.push(`cwd=${encodeText(command.cwd)}`);
+  const sequence = formatReport(pairs, sender);
+  return Buffer.byteLength(sequence, "utf8") <= MAX_SEQUENCE_BYTES ? sequence : void 0;
+}
+__name(formatProgramResume, "formatProgramResume");
+function formatProgramResumeClear(sender) {
+  return formatReport(["clear=1"], sender);
+}
+__name(formatProgramResumeClear, "formatProgramResumeClear");
+function formatReport(pairs, sender) {
+  const body = [`pid=${sender.pid}`, `time=${sender.time}`, ...pairs].join(":");
+  const mac = createHash("sha256").update(`${body}:${sender.token}`, "utf8").digest("hex");
+  return `\x1B]7577;${body}:mac=${mac}\x1B\\`;
+}
+__name(formatReport, "formatReport");
+var CONTROL_CHARACTER = /[\u0000-\u001f\u007f-\u009f]/;
+function isReportableText(text) {
+  return text.isWellFormed() && !CONTROL_CHARACTER.test(text);
+}
+__name(isReportableText, "isReportableText");
+function isReportableCommand(command) {
+  const [program] = command.argv;
+  if (program === void 0 || command.argv.length > MAX_ARGV_ELEMENTS)
+    return false;
+  const isBareName = program.length > 0 && !program.startsWith("-") && !/[\\/]/.test(program);
+  if (!isBareName && !isAbsolute(program))
+    return false;
+  if (command.cwd !== void 0 && !(isAbsolute(command.cwd) && isReportableText(command.cwd)))
+    return false;
+  return command.argv.every(isReportableText);
+}
+__name(isReportableCommand, "isReportableCommand");
+function encodeText(text) {
+  return Buffer.from(text, "utf8").toString("base64");
+}
+__name(encodeText, "encodeText");
+
 // pi-dist/pi-tui/program-status.js
+import { replaceControlCharacters } from "../utils.js";
 var PROGRAM_STATUS_QUERY = "\x1B]7501;?\x1B\\";
 function isProgramStatusReply(sequence) {
   return /^\x1b\]7501;\?[^\x07\x1b]*(?:\x07|\x1b\\)$/.test(sequence);
 }
 __name(isProgramStatusReply, "isProgramStatusReply");
 var APP_PATTERN = /^[A-Za-z0-9_.+-]{1,32}$/;
-var CONTROL_CHARACTERS = /[\u0000-\u001f\u007f-\u009f]+/g;
 var MAX_MESSAGE_BYTES = 2048;
 function truncateUtf8(text, maxBytes) {
   if (Buffer.byteLength(text, "utf8") <= maxBytes)
@@ -6879,7 +7049,7 @@ function formatProgramStatus(status) {
     pairs.push(`app=${status.app}`);
   if (status.state === "blocked" && status.kind)
     pairs.push(`kind=${status.kind}`);
-  const message = truncateUtf8((status.message ?? "").replace(CONTROL_CHARACTERS, " ").trim(), MAX_MESSAGE_BYTES);
+  const message = truncateUtf8(replaceControlCharacters(status.message ?? "").trim(), MAX_MESSAGE_BYTES);
   if (message)
     pairs.push(`msg=${Buffer.from(message, "utf8").toString("base64")}`);
   return `\x1B]7501;${pairs.join(":")}\x1B\\`;
@@ -7064,6 +7234,8 @@ var StdinBuffer = class extends EventEmitter {
   escapeTimeoutMs;
   pasteMode = false;
   pasteBuffer = "";
+  /** The last characters of the paste so far, which may start an end marker split across chunks. */
+  pasteTail = "";
   pendingKittyPrintableCodepoint;
   constructor(options = {}) {
     super();
@@ -7092,14 +7264,18 @@ var StdinBuffer = class extends EventEmitter {
     }
     this.buffer += str;
     if (this.pasteMode) {
+      const searched = this.pasteTail + this.buffer;
+      const found = searched.indexOf(BRACKETED_PASTE_END);
+      const endIndex = found === -1 ? -1 : this.pasteBuffer.length - this.pasteTail.length + found;
       this.pasteBuffer += this.buffer;
+      this.pasteTail = searched.slice(1 - BRACKETED_PASTE_END.length);
       this.buffer = "";
-      const endIndex = this.pasteBuffer.indexOf(BRACKETED_PASTE_END);
       if (endIndex !== -1) {
         const pastedContent = this.pasteBuffer.slice(0, endIndex);
         const remaining = this.pasteBuffer.slice(endIndex + BRACKETED_PASTE_END.length);
         this.pasteMode = false;
         this.pasteBuffer = "";
+        this.pasteTail = "";
         this.pendingKittyPrintableCodepoint = void 0;
         this.emit("paste", pastedContent);
         if (remaining.length > 0) {
@@ -7121,6 +7297,7 @@ var StdinBuffer = class extends EventEmitter {
       this.buffer = this.buffer.slice(startIndex + BRACKETED_PASTE_START.length);
       this.pasteMode = true;
       this.pasteBuffer = this.buffer;
+      this.pasteTail = this.buffer.slice(1 - BRACKETED_PASTE_END.length);
       this.buffer = "";
       const endIndex = this.pasteBuffer.indexOf(BRACKETED_PASTE_END);
       if (endIndex !== -1) {
@@ -7128,6 +7305,7 @@ var StdinBuffer = class extends EventEmitter {
         const remaining = this.pasteBuffer.slice(endIndex + BRACKETED_PASTE_END.length);
         this.pasteMode = false;
         this.pasteBuffer = "";
+        this.pasteTail = "";
         this.pendingKittyPrintableCodepoint = void 0;
         this.emit("paste", pastedContent);
         if (remaining.length > 0) {
@@ -7188,6 +7366,7 @@ var StdinBuffer = class extends EventEmitter {
     this.buffer = "";
     this.pasteMode = false;
     this.pasteBuffer = "";
+    this.pasteTail = "";
     this.pendingKittyPrintableCodepoint = void 0;
   }
   getBuffer() {
@@ -7219,6 +7398,7 @@ __name(isNativeModifierPressed, "isNativeModifierPressed");
 
 // pi-dist/pi-tui/terminal.js
 import { getNativePlatformHelper as getNativePlatformHelper2 } from "../native-platform.js";
+import { replaceControlCharacters as replaceControlCharacters2 } from "../utils.js";
 var TERMINAL_PROGRESS_KEEPALIVE_MS = 1e3;
 var TERMINAL_PROGRESS_ACTIVE_SEQUENCE = "\x1B]9;4;3\x07";
 var TERMINAL_PROGRESS_CLEAR_SEQUENCE = "\x1B]9;4;0\x07";
@@ -7255,9 +7435,14 @@ function refreshTerminalDimensions() {
   }
 }
 __name(refreshTerminalDimensions, "refreshTerminalDimensions");
+function isNativeShiftEnterCandidate(data) {
+  return data === "\r" || data === "\x1B\r";
+}
+__name(isNativeShiftEnterCandidate, "isNativeShiftEnterCandidate");
 function normalizeNativeShiftEnterInput(data, shouldDetectNativeShiftEnter, isShiftPressed) {
-  if (shouldDetectNativeShiftEnter && data === "\r" && isShiftPressed)
+  if (shouldDetectNativeShiftEnter && isNativeShiftEnterCandidate(data) && isShiftPressed) {
     return NATIVE_SHIFT_ENTER_SEQUENCE;
+  }
   return data;
 }
 __name(normalizeNativeShiftEnterInput, "normalizeNativeShiftEnterInput");
@@ -7481,7 +7666,7 @@ var ProcessTerminal = class {
   forwardInputSequence(sequence) {
     if (!this.inputHandler)
       return;
-    const shouldDetectNativeShiftEnter = sequence === "\r" && (isAppleTerminalSession() || process.platform === "win32");
+    const shouldDetectNativeShiftEnter = isNativeShiftEnterCandidate(sequence) && (isAppleTerminalSession() || process.platform === "win32");
     const input = normalizeNativeShiftEnterInput(sequence, shouldDetectNativeShiftEnter, shouldDetectNativeShiftEnter && isNativeModifierPressed("shift"));
     this.inputHandler(input);
   }
@@ -7634,7 +7819,7 @@ var ProcessTerminal = class {
     process.stdout.write("\x1B[2J\x1B[H");
   }
   setTitle(title) {
-    process.stdout.write(`\x1B]0;${title}\x07`);
+    process.stdout.write(`\x1B]0;${replaceControlCharacters2(title)}\x07`);
   }
   setProgramStatus(status) {
     this.programStatus = status.state === "clear" ? void 0 : status;
@@ -7998,7 +8183,7 @@ import { getKeybindings as getKeybindings7 } from "../keybindings.js";
 import { isKeyRelease } from "../keys.js";
 
 // pi-dist/pi-tui/layout.js
-import { cropKittyImageLine, getKittyImageMetadata, isImageLine as isImageLine2 } from "../terminal-image.js";
+import { cropKittyImageLine, getKittyImageMetadata, getMaxKittyImageRows, isImageLine as isImageLine2 } from "../terminal-image.js";
 import { CURSOR_MARKER as CURSOR_MARKER3, compositeTuiLine as compositeTuiLine2 } from "../tui.js";
 import { extractAnsiCode, getActiveBackgroundAnsi, getGraphemeCellRange, sliceByColumn as sliceByColumn3, visibleWidth as visibleWidth12 } from "../utils.js";
 var OSC133_ZONE_PREFIX = /^(?:\x1b\]133;[ABC](?:\x07|\x1b\\))+/;
@@ -8019,7 +8204,7 @@ function renderCached(context, component, width) {
   }
   let lines = widths.get(safeWidth);
   if (!lines) {
-    lines = component.render(safeWidth);
+    lines = context.reusableOutput?.get(component)?.get(safeWidth) ?? component.render(safeWidth);
     widths.set(safeWidth, lines);
   }
   return lines;
@@ -8251,32 +8436,36 @@ function paintBox(box, screen, totalWidth) {
   for (const child of box.children)
     paintBox(child, screen, totalWidth);
   if (box.scrollView && box.scrollContentLines && box.scrollView.scrollTop > 0 && box.rect.height > 0) {
-    for (let imageRow = box.scrollView.scrollTop - 1; imageRow >= 0; imageRow--) {
+    const scrollTop = box.scrollView.scrollTop;
+    const minRow = Math.max(0, scrollTop - getMaxKittyImageRows());
+    for (let imageRow = scrollTop - 1; imageRow >= minRow; imageRow--) {
       const imageLine = box.scrollContentLines[imageRow] ?? "";
+      if (!isImageLine2(imageLine))
+        continue;
       const metadata = getKittyImageMetadata(imageLine);
-      if (metadata) {
-        const hiddenRows = box.scrollView.scrollTop - imageRow;
-        if (hiddenRows < metadata.rows) {
-          const visibleRows = Math.min(box.rect.height, metadata.rows - hiddenRows);
-          const cropped = cropKittyImageLine(imageLine, hiddenRows, visibleRows);
-          if (box.rect.x === 0 && box.rect.width >= totalWidth)
-            screen[box.rect.y] = cropped;
-        }
-        break;
+      if (!metadata)
+        continue;
+      const hiddenRows = scrollTop - imageRow;
+      if (hiddenRows < metadata.rows) {
+        const visibleRows = Math.min(box.rect.height, metadata.rows - hiddenRows);
+        const cropped = cropKittyImageLine(imageLine, hiddenRows, visibleRows);
+        if (box.rect.x === 0 && box.rect.width >= totalWidth)
+          screen[box.rect.y] = cropped;
       }
-      if (imageLine !== "")
-        break;
+      break;
     }
   }
   paintScrollbar(box, screen, totalWidth);
 }
 __name(paintBox, "paintBox");
-function renderLayoutFrame(root, width, height, requestRender) {
+function renderLayoutFrame(root, width, height, requestRender, reusableOutput) {
   const safeWidth = Math.max(1, Math.floor(width));
   const safeHeight = Math.max(1, Math.floor(height));
+  const renderCache = /* @__PURE__ */ new Map();
   const context = {
     viewport: { width: safeWidth, height: safeHeight },
-    renderCache: /* @__PURE__ */ new Map(),
+    renderCache,
+    reusableOutput,
     requestRender,
     primaryScrollView: void 0
   };
@@ -8293,7 +8482,8 @@ function renderLayoutFrame(root, width, height, requestRender) {
     width: safeWidth,
     height: safeHeight,
     lines,
-    ...context.primaryScrollView === void 0 ? {} : { primaryScrollView: context.primaryScrollView }
+    ...context.primaryScrollView === void 0 ? {} : { primaryScrollView: context.primaryScrollView },
+    renderCache
   };
 }
 __name(renderLayoutFrame, "renderLayoutFrame");
@@ -8347,7 +8537,7 @@ __name(getScrollViewsAt, "getScrollViewsAt");
 
 // pi-dist/pi-tui/tui-alt-screen.js
 import { deleteAllKittyImages, deleteAllKittyPlacements, deleteKittyImage, getCapabilities as getCapabilities3, getKittyImagePlacement, getKittyImagePlacementRows, isImageLine as isImageLine3, setCapabilities } from "../terminal-image.js";
-import { Container as Container3, CURSOR_MARKER as CURSOR_MARKER4, compositeTuiLine as compositeTuiLine3, dispatchMouseEvent as dispatchMouseEvent3, retargetMouseEvent, TuiBase, VIEWPORT_TUI } from "../tui.js";
+import { Container as Container3, CURSOR_MARKER as CURSOR_MARKER4, compositeTuiLine as compositeTuiLine3, dispatchMouseEvent as dispatchMouseEvent2, retargetMouseEvent, TuiBase, VIEWPORT_TUI } from "../tui.js";
 import { extractAnsiCode as extractAnsiCode2, getGraphemeCellRange as getGraphemeCellRange2, getOsc8LinkAtColumn, getWordSegmenter as getWordSegmenter3, sliceByColumn as sliceByColumn4, stripTerminalSequences as stripTerminalSequences2, truncateToWidth as truncateToWidth8, visibleWidth as visibleWidth13 } from "../utils.js";
 
 // pi-dist/pi-tui/wheel-scroll.js
@@ -8431,7 +8621,13 @@ var MAX_CACHED_OFFSCREEN_KITTY_TRANSMISSION_BYTES = 32 * 1024 * 1024;
 var MAX_CACHED_OFFSCREEN_KITTY_DECODED_BYTES = 64 * 1024 * 1024;
 var DOUBLE_CLICK_INTERVAL_MS = 500;
 var COPY_ERROR_FLASH_DURATION_MS = 5e3;
-var TERMINAL_WORD_SELECTION_JOINERS = /* @__PURE__ */ new Set(["/", "-"]);
+var TERMINAL_WORD_SELECTION_JOINERS = /* @__PURE__ */ new Set(["/", "-", "+", "\\", "~", "_", "."]);
+var RIGHT_CLICK_PASTING_TERMINALS = /* @__PURE__ */ new Set(["vscode", "tabby"]);
+function terminalPastesOnRightClick() {
+  const termProgram = process.env.TERM_PROGRAM?.toLowerCase();
+  return termProgram !== void 0 && RIGHT_CLICK_PASTING_TERMINALS.has(termProgram);
+}
+__name(terminalPastesOnRightClick, "terminalPastesOnRightClick");
 var TuiAltScreen = class extends TuiBase {
   static {
     __name(this, "TuiAltScreen");
@@ -8687,15 +8883,15 @@ var TuiAltScreen = class extends TuiBase {
   }
   scrollBy(lines) {
     this.getPrimaryScrollView().scrollBy(lines);
-    this.requestRender();
+    this.requestViewRender();
   }
   scrollToTop() {
     this.getPrimaryScrollView().scrollToStart();
-    this.requestRender();
+    this.requestViewRender();
   }
   scrollToBottom() {
     this.getPrimaryScrollView().scrollToEnd();
-    this.requestRender();
+    this.requestViewRender();
   }
   scrollToPrompt(direction) {
     if (!this.currentLayout)
@@ -8708,7 +8904,7 @@ var TuiAltScreen = class extends TuiBase {
       if (!OSC133_PROMPT_START.test(lines[row] ?? ""))
         continue;
       scrollView.scrollTo(row);
-      this.requestRender();
+      this.requestViewRender();
       return;
     }
   }
@@ -8853,7 +9049,10 @@ var TuiAltScreen = class extends TuiBase {
   flash(message, durationMs) {
     this.flashes.flash(message, durationMs);
   }
-  shouldDeferViewportInputToOverlay() {
+  /** Focused overlays and components that capture viewport input receive viewport keys instead of the transcript. */
+  shouldDeferViewportInput() {
+    if (this.getFocusedComponent()?.capturesViewportInput)
+      return true;
     return this.isOverlayFocused() && this.activeSearch?.overlay?.isFocused() !== true;
   }
   clearComponentMouseGesture() {
@@ -8935,7 +9134,7 @@ var TuiAltScreen = class extends TuiBase {
         return { consume: true };
       }
     }
-    if (this.shouldDeferViewportInputToOverlay())
+    if (this.shouldDeferViewportInput())
       return void 0;
     if (keybindings.matches(data, "tui.altScreen.pageUp")) {
       if (!isRelease) {
@@ -9031,7 +9230,7 @@ var TuiAltScreen = class extends TuiBase {
       if (getLayoutNode(box.component) && box.component.handleMouse === Container3.prototype.handleMouse)
         continue;
       visited.add(box.component);
-      const result = dispatchMouseEvent3(box.component, {
+      const result = dispatchMouseEvent2(box.component, {
         ...event,
         x: event.screenX - box.rect.x,
         y: event.screenY - box.rect.y,
@@ -9053,7 +9252,7 @@ var TuiAltScreen = class extends TuiBase {
     return result.render ?? (focusChanged || event.type === "press" || event.type === "click" || event.type === "drag" || event.type === "wheel");
   }
   dispatchMouseToTarget(event, target) {
-    return dispatchMouseEvent3(target.component, retargetMouseEvent(event, target));
+    return dispatchMouseEvent2(target.component, retargetMouseEvent(event, target));
   }
   getComponentClickCount(target, x, y) {
     const now = Date.now();
@@ -9177,7 +9376,7 @@ var TuiAltScreen = class extends TuiBase {
     if (remaining !== 0 && !seen.has(primary))
       primary.scrollBy(remaining);
     this.updateScrollbarHover(event.x, event.y);
-    this.requestRender();
+    this.requestViewRender();
   }
   parseSgrMouseEvent(data) {
     const match = /^\x1b\[<(\d+);(\d+);(\d+)([Mm])$/.exec(data);
@@ -9191,7 +9390,7 @@ var TuiAltScreen = class extends TuiBase {
     };
   }
   handleRightClickPaste(event) {
-    if (!this.onRightClickPaste || process.platform !== "win32" || process.env.TERM_PROGRAM?.toLowerCase() === "vscode" || event.release || event.button !== 2) {
+    if (!this.onRightClickPaste || process.platform !== "win32" || terminalPastesOnRightClick() || event.release || event.button !== 2) {
       return false;
     }
     try {
@@ -9423,7 +9622,7 @@ var TuiAltScreen = class extends TuiBase {
     const point = this.getScrollSelectionPoint(scrollView, pointer.x, pointer.y);
     if (point)
       this.updateSelectionFocus(point);
-    this.requestRender();
+    this.requestViewRender();
   }
   stopSelectionAutoScroll() {
     if (this.selectionAutoScrollTimer) {
@@ -9767,9 +9966,12 @@ var TuiAltScreen = class extends TuiBase {
     const width = Math.max(1, this.terminal.columns);
     const height = Math.max(1, this.terminal.rows);
     const root = this.layoutRoot ?? this.implicitScrollView;
-    let nextLayout = renderLayoutFrame(root, width, height, () => this.requestRender());
+    const requestViewRender = /* @__PURE__ */ __name(() => this.requestViewRender(), "requestViewRender");
+    const reusableOutput = this.contentChanged ? void 0 : this.currentLayout?.renderCache;
+    this.contentChanged = false;
+    let nextLayout = renderLayoutFrame(root, width, height, requestViewRender, reusableOutput);
     if (this.refreshSearch(nextLayout)) {
-      nextLayout = renderLayoutFrame(root, width, height, () => this.requestRender());
+      nextLayout = renderLayoutFrame(root, width, height, requestViewRender, nextLayout.renderCache);
     }
     let screen = this.resolveFakeCursors(nextLayout.lines.map((line) => line.replace(OSC133_ZONE_PREFIX2, "")));
     screen = this.applySearchHighlights(screen, nextLayout);
@@ -9788,8 +9990,7 @@ var TuiAltScreen = class extends TuiBase {
     const fullRedraw = this.previousScreen.length === 0 || this.previousScreenWidth !== width || this.previousScreenHeight !== height;
     const changedRows = screen.map((line, row) => line !== this.previousScreen[row]);
     const imageAnchorsNeedRedraw = screen.some((line, row) => changedRows[row] && (isImageLine3(line) || isImageLine3(this.previousScreen[row] ?? "")));
-    const isWezTerm = Boolean(process.env.WEZTERM_PANE) || process.env.TERM_PROGRAM?.toLowerCase() === "wezterm";
-    const imageCellsNeedRedraw = !imageAnchorsNeedRedraw && isWezTerm && this.imageProtocol === "kitty" && changedRows.some(Boolean) && screen.some((line, row) => {
+    const imageCellsNeedRedraw = !imageAnchorsNeedRedraw && this.imageProtocol === "kitty" && changedRows.some(Boolean) && screen.some((line, row) => {
       const placementRows = getKittyImagePlacementRows(line);
       if (placementRows === void 0)
         return false;
@@ -9806,8 +10007,11 @@ var TuiAltScreen = class extends TuiBase {
     let buffer = BEGIN_SYNCHRONIZED_OUTPUT;
     if (fullRedraw) {
       this.fullRedrawCount += 1;
-      const clearImages = this.imageProtocol === "kitty" && hadUploadedKittyImages ? deleteAllKittyPlacements() : this.deleteKittyImages();
-      buffer += `${clearImages}\x1B[2J`;
+      if (this.imageProtocol === "kitty" && hadUploadedKittyImages) {
+        buffer += deleteAllKittyPlacements();
+      } else {
+        buffer += `${this.deleteKittyImages()}\x1B[2J`;
+      }
     } else if (imagesNeedRedraw) {
       if (this.imageProtocol === "iterm2")
         buffer += "\x1B[2J";
@@ -9815,7 +10019,7 @@ var TuiAltScreen = class extends TuiBase {
         buffer += deleteAllKittyPlacements();
     }
     buffer += preparedKittyScreen.evictedImageDeletion;
-    const drawKittyImagesLast = redrawImages && this.imageProtocol === "kitty" && screen.some(isImageLine3) && isWezTerm;
+    const drawKittyImagesLast = redrawImages && this.imageProtocol === "kitty" && screen.some(isImageLine3);
     if (drawKittyImagesLast) {
       for (let row = 0; row < height; row++) {
         if (!fullRedraw && !imagesNeedRedraw && screen[row] === this.previousScreen[row])
@@ -9865,6 +10069,7 @@ import * as path2 from "node:path";
 import { deleteKittyImage as deleteKittyImage2, isImageLine as isImageLine4 } from "../terminal-image.js";
 import { TuiBase as TuiBase2 } from "../tui.js";
 import { visibleWidth as visibleWidth14 } from "../utils.js";
+var OSC133_ZONE_PREFIX3 = /^(?:\x1b\]133;[ABC](?:\x07|\x1b\\))+/;
 var KITTY_SEQUENCE_PREFIX = "\x1B_G";
 var MAX_RENDER_WRITE_CHARS = 1024 * 1024;
 var BoundedTerminalWriter = class {
@@ -10084,7 +10289,7 @@ var TuiMainScreen = class extends TuiBase2 {
       const targetScreenRow = targetRow - viewportTop;
       return targetScreenRow - currentScreenRow;
     }, "computeLineDiff");
-    let newLines = this.resolveFakeCursors(this.render(width));
+    let newLines = this.resolveFakeCursors(this.render(width).map((line) => line.replace(OSC133_ZONE_PREFIX3, "")));
     if (this.hasOverlayEntries) {
       newLines = this.compositeOverlays(newLines, width, height);
     }
@@ -10281,9 +10486,8 @@ var TuiMainScreen = class extends TuiBase2 {
       const isImage = isImageLine4(line);
       const imageReservedRows = isImage ? this.getKittyImageReservedRows(newLines, i, renderEnd) : 1;
       if (imageReservedRows > 1) {
-        const imageStartScreenRow = i - viewportTop;
-        if (imageStartScreenRow < 0 || imageStartScreenRow + imageReservedRows > height) {
-          logRedraw(`kitty image pre-clear would scroll (${imageStartScreenRow} + ${imageReservedRows} > ${height})`);
+        if (imageReservedRows > height) {
+          logRedraw(`kitty image taller than screen (${imageReservedRows} > ${height})`);
           fullRender(true);
           return;
         }
@@ -10309,8 +10513,13 @@ var TuiMainScreen = class extends TuiBase2 {
           ...newLines.map((l, idx) => `[${idx}] (w=${visibleWidth14(l)}) ${l}`),
           ""
         ].join("\n");
-        fs2.mkdirSync(path2.dirname(crashLogPath), { recursive: true });
-        fs2.writeFileSync(crashLogPath, crashData);
+        let crashLogStatus = `Debug log written to: ${crashLogPath}`;
+        try {
+          fs2.mkdirSync(path2.dirname(crashLogPath), { recursive: true });
+          fs2.writeFileSync(crashLogPath, crashData);
+        } catch (error) {
+          crashLogStatus = `Could not write debug log to ${crashLogPath}: ${error instanceof Error ? error.message : String(error)}`;
+        }
         this.stop();
         const errorMsg = [
           `Rendered line ${i} exceeds terminal width (${visibleWidth14(line)} > ${width}).`,
@@ -10318,7 +10527,7 @@ var TuiMainScreen = class extends TuiBase2 {
           "This is likely caused by a custom TUI component not truncating its output.",
           "Use visibleWidth() to measure and truncateToWidth() to truncate lines.",
           "",
-          `Debug log written to: ${crashLogPath}`
+          crashLogStatus
         ].join("\n");
         throw new Error(errorMsg);
       }
@@ -10410,7 +10619,7 @@ var TuiMainScreen = class extends TuiBase2 {
 };
 
 // pi-dist/pi-tui/index.js
-import { getOsc8LinkAtColumn as getOsc8LinkAtColumn2, sliceByColumn as sliceByColumn5, stripTerminalSequences as stripTerminalSequences3, truncateToWidth as truncateToWidth9, visibleWidth as visibleWidth15, wrapTextWithAnsi as wrapTextWithAnsi4 } from "../utils.js";
+import { getOsc8LinkAtColumn as getOsc8LinkAtColumn2, replaceControlCharacters as replaceControlCharacters3, sliceByColumn as sliceByColumn5, stripTerminalSequences as stripTerminalSequences3, truncateToWidth as truncateToWidth9, visibleWidth as visibleWidth15, wrapTextWithAnsi as wrapTextWithAnsi4 } from "../utils.js";
 export {
   Box,
   CURSOR_MARKER5 as CURSOR_MARKER,
@@ -10454,6 +10663,8 @@ export {
   encodeITerm2,
   encodeKitty,
   foregroundAnsi,
+  formatProgramResume,
+  formatProgramResumeClear,
   formatProgramStatus,
   fuzzyFilter,
   fuzzyMatch,
@@ -10466,6 +10677,7 @@ export {
   getNativeClipboard,
   getOsc8LinkAtColumn2 as getOsc8LinkAtColumn,
   getPngDimensions2 as getPngDimensions,
+  getSelectPageIndex3 as getSelectPageIndex,
   getTerminalColorMode,
   getWebpDimensions,
   hyperlink2 as hyperlink,
@@ -10488,6 +10700,7 @@ export {
   renderFakeCursor3 as renderFakeCursor,
   renderImage2 as renderImage,
   renderLatex,
+  replaceControlCharacters3 as replaceControlCharacters,
   resetCapabilitiesCache,
   rgbColor,
   setCapabilities2 as setCapabilities,
@@ -10500,6 +10713,7 @@ export {
   stripTerminalSequences3 as stripTerminalSequences,
   styleText,
   styleTextWithAnsi,
+  takeProgramResumeToken,
   truncateToWidth9 as truncateToWidth,
   visibleWidth15 as visibleWidth,
   wrapTextWithAnsi4 as wrapTextWithAnsi

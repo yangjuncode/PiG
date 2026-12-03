@@ -177,6 +177,7 @@ const failed = (errorMessage) => ({ role: "assistant", content: [], api: "x", pr
 for (const errorMessage of [
   "stream disconnected before completion: stream closed before response.completed",
   "Stream Disconnected Before Completion",
+  "Claude Code's stream from Anthropic was cut short after the reply had begun",
   'OpenAI API error (429): {"code":"subscription_sharing_workplace_individual_usage_limit_exceeded","message":"Usage limit reached."}',
   "subscription_sharing_workplace_individual_usage_limit_exceeded",
   "SUBSCRIPTION_SHARING_WORKPLACE_INDIVIDUAL_USAGE_LIMIT_EXCEEDED overloaded",
@@ -184,4 +185,44 @@ for (const errorMessage of [
   "400 image exceeds 5 MB maximum: 5316784 bytes > 5242880 bytes",
   "429", "a429", "429a", "4290", "1429", "_429_", "x-500-y", "status=502,", "HTTP 503.", "status\n504\n", "(520)", "429.5 seconds", "req_503 5031", "4290 5003", "5001 and 502",
   "ſ429ſ", "\u212a500\u212a", "A429", "429Z", "0429", "4290",
+]) cases.push({ name: `case ${String(cases.length + 1).padStart(4, "0")}`, args: [failed(errorMessage)] });
+
+// Pi 4699b5b26 (packages/ai/src/utils/retry.ts, #12128): a provider error that reports only a Node socket error code is retried, a code inside a longer identifier is not, and
+// the other socket codes are left alone. The first nine messages are Pi's own test strings (packages/ai/test/retry.test.ts); the rest are the guards on both sides of a code.
+for (const errorMessage of [
+  "read ECONNRESET", "connect ETIMEDOUT 140.82.113.3:443", "write EPIPE", "connect ECONNREFUSED 127.0.0.1:443", "ECONNABORTED", "Connection reset by peer",
+  "Invalid value EXECONNRESET", "Unknown field ETIMEDOUTX", "Invalid key ERR_EPIPE_ID",
+  "read econnreset", "(EPIPE)", "ECONNRESET_", "_ECONNRESET", "0EPIPE", "EPIPE0", "connect EHOSTUNREACH 140.82.113.3:443", "connect ENETUNREACH 140.82.113.3:443", "UND_ERR_SOCKET",
+  "\u212aECONNRESET", "EPIPE\u017f", "write: broken pipe", "read tcp 100.64.0.1:50817->140.82.112.22:443: read: connection reset by peer", "ECONNRESET billing",
+]) cases.push({ name: `case ${String(cases.length + 1).padStart(4, "0")}`, args: [failed(errorMessage)] });
+
+// Pi bb1a2b3542b5 (packages/ai/src/utils/retry.ts, #12124): the Codex WebSocket 60-minute connection limit is retried, as the code or as the message text, and a generic connection limit is not.
+// The first three messages are Pi's own test strings (packages/ai/test/retry.test.ts); the rest are the separators `.?` accepts, the case-insensitive flag, near misses and the quota pattern that is checked first.
+for (const errorMessage of [
+  "Codex error: Responses websocket connection limit reached (60 minutes). Create a new websocket connection to continue.", "Codex error: websocket_connection_limit_reached", "connection limit reached",
+  "WEBSOCKET CONNECTION LIMIT REACHED", "websocket-connection-limit-reached", "websocketconnectionlimitreached", "websocket\nconnection limit reached", '{"type":"error","error":{"code":"websocket_connection_limit_reached"}}',
+  "websocket connection limit", "websocket limit reached", "websocket connection  limit reached", "connection limit reached on the websocket", "websocket connection limit reached: insufficient_quota",
+]) cases.push({ name: `case ${String(cases.length + 1).padStart(4, "0")}`, args: [failed(errorMessage)] });
+
+
+// Pi fb62c069b, 25190b72c, a00a5048d, 0888fd79a, 4f3d2be9a, 9b911b409 (packages/ai/src/utils/retry.ts): Cloudflare HTTP 525, gateway provider-unavailable/partial-response, admission ceiling, request-rate throttle, finish_reason "error", and OpenRouter empty stops.
+for (const errorMessage of [
+  "525 <!DOCTYPE html><title>SSL handshake failed</title>", "400 payload 5250000 bytes exceeds limit",
+  "The provider is temporarily unavailable. Retry shortly.", "The upstream provider is temporarily unavailable. Try again shortly.",
+  "The provider ended the response before it was complete.", "The connection to the provider was reset. Retry shortly.",
+  "The provider reported a failure while generating the response.", "Provider unavailable for this model", "The provider is unavailable in your region",
+  "Unable to process request. Repeat the request later.", "waited 73.4s in queue, reaching this model's admission ceiling of 60s; retry after the hinted delay",
+  '{"type":"error","error":{"details":null,"type":"api_error","message":"Unable to complete this request right now. Please try again."},"request_id":"req_test_001"}',
+  "Provider finish_reason: error", "Provider returned an empty response", "Upstream error from Relace: The model stopped before completing the response.",
+  "The operation was aborted", '{"type":"error","error":{"type":"invalid_request_error","message":"messages: at least one message is required"}}',
+  "Provider finish_reason: content_filter", '{"type":"error","error":{"type":"api_error","message":"Monthly quota exceeded"}}',
+  "provider_temporarily_unavailable", "provider-is-temporarily-unavailable", "provider\ntemporarily unavailable",
+  '"type"\u00a0:\t"api_error"', '{"code":"api_error","message":"bad request"}', "PROVIDER FINISH_REASON: ERROR",
+  "Your request rate increased too quickly",
+  "Request rate increased too quickly. To ensure system stability, please adjust your client logic to scale requests more smoothly over time.",
+  "Provider finish_reason: error (native_finish_reason: MALFORMED_FUNCTION_CALL)",
+  "Provider stopped with: error",
+  "Provider stopped with: content_filter",
+  "OpenRouter returned an empty response (native_finish_reason: MALFORMED_RESPONSE)",
+  "Your request rate increased too quickly: insufficient_quota",
 ]) cases.push({ name: `case ${String(cases.length + 1).padStart(4, "0")}`, args: [failed(errorMessage)] });

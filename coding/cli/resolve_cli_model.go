@@ -1,6 +1,8 @@
 // 中文导读：CLI 层：CLI 模型解析。
 package cli
 
+// Ports packages/coding-agent/src/core/model-resolver.ts
+
 import "github.com/MichaelKinsy/PiG/internal/codingagent"
 
 // ResolveCliModelResult is the shared model-selection result used by CLI and auth commands.

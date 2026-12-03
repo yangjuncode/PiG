@@ -13,7 +13,10 @@ import (
 	"github.com/MichaelKinsy/PiG/telemetry"
 )
 
-const APIImagesOpenRouter ImageAPI = "openrouter-images"
+const (
+	APIImagesOpenRouter ImageAPI = "openrouter-images"
+	APIImagesPiImage    ImageAPI = "pi-image"
+)
 
 const ProviderImagesOpenRouter = "openrouter"
 
@@ -55,8 +58,14 @@ type ImagesOptions struct {
 	APIKeySet bool
 	Headers   ProviderHeaders
 	// Identity is how the request identifies the calling app: `User-Agent` and provider attribution headers.
-	Identity  *ClientIdentity
-	Env       map[string]string
+	Identity *ClientIdentity
+	Env      map[string]string
+	// AspectRatio is the desired aspect ratio, e.g. "1:1", "16:9", "4:3", "9:16". Sent to the provider unchanged.
+	AspectRatio string
+	// Size is the desired resolution, e.g. "1K", "2K", "4K". Sent to the provider unchanged.
+	Size string
+	// SessionID is an optional session identifier for gateway correlation/analytics (pi-image.ts PiImageOptions.sessionId).
+	SessionID *string
 	Metadata  map[string]any
 	TimeoutMs int
 	// MaxRetries is the retry budget after a retryable failure. Nil uses retry.provider.maxRetries; an explicit zero disables retries.
@@ -96,6 +105,14 @@ var (
 func RegisterImagesAPIProvider(provider ImagesAPIProvider, sourceID ...string) {
 	imagesAPIProviderMu.Lock()
 	defer imagesAPIProviderMu.Unlock()
+	// wrapGenerateImages (images-api-registry.ts): a model of another api throws before the provider runs.
+	generate := provider.GenerateImages
+	provider.GenerateImages = func(ctx context.Context, model ImageModel, imagesCtx ImagesContext, options ProviderImagesOptions) AssistantImages {
+		if model.API != provider.API {
+			panic(&mismatchedImagesAPIError{model: model.API, expected: provider.API})
+		}
+		return generate(ctx, model, imagesCtx, options)
+	}
 	entry := registeredImagesAPIProvider{provider: provider}
 	if len(sourceID) > 0 {
 		entry.sourceID = sourceID[0]
@@ -120,6 +137,27 @@ func GenerateImages(ctx context.Context, model ImageModel, imagesCtx ImagesConte
 		return AssistantImages{}, fmt.Errorf("No API provider registered for api: %s", model.API)
 	}
 	return provider.GenerateImages(ctx, model, imagesCtx, options), nil
+}
+
+// mismatchedImagesAPIError is what the images registry throws for a model of another api (images-api-registry.ts wrapGenerateImages).
+type mismatchedImagesAPIError struct{ model, expected ImageAPI }
+
+func (e *mismatchedImagesAPIError) Error() string {
+	return fmt.Sprintf("Mismatched api: %s expected %s", e.model, e.expected)
+}
+
+// catchImagesMismatch runs call and returns the registry's throw as an error, as the catch of Models.generateImages (models.ts:1034) does. Any other panic is not Pi's throw and continues.
+func catchImagesMismatch(call func() (AssistantImages, error)) (result AssistantImages, err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			mismatch, ok := recovered.(*mismatchedImagesAPIError)
+			if !ok {
+				panic(recovered)
+			}
+			result, err = AssistantImages{}, mismatch
+		}
+	}()
+	return call()
 }
 
 func init() {

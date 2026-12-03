@@ -2,9 +2,18 @@ import { Marked, Tokenizer } from "../../../marked/lib/marked.esm.js";
 import markedCjkFriendly from "../../../marked-cjk-friendly/dist/index.js";
 import { renderLatex } from "../latex.js";
 import { getCapabilities, hyperlink, isImageLine } from "../terminal-image.js";
-import { applyBackgroundToLine, flattenLines, visibleWidth, wrapTextWithAnsi } from "../utils.js";
+import { applyBackgroundToLine, cjkPunctuationRegex, flattenLines, visibleWidth, wrapTextWithAnsi } from "../utils.js";
 const STRICT_STRIKETHROUGH_REGEX = /^(~~)(?=[^\s~])((?:\\.|[^\\])*?(?:\\.|[^\s~\\]))\1(?=[^~]|$)/;
-class StrictStrikethroughTokenizer extends Tokenizer {
+class MarkdownTokenizer extends Tokenizer {
+    url(src) {
+        const token = super.url(src);
+        if (!token)
+            return undefined;
+        // Bare URLs stop at CJK punctuation; explicit links and angle autolinks
+        // use separate tokenizers and can still contain these characters.
+        const punctuationIndex = token.raw.search(cjkPunctuationRegex);
+        return punctuationIndex < 0 ? token : super.url(token.raw.slice(0, punctuationIndex));
+    }
     del(src) {
         const match = STRICT_STRIKETHROUGH_REGEX.exec(src);
         if (!match) {
@@ -70,7 +79,10 @@ function tokenizeInlineLatex(source) {
     }
     if (closingIndex < 0) {
         const pendingSource = source.slice(opening.length);
-        if (opening.startsWith("\\") || looksLikePendingDollarMath(pendingSource)) {
+        // A closed dollar formula cannot span lines, and "$" before a digit is usually currency: neither can
+        // be a formula still streaming, so leave the rest of the paragraph to Markdown.
+        if (opening.startsWith("\\") ||
+            (!/^\d/.test(pendingSource) && !pendingSource.includes("\n") && looksLikePendingDollarMath(pendingSource))) {
             return { type: "latex", raw: source, text: pendingSource, pending: true };
         }
         return undefined;
@@ -159,9 +171,40 @@ function trimPartialClosingFences(tokens) {
     }
     token.text = token.text.slice(0, -lastLine.length).replace(/\n$/, "");
 }
+// An unclosed comment runs to the end of an HTML block, as in CommonMark, so streamed comments stay hidden.
+const HTML_COMMENT_REGEX = /<!--[\s\S]*?(?:-->|$)/g;
+function stripHtmlComments(html) {
+    return html.replace(HTML_COMMENT_REGEX, "");
+}
+/**
+ * Remove block HTML tokens that hold only comments, so they render no line. A removed comment between two blank
+ * lines, or at the start or end, also drops a blank line, so it leaves no extra gap.
+ * See https://github.com/earendil-works/pi/issues/11710.
+ */
+function removeHtmlCommentBlocks(tokens) {
+    for (let i = tokens.length - 1; i >= 0; i--) {
+        const token = tokens[i];
+        if (token.type === "list") {
+            for (const item of token.items)
+                removeHtmlCommentBlocks(item.tokens);
+        }
+        else if (token.type === "blockquote") {
+            removeHtmlCommentBlocks(token.tokens ?? []);
+        }
+        else if (token.type === "html" && stripHtmlComments(token.raw).trim() === "") {
+            tokens.splice(i, 1);
+            if (tokens[i]?.type === "space" && (i === 0 || tokens[i - 1]?.type === "space")) {
+                tokens.splice(i, 1);
+            }
+            else if (i === tokens.length && tokens[i - 1]?.type === "space") {
+                tokens.splice(--i, 1);
+            }
+        }
+    }
+}
 const markdownParser = new Marked();
 markdownParser.setOptions({
-    tokenizer: new StrictStrikethroughTokenizer(),
+    tokenizer: new MarkdownTokenizer(),
 });
 markdownParser.use({
     tokenizer: { emStrong: markedCjkFriendly().tokenizer?.emStrong },
@@ -183,6 +226,13 @@ export class Markdown {
     // about ten times the size of its source, and every message of a long transcript keeps a Markdown component. The
     // tokens survive a burst of re-renders, such as a theme preview, and are collected afterwards.
     cachedTokens;
+    // The last render's top-level blocks. While a message streams only its last block changes, so a render styles and
+    // wraps only that block. Each render keeps only the blocks it used, which drops a streamed block's earlier versions.
+    // Held weakly like the tokens: the blocks repeat the source in their keys and the code in their highlighting, and
+    // only a burst of renders, such as streaming or a resize, needs them.
+    blocks;
+    // Highlighted code of the block being rendered, only set while renderBlock runs.
+    blockHighlightedCode;
     constructor(text, paddingX, paddingY, theme, defaultTextStyle, options) {
         this.text = text;
         this.paddingX = paddingX;
@@ -193,9 +243,15 @@ export class Markdown {
     }
     setText(text) {
         this.text = text;
-        this.invalidate();
+        this.clearRenderCache();
     }
     invalidate() {
+        this.clearRenderCache();
+        // The theme may have changed, which changes every styled line and the default style's prefix.
+        this.blocks = undefined;
+        this.defaultStylePrefix = undefined;
+    }
+    clearRenderCache() {
         this.cachedText = undefined;
         this.cachedWidth = undefined;
         this.cachedLines = undefined;
@@ -210,6 +266,7 @@ export class Markdown {
         const text = this.options.transform?.(this.text, contentWidth) ?? this.text;
         // Don't render anything if there's no actual text
         if (!text || text.trim() === "") {
+            this.blocks = undefined;
             const result = [];
             // Update cache
             this.cachedText = this.text;
@@ -225,66 +282,78 @@ export class Markdown {
         if (!tokens) {
             tokens = markdownParser.lexer(normalizedText);
             trimPartialClosingFences(tokens);
+            removeHtmlCommentBlocks(tokens);
             this.cachedTokens = new WeakRef({ source: normalizedText, tokens });
         }
-        // Convert tokens to styled terminal output
-        const renderedLines = [];
+        // A reference link resolves through a definition anywhere in the text, so blocks with the same source can render
+        // differently; such texts are rare in practice and render without reusing blocks.
+        const reuseBlocks = Object.keys(tokens.links).length === 0;
+        const previousBlocks = this.blocks?.deref();
+        const blocks = new Map();
+        this.blocks = new WeakRef(blocks);
+        const contentLines = [];
         for (let i = 0; i < tokens.length; i++) {
             const token = tokens[i];
-            const nextToken = tokens[i + 1];
-            const tokenLines = this.renderToken(token, contentWidth, nextToken?.type);
-            for (const tokenLine of tokenLines) {
-                renderedLines.push(tokenLine);
+            const nextTokenType = tokens[i + 1]?.type;
+            const reused = reuseBlocks ? (blocks.get(token.raw) ?? previousBlocks?.get(token.raw)) : undefined;
+            const block = reused ?? { width: -1, nextTokenType, lines: [], highlightedCode: new Map() };
+            if (block.width !== width || block.nextTokenType !== nextTokenType) {
+                this.renderBlock(block, token, nextTokenType, width, contentWidth);
             }
-        }
-        // Wrap lines (NO padding, NO background yet)
-        const wrappedLines = [];
-        for (const line of renderedLines) {
-            if (isImageLine(line)) {
-                wrappedLines.push(line);
-            }
-            else {
-                for (const wrappedLine of wrapTextWithAnsi(line, contentWidth)) {
-                    wrappedLines.push(wrappedLine);
-                }
-            }
-        }
-        // Add margins and background to each wrapped line
-        const leftMargin = " ".repeat(this.paddingX);
-        const rightMargin = " ".repeat(this.paddingX);
-        const bgFn = this.defaultTextStyle?.bgColor;
-        const contentLines = [];
-        for (const line of wrappedLines) {
-            if (isImageLine(line)) {
+            if (reuseBlocks)
+                blocks.set(token.raw, block);
+            for (const line of block.lines) {
                 contentLines.push(line);
-                continue;
-            }
-            const lineWithMargins = leftMargin + line + rightMargin;
-            if (bgFn) {
-                contentLines.push(applyBackgroundToLine(lineWithMargins, width, bgFn));
-            }
-            else {
-                // No background - just pad to width
-                const visibleLen = visibleWidth(lineWithMargins);
-                const paddingNeeded = Math.max(0, width - visibleLen);
-                contentLines.push(lineWithMargins + " ".repeat(paddingNeeded));
             }
         }
         // Add top/bottom padding (empty lines)
+        const bgFn = this.defaultTextStyle?.bgColor;
         const emptyLine = " ".repeat(width);
         const emptyLines = [];
         for (let i = 0; i < this.paddingY; i++) {
             const line = bgFn ? applyBackgroundToLine(emptyLine, width, bgFn) : emptyLine;
             emptyLines.push(line);
         }
+        flattenLines(emptyLines);
         // Combine top padding, content, and bottom padding
         const result = emptyLines.concat(contentLines, emptyLines);
-        flattenLines(result);
         // Update cache
         this.cachedText = this.text;
         this.cachedWidth = width;
         this.cachedLines = result;
         return result.length > 0 ? result : [""];
+    }
+    /** Render one top-level block to output lines: wrapped, with margins, and padded or backgrounded to the width. */
+    renderBlock(block, token, nextTokenType, width, contentWidth) {
+        this.blockHighlightedCode = block.highlightedCode;
+        const leftMargin = " ".repeat(this.paddingX);
+        const rightMargin = " ".repeat(this.paddingX);
+        const bgFn = this.defaultTextStyle?.bgColor;
+        const lines = [];
+        // Image lines skip wrapping, so split them here: hard breaks after an image must stay separate rows.
+        const tokenLines = this.renderToken(token, contentWidth, nextTokenType).flatMap((line) => isImageLine(line) ? line.split("\n") : [line]);
+        for (const line of tokenLines) {
+            if (isImageLine(line)) {
+                lines.push(line);
+                continue;
+            }
+            for (const wrappedLine of wrapTextWithAnsi(line, contentWidth)) {
+                const lineWithMargins = leftMargin + wrappedLine + rightMargin;
+                if (bgFn) {
+                    lines.push(applyBackgroundToLine(lineWithMargins, width, bgFn));
+                }
+                else {
+                    // No background - just pad to width
+                    const paddingNeeded = Math.max(0, width - visibleWidth(lineWithMargins));
+                    lines.push(lineWithMargins + " ".repeat(paddingNeeded));
+                }
+            }
+        }
+        this.blockHighlightedCode = undefined;
+        flattenLines(lines);
+        block.lines = lines;
+        block.width = width;
+        block.nextTokenType = nextTokenType;
     }
     /**
      * Apply default text style to a string.
@@ -398,9 +467,13 @@ export class Markdown {
                 break;
             case "latexBlock": {
                 const latexToken = token;
-                const rendered = !latexToken.pending && this.options.renderLatex !== false
-                    ? (renderLatex(latexToken.text, { display: true }) ?? latexToken.raw.trim())
-                    : latexToken.raw.trim();
+                let rendered = !latexToken.pending && this.options.renderLatex !== false
+                    ? renderLatex(latexToken.text, { display: true })
+                    : undefined;
+                // A 2D layout cannot be wrapped row by row; fall back to the raw source when it does not fit.
+                if (rendered === undefined || rendered.split("\n").some((line) => visibleWidth(line) > width)) {
+                    rendered = latexToken.raw.trim();
+                }
                 for (const line of rendered.split("\n")) {
                     lines.push(this.applyDefaultStyle(line));
                 }
@@ -413,8 +486,13 @@ export class Markdown {
                 const indent = this.theme.codeBlockIndent ?? "  ";
                 lines.push(this.theme.codeBlockBorder(`\`\`\`${token.lang || ""}`));
                 if (this.theme.highlightCode) {
-                    const highlightedLines = this.theme.highlightCode(token.text, token.lang);
-                    for (const hlLine of highlightedLines) {
+                    const key = `${token.lang ?? ""}\0${token.text}`;
+                    let highlighted = this.blockHighlightedCode?.get(key);
+                    if (!highlighted) {
+                        highlighted = this.theme.highlightCode(token.text, token.lang);
+                        this.blockHighlightedCode?.set(key, highlighted);
+                    }
+                    for (const hlLine of highlighted) {
                         lines.push(`${indent}${hlLine}`);
                     }
                 }
@@ -453,8 +531,20 @@ export class Markdown {
                     const lineWithReappliedStyle = line.replace(/\x1b\[0m/g, `\x1b[0m${quoteStylePrefix}`);
                     return quoteStyle(lineWithReappliedStyle);
                 };
+                // With no room for another border ("│ " plus at least one content column), render the
+                // nested content without one. Otherwise each extra level re-wraps every child line at
+                // width 1 and the output grows exponentially with nesting depth.
+                if (width < 3) {
+                    const quoteTokens = token.tokens || [];
+                    for (let i = 0; i < quoteTokens.length; i++) {
+                        for (const line of this.renderToken(quoteTokens[i], width, quoteTokens[i + 1]?.type, styleContext)) {
+                            lines.push(line);
+                        }
+                    }
+                    break;
+                }
                 // Calculate available width for quote content (subtract border "│ " = 2 chars)
-                const quoteContentWidth = Math.max(1, width - 2);
+                const quoteContentWidth = width - 2;
                 // Blockquotes contain block-level tokens (paragraph, list, code, etc.), so render
                 // children with renderToken() instead of renderInlineTokens().
                 // Default message style should not apply inside blockquotes.
@@ -467,7 +557,9 @@ export class Markdown {
                 for (let i = 0; i < quoteTokens.length; i++) {
                     const quoteToken = quoteTokens[i];
                     const nextQuoteToken = quoteTokens[i + 1];
-                    renderedQuoteLines.push(...this.renderToken(quoteToken, quoteContentWidth, nextQuoteToken?.type, quoteInlineStyleContext));
+                    for (const line of this.renderToken(quoteToken, quoteContentWidth, nextQuoteToken?.type, quoteInlineStyleContext)) {
+                        renderedQuoteLines.push(line);
+                    }
                 }
                 // Avoid rendering an extra empty quote line before the outer blockquote spacing.
                 while (renderedQuoteLines.length > 0 && renderedQuoteLines[renderedQuoteLines.length - 1] === "") {
@@ -492,9 +584,9 @@ export class Markdown {
                 }
                 break;
             case "html":
-                // Render HTML as plain text (escaped for terminal)
+                // Render HTML as plain text (escaped for terminal), without its comments
                 if ("raw" in token && typeof token.raw === "string") {
-                    lines.push(this.applyDefaultStyle(token.raw.trim()));
+                    lines.push(this.applyDefaultStyle(stripHtmlComments(token.raw).trim()));
                 }
                 break;
             case "space":
@@ -517,7 +609,15 @@ export class Markdown {
             const segments = text.split("\n");
             return segments.map((segment) => applyText(segment)).join("\n");
         };
-        for (const token of tokens) {
+        // After a skipped HTML comment, drop the next text's leading space if the text before ended with one,
+        // so "a <!-- c --> b" renders as "a b".
+        let dropLeadingSpace = false;
+        for (let i = 0; i < tokens.length; i++) {
+            let token = tokens[i];
+            if (dropLeadingSpace && token.type === "text" && !token.tokens?.length && /^[ \t]/.test(token.text)) {
+                token = { ...token, text: token.text.replace(/^[ \t]+/, "") };
+            }
+            dropLeadingSpace = false;
             switch (token.type) {
                 case "latex": {
                     const latexToken = token;
@@ -588,8 +688,11 @@ export class Markdown {
                     break;
                 }
                 case "html":
-                    // Render inline HTML as plain text
-                    if ("raw" in token && typeof token.raw === "string") {
+                    // Render inline HTML as plain text; comments are hidden
+                    if (token.raw.startsWith("<!--")) {
+                        dropLeadingSpace = i === 0 || /[ \t]$/.test(tokens[i - 1].raw);
+                    }
+                    else {
                         result += applyTextWithNewlines(token.raw);
                     }
                     break;

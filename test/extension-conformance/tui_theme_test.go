@@ -1,15 +1,19 @@
 package extensionconformance
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/MichaelKinsy/PiG/coding/extension/host/subprocess"
+	"github.com/MichaelKinsy/PiG/internal/jsstring"
 	"github.com/MichaelKinsy/PiG/tui"
 )
 
@@ -152,7 +156,7 @@ func decodeRaw(t *testing.T, raw json.RawMessage) any {
 
 func TestMarkdownThemeAcrossSDKs(t *testing.T) {
 	cases := loadTuiVectors(t, "getMarkdownTheme")
-	eachModelTypesPlacementAfter(t, nil, printModeRig, func(t *testing.T, r *modelTypesRig) {
+	eachTuiPlacementAfter(t, nil, printModeRig, func(t *testing.T, r *modelTypesRig) {
 		for _, c := range cases {
 			var want struct {
 				Palette   json.RawMessage
@@ -194,7 +198,7 @@ func TestMarkdownThemeAcrossSDKs(t *testing.T) {
 
 func TestSelectListThemeAcrossSDKs(t *testing.T) {
 	cases := loadTuiVectors(t, "getSelectListTheme")
-	eachModelTypesPlacement(t, func(t *testing.T, r *modelTypesRig) {
+	eachTuiPlacement(t, func(t *testing.T, r *modelTypesRig) {
 		for _, c := range cases {
 			var want struct {
 				Palette json.RawMessage
@@ -214,7 +218,7 @@ func TestSelectListThemeAcrossSDKs(t *testing.T) {
 
 func TestSettingsListThemeAcrossSDKs(t *testing.T) {
 	cases := loadTuiVectors(t, "getSettingsListTheme")
-	eachModelTypesPlacement(t, func(t *testing.T, r *modelTypesRig) {
+	eachTuiPlacement(t, func(t *testing.T, r *modelTypesRig) {
 		for _, c := range cases {
 			var want struct {
 				Palette json.RawMessage
@@ -237,7 +241,7 @@ func TestSettingsListThemeAcrossSDKs(t *testing.T) {
 // sent its palette with the call.
 func TestHighlightCodeAcrossSDKs(t *testing.T) {
 	cases := loadTuiVectors(t, "highlightCode")
-	eachModelTypesPlacementAfter(t, nil, printModeRig, func(t *testing.T, r *modelTypesRig) {
+	eachTuiPlacementAfter(t, nil, printModeRig, func(t *testing.T, r *modelTypesRig) {
 		palettes := map[string]json.RawMessage{}
 		for _, c := range cases {
 			var want struct{ Palette json.RawMessage }
@@ -284,11 +288,82 @@ func TestHighlightCodeAcrossSDKs(t *testing.T) {
 	})
 }
 
+// theme.ts highlightCode (Pi 0f21a331) returns the code's lines in the mdCodeBlock color when the highlight throws, and getMarkdownTheme().highlightCode is that same
+// function. The failure the row uses is a theme with no color for a syntax token: cli-highlight's formatter calls theme.fg, which throws `Unknown theme color`. The Node
+// runtime runs Pi's own function; the host's highlighter refuses the same palette, so the call fails for the Go, Rust, Python and Lisp SDKs, and the lines each returns
+// must be Pi's catch value in the theme the SDK holds, not the unstyled code a never-made or failed call would leave.
+func TestHighlightCodeThatFailsTakesTheCodeBlockColorAcrossSDKs(t *testing.T) {
+	var installed struct {
+		Name        string
+		Foregrounds map[string]string
+		Backgrounds map[string]string
+		Mode        string
+	}
+	var full json.RawMessage
+	for _, c := range loadTuiVectors(t, "highlightCode") {
+		var want struct{ Palette json.RawMessage }
+		if err := json.Unmarshal(c.Result, &want); err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(want.Palette, &installed); err != nil {
+			t.Fatal(err)
+		}
+		// A theme other than the host's dark one, so lines drawn with the host's theme are not the lines drawn with the one the extension holds.
+		if installed.Name != "dark" {
+			full = want.Palette
+			break
+		}
+	}
+	if full == nil {
+		t.Fatal("no vector of highlightCode ran under a theme other than dark")
+	}
+	reference, err := tui.NewThemeFromANSIPalette(installed.Name, installed.Foregrounds, installed.Backgrounds, tui.TerminalColorMode(installed.Mode))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const code = "const answer = 42;\nreturn answer"
+	var want []string
+	for line := range strings.SplitSeq(code, "\n") {
+		want = append(want, reference.Fg("mdCodeBlock", line))
+	}
+	if reflect.DeepEqual(want, strings.Split(code, "\n")) {
+		t.Fatal("the mdCodeBlock color draws nothing, so the row cannot tell a styled fallback from an unstyled one")
+	}
+	delete(installed.Foregrounds, "syntaxKeyword")
+	broken := map[string]any{"name": installed.Name, "foregrounds": installed.Foregrounds, "backgrounds": installed.Backgrounds, "mode": installed.Mode}
+	eachTuiPlacementAfter(t, nil, printModeRig, func(t *testing.T, r *modelTypesRig) {
+		subprocess.SetThemeLoader(func(name *string) any {
+			if name == nil {
+				return nil
+			}
+			return broken
+		})
+		t.Cleanup(func() { subprocess.SetThemeLoader(nil) })
+		args := map[string]any{"op": "highlight", "code": code, "lang": "javascript", "samples": []any{}}
+		if isNode(t) {
+			// Pi's global theme is the host's palette.
+			r.setTheme(broken)
+		} else {
+			// The host draws with the dark theme; the SDK installs the broken theme, which the host's highlighter refuses.
+			args["theme"] = installed.Name
+		}
+		report := r.toolWith("tui_theme_probe", args)
+		if got := asJSON(t, report["lines"]); !reflect.DeepEqual(got, asJSON(t, want)) {
+			t.Errorf("highlightCode of a failing highlight = %q\nPi %q", got, want)
+		}
+		markdown := r.toolWith("tui_theme_probe", map[string]any{"op": "markdown", "samples": []any{}, "highlight": []any{[]any{code, "javascript"}}})
+		if got, _ := markdown["highlight"].([]any); len(got) != 1 || !reflect.DeepEqual(got[0], asJSON(t, want)) {
+			t.Errorf("getMarkdownTheme().highlightCode of a failing highlight = %q\nPi %q", markdown["highlight"], want)
+		}
+		r.resetTheme(t)
+	})
+}
+
 // initTheme installs the host's theme of the name asked: the global theme every helper reads afterwards, as Pi's initTheme sets its global theme. The Node runtime's
 // global theme is Pi's own, so the row runs the Go, Rust and Python SDKs.
 func TestInitThemeAcrossSDKs(t *testing.T) {
 	cases := loadTuiVectors(t, "getMarkdownTheme")
-	eachModelTypesPlacementOf(t, []string{"go", "rust", "python"}, func(t *testing.T, r *modelTypesRig) {
+	eachTuiPlacementAfter(t, []string{"go", "rust", "python", "lisp"}, nil, func(t *testing.T, r *modelTypesRig) {
 		palettes := map[string]json.RawMessage{}
 		wants := map[string]struct{ Bold, Heading any }{}
 		for _, c := range cases {
@@ -346,7 +421,7 @@ func vectorPlatform() string {
 // keyHint and keyText read the host's keybindings and theme; the platform is the one the SDK process runs on, so a vector for another platform is run by the unit tests.
 func TestKeyHintAcrossSDKs(t *testing.T) {
 	cases := loadTuiVectors(t, "keyHint")
-	eachModelTypesPlacement(t, func(t *testing.T, r *modelTypesRig) {
+	eachTuiPlacement(t, func(t *testing.T, r *modelTypesRig) {
 		ran := 0
 		for _, c := range cases {
 			var want struct {
@@ -378,7 +453,7 @@ func TestKeyHintAcrossSDKs(t *testing.T) {
 
 func TestRawKeyHintAcrossSDKs(t *testing.T) {
 	cases := loadTuiVectors(t, "rawKeyHint")
-	eachModelTypesPlacement(t, func(t *testing.T, r *modelTypesRig) {
+	eachTuiPlacement(t, func(t *testing.T, r *modelTypesRig) {
 		ran := 0
 		for _, c := range cases {
 			var want struct {
@@ -411,4 +486,54 @@ func TestRawKeyHintAcrossSDKs(t *testing.T) {
 func printModeRig(t *testing.T, r *modelTypesRig) {
 	t.Helper()
 	r.host.SetMode("print")
+}
+
+// highlight.js works on UTF-16 units and can leave a lone surrogate in a highlighted line: Ruby's `?` character literal takes one unit, so `?😀` splits the
+// pair between two scopes. Pi's highlightCode returns the unit; the host writes it into its highlight.code reply as the escape JSON.stringify writes, and each SDK decodes
+// the reply with its own string type. The Node runtime runs Pi's own function; the Go, Python and Lisp SDKs hold the unit as Pi does (a Go string as WTF-8). A Rust
+// String cannot hold a lone surrogate, which is a mechanic of the language, so the Rust SDK reads each unit as U+FFFD, as it does for every frame; it must still return the
+// highlighted lines (a refused reply would silently drop every syntax color). A change in any of these decodings, or a SDK that loses the highlighting, fails the row.
+func TestHighlightCodeKeepsALoneSurrogateAcrossSDKs(t *testing.T) {
+	var dark json.RawMessage
+	for _, c := range loadTuiVectors(t, "highlightCode") {
+		var want struct{ Palette json.RawMessage }
+		_ = json.Unmarshal(c.Result, &want)
+		if name, _ := c.Args[2].(string); name == "dark" {
+			if mode, _ := c.Args[3].(string); mode == "truecolor" {
+				dark = want.Palette
+			}
+		}
+	}
+	codes := []string{"?😀", "$😀 + 1\nputs ?😀"}
+	eachTuiPlacementAfter(t, nil, printModeRig, func(t *testing.T, r *modelTypesRig) {
+		r.installPiTheme(t, dark)
+		for _, code := range codes {
+			piLines := tui.HighlightCode(code, "ruby")
+			if !strings.Contains(strings.Join(piLines, "\n"), "\x1b[") || jsstring.StreamText(strings.Join(piLines, "\n")) == strings.Join(piLines, "\n") {
+				t.Fatalf("%q: the host's lines %q hold no color or no lone surrogate: the row does not reach the case", code, piLines)
+			}
+			want := piLines
+			if strings.Contains(t.Name(), "/rust-") {
+				want = make([]string, len(piLines))
+				for i, line := range piLines {
+					want[i] = jsstring.StreamText(line)
+				}
+			}
+			args, _ := json.Marshal(map[string]any{"op": "highlight", "code": code, "lang": "ruby", "samples": []any{}})
+			ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+			result, err := r.ext.Tools["tui_theme_probe"].Definition.Execute(ctx, "call-hl", args, nil)
+			cancel()
+			if err != nil {
+				t.Fatal(err)
+			}
+			var report struct{ Lines []string }
+			if err := jsstring.UnmarshalKeepingSurrogates([]byte(result.Text()), &report); err != nil {
+				t.Fatalf("%q: %v", result.Text(), err)
+			}
+			if !slices.Equal(report.Lines, want) {
+				t.Errorf("highlightCode(%q, ruby) = %q\nwant %q (Pi's lines %q)", code, report.Lines, want, piLines)
+			}
+		}
+		r.resetTheme(t)
+	})
 }

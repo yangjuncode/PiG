@@ -13,7 +13,10 @@ package tui
 import (
 	"fmt"
 	"strings"
+	"sync/atomic"
+	"time"
 
+	"github.com/MichaelKinsy/PiG/ai"
 	"github.com/MichaelKinsy/PiG/extensions/sdk/frontend"
 	"github.com/MichaelKinsy/PiG/internal/lazyregexp"
 )
@@ -37,12 +40,22 @@ type OAuthProvider struct {
 	Status AuthCheck
 }
 
-// AuthCheck reports that a provider's auth is configured: its type ("oauth" or "api_key") and, when known, where it comes
-// from (an ai.AuthCheck).
+// AuthCheck reports a login option's auth status: configured auth (its type
+// "oauth" or "api_key" and optional source), or an unresolved stored credential
+// via AuthSelectorStatusUnresolved().
 type AuthCheck interface {
 	AuthCheckType() string
 	AuthCheckSource() string
 }
+
+type unresolvedAuthCheck struct{}
+
+func (unresolvedAuthCheck) AuthCheckType() string   { return "" }
+func (unresolvedAuthCheck) AuthCheckSource() string { return "" }
+
+// AuthSelectorStatusUnresolved returns an AuthCheck representing a stored
+// credential that did not resolve (for example a failing `!command`).
+func AuthSelectorStatusUnresolved() AuthCheck { return unresolvedAuthCheck{} }
 
 // OAuthSelectorComponent renders the bordered provider picker (port of
 // OAuthSelectorComponent in oauth-selector.ts).
@@ -61,6 +74,15 @@ type OAuthSelectorComponent struct {
 	// showAuthTypeLabels mirrors upstream: label rows with their auth type
 	// only when the list mixes subscription and API-key entries.
 	showAuthTypeLabels bool
+
+	// animationStart and now time the brand animation of a selected preferred partner row; stopAnimation is nil
+	// without a TUI to animate in (oauth-selector.ts animationStart, stopAnimation).
+	animationStart time.Time
+	now            func() time.Time
+	stopAnimation  func()
+	// animating tells the animation goroutine whether the selected row has a brand style; Render sets it, as the
+	// goroutine must not read the cursor.
+	animating atomic.Bool
 }
 
 // authSelectorMaxVisible is upstream oauth-selector.ts updateList maxVisible.
@@ -97,13 +119,31 @@ func (s *OAuthSelectorComponent) SetFocused(focused bool) {
 
 // NewOAuthSelectorComponent constructs the picker. onSelect receives the chosen provider's id and auth type and onCancel runs on cancel (upstream onSelect/onCancel); nil callbacks are skipped.
 func NewOAuthSelectorComponent(mode string, providers []OAuthProvider, onSelect func(providerID, authType string), onCancel func(), initialSearch ...string) *OAuthSelectorComponent {
+	return newOAuthSelectorComponent(nil, mode, providers, onSelect, onCancel, initialSearch...)
+}
+
+// NewOAuthSelectorComponentAnimated is oauth-selector.ts's constructor (mode, providers, onSelect, onCancel, initialSearchInput?, tui?):
+// the selected row of a preferred partner provider shows its animated brand style, and ui.RequestRender is called each animation
+// frame. A nil ui is Pi's omitted tui: nothing animates, as in NewOAuthSelectorComponent. initialSearch is the optional
+// initialSearchInput ("" is none). Dispose stops the animation.
+func NewOAuthSelectorComponentAnimated(mode string, providers []OAuthProvider, onSelect func(providerID, authType string), onCancel func(), initialSearch string, ui TUI) *OAuthSelectorComponent {
+	var requestRender func()
+	if ui != nil {
+		requestRender = func() { ui.RequestRender() }
+	}
+	return newOAuthSelectorComponent(requestRender, mode, providers, onSelect, onCancel, initialSearch)
+}
+
+func newOAuthSelectorComponent(requestRender func(), mode string, providers []OAuthProvider, onSelect func(providerID, authType string), onCancel func(), initialSearch ...string) *OAuthSelectorComponent {
 	sel := &OAuthSelectorComponent{
-		onSelect:  onSelect,
-		onCancel:  onCancel,
-		mode:      mode,
-		providers: append([]OAuthProvider(nil), providers...),
-		filtered:  append([]OAuthProvider(nil), providers...),
-		search:    NewInput(InputOptions{}),
+		animationStart: time.Now(), //portlint:allow clock oauth-selector.ts startBrandAnimation reads performance.now() for the animation start; the now seam is the test clock
+		now:            time.Now,
+		onSelect:       onSelect,
+		onCancel:       onCancel,
+		mode:           mode,
+		providers:      append([]OAuthProvider(nil), providers...),
+		filtered:       append([]OAuthProvider(nil), providers...),
+		search:         NewInput(InputOptions{}),
 
 		listContainer: NewContainer(),
 	}
@@ -134,7 +174,39 @@ func NewOAuthSelectorComponent(mode string, providers []OAuthProvider, onSelect 
 	sel.Add(NewSpacer(1))
 	sel.Add(NewDynamicBorder())
 	sel.updateList()
+	if requestRender != nil {
+		sel.stopAnimation = StartBrandAnimation(requestRender, sel.animating.Load)
+	}
 	return sel
+}
+
+// Render rebuilds the list for each frame of an animated row: it is built from styled text (oauth-selector.ts render).
+func (s *OAuthSelectorComponent) Render(width int) []string {
+	if s.stopAnimation != nil {
+		animated := s.selectedBrandStyle() != nil
+		s.animating.Store(animated)
+		if animated {
+			s.updateList()
+		}
+	}
+	return s.Container.Render(width)
+}
+
+// Dispose stops the brand animation (oauth-selector.ts dispose). It may be called more than once.
+func (s *OAuthSelectorComponent) Dispose() {
+	if s.stopAnimation != nil {
+		s.stopAnimation()
+		s.stopAnimation = nil
+	}
+	s.animating.Store(false)
+}
+
+// selectedBrandStyle is the brand style of the selected provider, or nil (getSelectedBrandStyle).
+func (s *OAuthSelectorComponent) selectedBrandStyle() ProviderBrandStyle {
+	if s.cursor < 0 || s.cursor >= len(s.filtered) {
+		return nil
+	}
+	return GetProviderBrandStyle(s.filtered[s.cursor].ID)
 }
 
 // Done reports whether the user selected or cancelled.
@@ -163,6 +235,12 @@ func (s *OAuthSelectorComponent) applyFilter() {
 		}
 		return p.Name + " " + p.ID + " " + p.AuthType + " " + methodName
 	})
+	// Ports oauth-selector.ts filterProviders (Pi 37b74c546, #12246): a query moves the selection to the top row, so the best
+	// match is highlighted; clearing the query keeps the clamp.
+	if query != "" {
+		s.cursor = 0
+		return
+	}
 	if s.cursor >= len(s.filtered) {
 		s.cursor = len(s.filtered) - 1
 	}
@@ -180,6 +258,9 @@ func FormatAuthSelectorProviderStatus(p OAuthProvider) string {
 	th := ActiveTheme()
 	if p.Status == nil {
 		return th.Fg("muted", " • not configured")
+	}
+	if _, unresolved := p.Status.(unresolvedAuthCheck); unresolved {
+		return th.Fg("muted", " • ") + th.Fg("error", "stored key did not resolve")
 	}
 	statusType, source := p.Status.AuthCheckType(), p.Status.AuthCheckSource()
 	if statusType != p.AuthType {
@@ -209,13 +290,22 @@ func (s *OAuthSelectorComponent) updateList() {
 		if s.showAuthTypeLabels {
 			authTypeLabel = t.Fg("muted", " ["+FormatAuthSelectorProviderType(p.AuthType, subscriptionArg(p.Subscription)...)+"]")
 		}
+		// U+2726 is single-width in every terminal, unlike star emoji or ambiguous-width symbols such as U+2605.
+		partnerMarker := ""
+		if ai.IsPreferredProvider(p.ID) {
+			partnerMarker = t.Fg("muted", " ✦")
+		}
 		var line string
 		if i == s.cursor {
-			line = t.Fg("accent", "→ ") + t.Fg("accent", p.Name)
+			name := t.Fg("accent", p.Name)
+			if brandStyle := GetProviderBrandStyle(p.ID); s.stopAnimation != nil && brandStyle != nil {
+				name = brandStyle(p.Name, s.now().Sub(s.animationStart))
+			}
+			line = t.Fg("accent", "→ ") + name
 		} else {
 			line = "  " + t.Fg("text", p.Name)
 		}
-		s.listContainer.Add(NewTruncatedText(line+authTypeLabel+FormatAuthSelectorProviderStatus(p), 1, 0))
+		s.listContainer.Add(NewTruncatedText(line+partnerMarker+authTypeLabel+FormatAuthSelectorProviderStatus(p), 1, 0))
 	}
 	if startIndex > 0 || endIndex < len(s.filtered) {
 		s.listContainer.Add(NewTruncatedText(t.Fg("muted", fmt.Sprintf("  (%d/%d)", s.cursor+1, len(s.filtered))), 1, 0))
@@ -245,8 +335,8 @@ func (s *OAuthSelectorComponent) confirm() {
 	}
 }
 
-// CapturesSelectPageInput reports that the selector handles tui.select.pageUp and tui.select.pageDown.
-func (s *OAuthSelectorComponent) CapturesSelectPageInput() bool { return true }
+// CapturesViewportInput reports that fullscreen viewport keys go to the selector (oauth-selector.ts capturesViewportInput).
+func (s *OAuthSelectorComponent) CapturesViewportInput() bool { return true }
 
 // HandleInput processes navigation, select, and cancel keys.
 func (s *OAuthSelectorComponent) HandleInput(data string) {
@@ -254,6 +344,7 @@ func (s *OAuthSelectorComponent) HandleInput(data string) {
 		return
 	}
 	kb := GetTUIKeybindings()
+	pageIndex, isPage := GetSelectPageIndex(kb, data, s.cursor, len(s.filtered), authSelectorMaxVisible)
 	switch {
 	case kb.Matches(data, KBSelectUp):
 		if s.cursor > 0 {
@@ -263,8 +354,11 @@ func (s *OAuthSelectorComponent) HandleInput(data string) {
 		if s.cursor < len(s.filtered)-1 {
 			s.cursor++
 		}
-	case pageSelectionKey(kb, data):
-		s.cursor, _ = PageSelectionIndex(kb, data, s.cursor, len(s.filtered), authSelectorMaxVisible)
+	case isPage:
+		if len(s.filtered) == 0 {
+			return
+		}
+		s.cursor = pageIndex
 	case kb.Matches(data, KBSelectConfirm):
 		s.confirm()
 	case kb.Matches(data, KBSelectCancel):
@@ -275,8 +369,12 @@ func (s *OAuthSelectorComponent) HandleInput(data string) {
 		}
 	default:
 		if s.search != nil {
+			// Ports oauth-selector.ts handleInput (Pi 5bcf370a5, #12334): the filter runs only when the query changed, so a cursor key keeps the selection.
+			previousQuery := s.search.Text()
 			s.search.HandleInput(data)
-			s.applyFilter()
+			if s.search.Text() != previousQuery {
+				s.applyFilter()
+			}
 		}
 	}
 	s.updateList()

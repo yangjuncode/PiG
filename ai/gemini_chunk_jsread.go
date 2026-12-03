@@ -10,6 +10,7 @@ import (
 	"errors"
 
 	"github.com/MichaelKinsy/PiG/internal/jsjson"
+	"github.com/MichaelKinsy/PiG/internal/jsstring"
 	"github.com/MichaelKinsy/PiG/internal/orderedjson"
 )
 
@@ -41,7 +42,7 @@ type geminiChunkRead struct {
 // it rejects for a member's type, or one with a part that has no members (a null text reads as nothing), takes the JS read.
 func decodeGeminiChunk(text string, chunk *geminiStreamChunk) error {
 	data := jsjson.NormalizeIntegers([]byte(text))
-	err := json.Unmarshal(data, chunk)
+	err := jsstring.UnmarshalKeepingSurrogates(data, chunk)
 	var mismatch *json.UnmarshalTypeError
 	if err == nil && !geminiChunkHasEmptyPart(chunk) || err != nil && !errors.As(err, &mismatch) {
 		return err
@@ -88,6 +89,47 @@ func normalizeGeminiChunkJS(data []byte) (normalized []byte, read geminiChunkRea
 			return nil, read, false
 		}
 		delete(chunk, "responseId")
+	}
+	if pf, present := chunk["promptFeedback"]; present {
+		pfObj, isObj := pf.(map[string]any)
+		if !isObj {
+			delete(chunk, "promptFeedback")
+		} else {
+			if br, ok := pfObj["blockReason"]; ok {
+				if _, isStr := br.(string); !isStr {
+					if jsTruthy(br) {
+						pfObj["blockReason"] = jsToString(br)
+					} else {
+						delete(pfObj, "blockReason")
+					}
+				}
+			}
+			if brm, ok := pfObj["blockReasonMessage"]; ok {
+				if _, isStr := brm.(string); !isStr {
+					delete(pfObj, "blockReasonMessage")
+				}
+			}
+			if sr, ok := pfObj["safetyRatings"]; ok {
+				if arr, isArr := sr.([]any); !isArr {
+					delete(pfObj, "safetyRatings")
+				} else {
+					var kept []any
+					for _, elem := range arr {
+						if obj, ok := elem.(map[string]any); ok {
+							cleaned := map[string]any{}
+							if cat, ok := obj["category"].(string); ok {
+								cleaned["category"] = cat
+							}
+							if prob, ok := obj["probability"].(string); ok {
+								cleaned["probability"] = prob
+							}
+							kept = append(kept, cleaned)
+						}
+					}
+					pfObj["safetyRatings"] = kept
+				}
+			}
+		}
 	}
 	if !normalizeGeminiUsage(chunk) {
 		return nil, read, false

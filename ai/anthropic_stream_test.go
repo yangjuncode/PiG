@@ -113,24 +113,24 @@ func TestAnthropicEventReaderSuspendCounts(t *testing.T) {
 		if _, ok, err := reader.next(); !ok || err != nil {
 			t.Fatalf("next: ok=%t err=%v", ok, err)
 		}
-	}); got != 4 {
-		t.Fatalf("value: %d suspends, want 4", got)
+	}); got != 5 {
+		t.Fatalf("value: %d suspends, want 5", got)
 	}
 	// An ignored record costs H's yield and G's await only; the provider still awaits the next value.
 	if got := count([]string{"event: ping\ndata: {}\n\n" + record}, io.EOF, func(reader *anthropicEventReader) {
 		if event, ok, err := reader.next(); !ok || err != nil || event.Event != "message_start" {
 			t.Fatalf("next: %#v ok=%t err=%v", event, ok, err)
 		}
-	}); got != 6 {
-		t.Fatalf("skipped record: %d suspends, want 6", got)
+	}); got != 8 {
+		t.Fatalf("skipped record: %d suspends, want 8", got)
 	}
 	// Completion: G awaits H's done result, the provider awaits G's.
 	if got := count(nil, io.EOF, func(reader *anthropicEventReader) {
 		if _, ok, err := reader.next(); ok || err != nil {
 			t.Fatalf("next: ok=%t err=%v", ok, err)
 		}
-	}); got != 2 {
-		t.Fatalf("completion: %d suspends, want 2", got)
+	}); got != 4 {
+		t.Fatalf("completion: %d suspends, want 4", got)
 	}
 	// A thrown read error: G awaits the rejection, the provider awaits G's rejection.
 	if got := count(nil, errors.New("terminated"), func(reader *anthropicEventReader) {
@@ -145,8 +145,8 @@ func TestAnthropicEventReaderSuspendCounts(t *testing.T) {
 		if _, ok, err := reader.next(); ok || err == nil || err.Error() != "boom" {
 			t.Fatalf("next: ok=%t err=%v", ok, err)
 		}
-	}); got != 5 {
-		t.Fatalf("error event: %d suspends, want 5", got)
+	}); got != 7 {
+		t.Fatalf("error event: %d suspends, want 7", got)
 	}
 }
 
@@ -162,8 +162,8 @@ func openAnthropicWireBlocks(t *testing.T, message *AssistantMessage) []map[stri
 	return decoded.Content
 }
 
-// Pi's blocks carry the provider's event index (and a tool call its partial JSON) while their content block is open, deletes them at content_block_stop, and deletes both on failure (anthropic-messages.ts:626-750,817-826).
-func TestAnthropicOpenBlocksCarryProviderScratch(t *testing.T) {
+// Pi keeps the provider's event index of an open block and the argument text of a tool call in its own stream state, never on the block (anthropic-messages.ts openBlocks), so a partial message shows neither.
+func TestAnthropicOpenBlocksCarryNoProviderScratch(t *testing.T) {
 	events := anthropicFixtureEvent("message_start", `{"message":{"id":"m","usage":{"input_tokens":1,"output_tokens":1}}}`) +
 		anthropicFixtureEvent("content_block_start", `{"index":4,"content_block":{"type":"thinking","thinking":"","signature":""}}`) +
 		anthropicFixtureEvent("content_block_start", `{"index":5,"content_block":{"type":"text","text":""}}`) +
@@ -180,24 +180,26 @@ func TestAnthropicOpenBlocksCarryProviderScratch(t *testing.T) {
 		}
 	}
 	want := [][]map[string]any{
-		{{"type": "thinking", "thinking": "", "thinkingSignature": "", "index": float64(4)}},
-		{{"type": "thinking", "thinking": "", "thinkingSignature": "", "index": float64(4)}, {"type": "text", "text": "", "index": float64(5)}},
-		{{"type": "thinking", "thinking": "", "thinkingSignature": "", "index": float64(4)}, {"type": "text", "text": "", "index": float64(5)}, {"type": "toolCall", "id": "t", "name": "read", "arguments": map[string]any{}, "partialJson": "", "index": float64(6)}},
-		{{"type": "thinking", "thinking": "", "thinkingSignature": "", "index": float64(4)}, {"type": "text", "text": "", "index": float64(5)}, {"type": "toolCall", "id": "t", "name": "read", "arguments": map[string]any{"a": float64(1)}, "partialJson": `{"a":1`, "index": float64(6)}},
-		{{"type": "thinking", "thinking": "", "thinkingSignature": ""}, {"type": "text", "text": "", "index": float64(5)}, {"type": "toolCall", "id": "t", "name": "read", "arguments": map[string]any{"a": float64(1)}, "partialJson": `{"a":1`, "index": float64(6)}},
+		{{"type": "thinking", "thinking": "", "thinkingSignature": ""}},
+		{{"type": "thinking", "thinking": "", "thinkingSignature": ""}, {"type": "text", "text": ""}},
+		{{"type": "thinking", "thinking": "", "thinkingSignature": ""}, {"type": "text", "text": ""}, {"type": "toolCall", "id": "t", "name": "read", "arguments": map[string]any{}}},
+		{{"type": "thinking", "thinking": "", "thinkingSignature": ""}, {"type": "text", "text": ""}, {"type": "toolCall", "id": "t", "name": "read", "arguments": map[string]any{"a": float64(1)}}},
+		{{"type": "thinking", "thinking": "", "thinkingSignature": ""}, {"type": "text", "text": ""}, {"type": "toolCall", "id": "t", "name": "read", "arguments": map[string]any{"a": float64(1)}}},
 	}
 	if !reflect.DeepEqual(open, want) {
 		t.Fatalf("open blocks:\n got %v\nwant %v", open, want)
 	}
-	// Blocks that never stop keep their scratch into the terminal message, as Pi's do.
+	// Blocks that never stop carry nothing of the stream into the terminal message either.
 	final := emitted[len(emitted)-1].(DoneEvent).Message
-	if blocks := openAnthropicWireBlocks(t, final); blocks[1]["index"] != float64(5) || blocks[2]["partialJson"] != `{"a":1` {
-		t.Fatalf("terminal blocks=%v", blocks)
+	for _, block := range openAnthropicWireBlocks(t, final) {
+		if block["index"] != nil || block["partialJson"] != nil {
+			t.Fatalf("terminal block carries stream state: %v", block)
+		}
 	}
 }
 
-// A failure deletes the scratch of every block (anthropic-messages.ts:817-826) but synthesizes no end events.
-func TestAnthropicFailureDeletesScratchWithoutEndEvents(t *testing.T) {
+// A failure synthesizes no end events and leaves no stream state on any block.
+func TestAnthropicFailureLeavesNoScratchAndNoEndEvents(t *testing.T) {
 	events := anthropicFixtureEvent("message_start", `{"message":{"id":"m","usage":{}}}`) +
 		anthropicFixtureEvent("content_block_start", `{"index":0,"content_block":{"type":"text","text":""}}`) +
 		anthropicFixtureEvent("content_block_start", `{"index":1,"content_block":{"type":"tool_use","id":"t","name":"read","input":{}}}`) +

@@ -35,8 +35,20 @@ pub struct ToolRenderContext {
     pub output_pad: u32,
     /// Recorded execution time of a final result in milliseconds. Absent while the result is partial and for results stored without one. upstream: ToolRenderContext.durationMs
     pub duration_ms: Option<i64>,
+    /// What the renderer of this phase (call or result) of this card returned on its previous run, as upstream's
+    /// `ToolRenderContext.lastComponent` is the component the renderer returned before. A renderer that returns lines or a
+    /// [`View`] returns no component object, so the lines or the view stand in for it. `None` on the card's first run of
+    /// the phase and after a run that returned an error (upstream forgets the component a throwing renderer left).
+    pub last_component: Option<ToolRenderComponent>,
     pub state: Map<String, Value>,
     invalidate: Arc<dyn Fn() + Send + Sync>,
+}
+
+/// What a tool renderer returned: the lines of a line renderer or the view of a view renderer.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ToolRenderComponent {
+    Lines(Vec<String>),
+    View(Box<View>),
 }
 
 impl ToolRenderContext {
@@ -88,7 +100,9 @@ pub type ToolRenderResultHandler = Box<
 
 /// Renders a tool call into terminal lines at a width; shared by the renderers a resolver returns.
 pub type SharedToolRenderCall = Arc<
-    dyn Fn(&Context, Value, &mut ToolRenderContext, u32) -> Result<Vec<String>, String> + Send + Sync,
+    dyn Fn(&Context, Value, &mut ToolRenderContext, u32) -> Result<Vec<String>, String>
+        + Send
+        + Sync,
 >;
 
 /// Renders a tool result into terminal lines at a width; shared by the renderers a resolver returns.
@@ -111,7 +125,13 @@ pub type ToolRenderCallViewHandler =
 
 /// Renders a tool result into a kit view (D107).
 pub type ToolRenderResultViewHandler = Box<
-    dyn Fn(&Context, ToolRenderResult, ToolRenderResultOptions, &mut ToolRenderContext, u32) -> Result<View, String>
+    dyn Fn(
+            &Context,
+            ToolRenderResult,
+            ToolRenderResultOptions,
+            &mut ToolRenderContext,
+            u32,
+        ) -> Result<View, String>
         + Send
         + Sync,
 >;
@@ -122,7 +142,13 @@ pub type SharedToolRenderCallView =
 
 /// [`ToolRenderResultViewHandler`] shared by the renderers a resolver returns.
 pub type SharedToolRenderResultView = Arc<
-    dyn Fn(&Context, ToolRenderResult, ToolRenderResultOptions, &mut ToolRenderContext, u32) -> Result<View, String>
+    dyn Fn(
+            &Context,
+            ToolRenderResult,
+            ToolRenderResultOptions,
+            &mut ToolRenderContext,
+            u32,
+        ) -> Result<View, String>
         + Send
         + Sync,
 >;
@@ -147,19 +173,33 @@ pub struct ToolRendererSet {
 impl ToolRendererSet {
     /// Renderers that draw calls with `render_call`.
     pub fn with_call(
-        render_call: impl Fn(&Context, Value, &mut ToolRenderContext, u32) -> Result<Vec<String>, String>
+        render_call: impl Fn(
+            &Context,
+            Value,
+            &mut ToolRenderContext,
+            u32,
+        ) -> Result<Vec<String>, String>
         + Send
         + Sync
         + 'static,
     ) -> Self {
-        Self { render_call: Some(Arc::new(render_call)), ..Self::default() }
+        Self {
+            render_call: Some(Arc::new(render_call)),
+            ..Self::default()
+        }
     }
 
     /// Renderers that draw calls with the view `call_view`.
     pub fn with_call_view(
-        call_view: impl Fn(&Context, Value, &mut ToolRenderContext, u32) -> Result<View, String> + Send + Sync + 'static,
+        call_view: impl Fn(&Context, Value, &mut ToolRenderContext, u32) -> Result<View, String>
+        + Send
+        + Sync
+        + 'static,
     ) -> Self {
-        Self { call_view: Some(Arc::new(call_view)), ..Self::default() }
+        Self {
+            call_view: Some(Arc::new(call_view)),
+            ..Self::default()
+        }
     }
 
     fn renders_call(&self) -> bool {
@@ -188,8 +228,16 @@ pub(crate) struct LateToolRendererResolvers {
     pub(crate) resolvers: Mutex<Vec<Arc<ToolRendererResolverFn>>>,
 }
 
+/// One tool card's renderer state and the last output of each phase's renderer.
+#[derive(Default)]
+struct CardState {
+    state: Map<String, Value>,
+    call: Option<ToolRenderComponent>,
+    result: Option<ToolRenderComponent>,
+}
+
 /// Each tool card's renderer state, by card.
-type CardStates = HashMap<String, Arc<Mutex<Map<String, Value>>>>;
+type CardStates = HashMap<String, Arc<Mutex<CardState>>>;
 
 #[derive(Default)]
 pub(crate) struct ToolRenderers {
@@ -247,6 +295,37 @@ struct RenderToolWire {
     width: u32,
 }
 
+impl CardState {
+    /// Hands the phase's slot to the run that starts: the slot is empty until the run succeeds, so a run that fails (and never reaches
+    /// [`CardState::finish`]) leaves the next run no component, as upstream clears the slot of a throwing renderer.
+    fn begin(&mut self, result_phase: bool) -> Option<ToolRenderComponent> {
+        if result_phase {
+            self.result.take()
+        } else {
+            self.call.take()
+        }
+    }
+
+    /// Keeps the card's state and the phase's output for the next run: no component after an error.
+    fn finish(
+        &mut self,
+        result_phase: bool,
+        state: Map<String, Value>,
+        rendered: &Result<Rendered, String>,
+    ) {
+        self.state = state;
+        let last = rendered.as_ref().ok().map(|rendered| match rendered {
+            Rendered::Lines(lines) => ToolRenderComponent::Lines(lines.clone()),
+            Rendered::View(view) => ToolRenderComponent::View(view.clone()),
+        });
+        if result_phase {
+            self.result = last;
+        } else {
+            self.call = last;
+        }
+    }
+}
+
 impl ToolRenderers {
     /// Answers a render_tool request with the renderer's lines or view. A
     /// view form wins over the line form of the same phase. Renders of one
@@ -270,7 +349,8 @@ impl ToolRenderers {
             .entry(request.card.clone())
             .or_default()
             .clone();
-        let mut state = card.lock().unwrap();
+        let mut card_state = card.lock().unwrap();
+        let result_phase = request.phase == "result";
         let notify_conn = conn.clone();
         let notify_card = request.card.clone();
         let mut render = ToolRenderContext {
@@ -285,7 +365,8 @@ impl ToolRenderers {
             is_error: request.context.is_error,
             output_pad: request.context.output_pad,
             duration_ms: request.context.duration_ms,
-            state: std::mem::take(&mut *state),
+            last_component: card_state.begin(result_phase),
+            state: std::mem::take(&mut card_state.state),
             invalidate: Arc::new(move || {
                 let _ = notify_conn.notify(
                     "tool_render_invalidate",
@@ -294,67 +375,133 @@ impl ToolRenderers {
             }),
         };
         if !request.renderers.is_empty() {
-            let set = self.resolved.lock().unwrap().get(&request.renderers).cloned();
+            let set = self
+                .resolved
+                .lock()
+                .unwrap()
+                .get(&request.renderers)
+                .cloned();
             let rendered = match (set, request.phase.as_str()) {
                 (Some(set), "result") => match (set.result_view, set.render_result) {
-                    (Some(view), _) => view(ctx, request.result.unwrap_or_default(), request.options, &mut render, request.width).map(Rendered::View),
-                    (None, Some(handler)) => handler(ctx, request.result.unwrap_or_default(), request.options, &mut render, request.width).map(Rendered::Lines),
+                    (Some(view), _) => view(
+                        ctx,
+                        request.result.unwrap_or_default(),
+                        request.options,
+                        &mut render,
+                        request.width,
+                    )
+                    .map(Rendered::view),
+                    (None, Some(handler)) => handler(
+                        ctx,
+                        request.result.unwrap_or_default(),
+                        request.options,
+                        &mut render,
+                        request.width,
+                    )
+                    .map(Rendered::Lines),
                     (None, None) => Err(format!("tool {tool} has no result renderer")),
                 },
                 (Some(set), _) => match (set.call_view, set.render_call) {
-                    (Some(view), _) => view(ctx, request.args, &mut render, request.width).map(Rendered::View),
-                    (None, Some(handler)) => handler(ctx, request.args, &mut render, request.width).map(Rendered::Lines),
+                    (Some(view), _) => {
+                        view(ctx, request.args, &mut render, request.width).map(Rendered::view)
+                    }
+                    (None, Some(handler)) => {
+                        handler(ctx, request.args, &mut render, request.width).map(Rendered::Lines)
+                    }
                     (None, None) => Err(format!("tool {tool} has no call renderer")),
                 },
                 (None, _) => Err(format!("unknown tool renderers {}", request.renderers)),
             };
-            *state = render.state;
+            card_state.finish(result_phase, render.state, &rendered);
             return rendered;
         }
         let registered = conn.registered_tools.lock().unwrap().get(tool).cloned();
         let rendered = if request.phase == "result" {
             let (view, lines) = match &registered {
-                Some(definition) => (definition.render_result_view.as_ref(), definition.render_result.as_ref()),
+                Some(definition) => (
+                    definition.render_result_view.as_ref(),
+                    definition.render_result.as_ref(),
+                ),
                 None => (self.result_view.get(tool), self.result.get(tool)),
             };
             match (view, lines) {
-                (Some(view), _) => view(ctx, request.result.unwrap_or_default(), request.options, &mut render, request.width).map(Rendered::View),
-                (None, Some(handler)) => handler(ctx, request.result.unwrap_or_default(), request.options, &mut render, request.width).map(Rendered::Lines),
+                (Some(view), _) => view(
+                    ctx,
+                    request.result.unwrap_or_default(),
+                    request.options,
+                    &mut render,
+                    request.width,
+                )
+                .map(Rendered::view),
+                (None, Some(handler)) => handler(
+                    ctx,
+                    request.result.unwrap_or_default(),
+                    request.options,
+                    &mut render,
+                    request.width,
+                )
+                .map(Rendered::Lines),
                 (None, None) => Err(format!("tool {tool} has no result renderer")),
             }
         } else {
             let (view, lines) = match &registered {
-                Some(definition) => (definition.render_call_view.as_ref(), definition.render_call.as_ref()),
+                Some(definition) => (
+                    definition.render_call_view.as_ref(),
+                    definition.render_call.as_ref(),
+                ),
                 None => (self.call_view.get(tool), self.call.get(tool)),
             };
             match (view, lines) {
-                (Some(view), _) => view(ctx, request.args, &mut render, request.width).map(Rendered::View),
-                (None, Some(handler)) => handler(ctx, request.args, &mut render, request.width).map(Rendered::Lines),
+                (Some(view), _) => {
+                    view(ctx, request.args, &mut render, request.width).map(Rendered::view)
+                }
+                (None, Some(handler)) => {
+                    handler(ctx, request.args, &mut render, request.width).map(Rendered::Lines)
+                }
                 (None, None) => Err(format!("tool {tool} has no call renderer")),
             }
         };
-        *state = render.state;
+        card_state.finish(result_phase, render.state, &rendered);
         rendered
     }
 
     /// Answers a resolve_tool_renderers request: the resolvers run in registration order with the host's next()
     /// renderers last.
     pub(crate) fn resolve(&self, conn: &Connection, args: Option<&Value>) -> Value {
-        let tool = args.and_then(|args| args.get("tool")).and_then(Value::as_str).unwrap_or("").to_string();
-        let marker = args.and_then(|args| args.get("next")).filter(|next| next.is_object()).map(|next| ToolRendererSet {
-            render_shell: if next.get("render_shell").and_then(Value::as_str) == Some("self") { ToolRenderShell::SelfShell } else { ToolRenderShell::Default },
-            next_marker: true,
-            ..ToolRendererSet::default()
-        });
-        fn chain(resolvers: &[&ToolRendererResolverFn], tool: &str, marker: &Option<ToolRendererSet>) -> Option<ToolRendererSet> {
+        let tool = args
+            .and_then(|args| args.get("tool"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let marker = args
+            .and_then(|args| args.get("next"))
+            .filter(|next| next.is_object())
+            .map(|next| ToolRendererSet {
+                render_shell: if next.get("render_shell").and_then(Value::as_str) == Some("self") {
+                    ToolRenderShell::SelfShell
+                } else {
+                    ToolRenderShell::Default
+                },
+                next_marker: true,
+                ..ToolRendererSet::default()
+            });
+        fn chain(
+            resolvers: &[&ToolRendererResolverFn],
+            tool: &str,
+            marker: &Option<ToolRendererSet>,
+        ) -> Option<ToolRendererSet> {
             match resolvers.split_first() {
                 Some((first, rest)) => first(tool, &|| chain(rest, tool, marker)),
                 None => marker.clone(),
             }
         }
         let late = conn.late_tool_renderers.resolvers.lock().unwrap().clone();
-        let resolvers: Vec<&ToolRendererResolverFn> =
-            self.resolvers.iter().map(|resolver| resolver.as_ref()).chain(late.iter().map(|resolver| resolver.as_ref())).collect();
+        let resolvers: Vec<&ToolRendererResolverFn> = self
+            .resolvers
+            .iter()
+            .map(|resolver| resolver.as_ref())
+            .chain(late.iter().map(|resolver| resolver.as_ref()))
+            .collect();
         match chain(&resolvers, &tool, &marker) {
             None => serde_json::json!({ "use": "none" }),
             // A marker given render functions (`let mut set = next()?; set.render_call = ...`) is the resolver's own
@@ -389,5 +536,57 @@ impl ToolRenderers {
         {
             self.cards.lock().unwrap().remove(card);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lines(text: &str) -> Result<Rendered, String> {
+        Ok(Rendered::Lines(vec![text.to_string()]))
+    }
+
+    /// Upstream keeps one slot per phase (tool-execution.ts): it holds the component the phase's renderer returned, and a renderer that throws
+    /// leaves it empty.
+    #[test]
+    fn last_component_is_the_previous_run_and_none_after_a_failed_run() {
+        let mut card = CardState::default();
+        assert_eq!(card.begin(false), None, "first run");
+        card.finish(false, Map::new(), &lines("run1"));
+        assert_eq!(
+            card.begin(false),
+            Some(ToolRenderComponent::Lines(vec!["run1".to_string()]))
+        );
+        // that run failed: it never reaches finish, so the next run finds nothing, not run 1's lines
+        assert_eq!(card.begin(false), None, "after a failed run");
+        card.finish(false, Map::new(), &lines("run3"));
+        card.finish(false, Map::new(), &Err("boom".to_string()));
+        assert_eq!(
+            card.begin(false),
+            None,
+            "an error result keeps no component"
+        );
+    }
+
+    #[test]
+    fn the_phases_have_slots_of_their_own_and_a_view_stands_in_for_the_component() {
+        let mut card = CardState::default();
+        card.finish(false, Map::new(), &lines("call"));
+        assert_eq!(
+            card.begin(true),
+            None,
+            "the result slot is not the call slot"
+        );
+        let view = View::new(crate::kit::Container::new());
+        card.finish(true, Map::new(), &Ok(Rendered::view(view.clone())));
+        assert_eq!(
+            card.begin(true),
+            Some(ToolRenderComponent::View(Box::new(view)))
+        );
+        assert_eq!(
+            card.begin(false),
+            Some(ToolRenderComponent::Lines(vec!["call".to_string()]))
+        );
     }
 }

@@ -18,27 +18,34 @@ func (s *Session) SendCustomMessage(ctx context.Context, message extension.Custo
 
 // SendMessage is the bound extension action. The Session owns triggered work and reports failures through its extension error listeners.
 func (s *Session) SendMessage(message extension.CustomMessageRef, options *extension.SendMessageOptions) error {
-	s.reportRuntimeError("send_message", s.sendCustomMessage(s.backgroundContext(), message, options, false, nil))
+	s.reportRuntimeErrorAfter(afterRunOf(options), "send_message", s.sendCustomMessage(s.backgroundContext(), message, options, false, nil))
 	return nil
 }
 
 // SendMessageStaged is SendMessage whose idle triggerTurn run preparation and start stage places; a nil stage starts the run as SendMessage does.
 func (s *Session) SendMessageStaged(message extension.CustomMessageRef, options *extension.SendMessageOptions, stage *ExtensionRunStage) error {
-	s.reportRuntimeError("send_message", s.sendCustomMessage(s.backgroundContext(), message, options, false, stage))
+	s.reportRuntimeErrorAfter(afterRunOf(options), "send_message", s.sendCustomMessage(s.backgroundContext(), message, options, false, stage))
 	return nil
 }
 
-func (s *Session) sendCustomMessage(ctx context.Context, message extension.CustomMessageRef, options *extension.SendMessageOptions, wait bool, stage *ExtensionRunStage) error {
-	content := message.Content
-	if content == nil {
-		content = []any{}
+// afterRunOf is the report hook of a send's options, nil for none.
+func afterRunOf(options *extension.SendMessageOptions) func(report func()) {
+	if options == nil {
+		return nil
 	}
-	fields := map[string]any{"role": agent.RoleCustom, "customType": message.CustomType, "content": content, "timestamp": time.Now().UnixMilli()}
-	fields["display"] = message.Display
+	return options.AfterRun
+}
+
+func (s *Session) sendCustomMessage(ctx context.Context, message extension.CustomMessageRef, options *extension.SendMessageOptions, wait bool, stage *ExtensionRunStage) error {
+	fields := map[string]any{"role": agent.RoleCustom, "customType": message.CustomType, "content": message.ContentMember(), "timestamp": time.Now().UnixMilli()}
+	if display := message.DisplayMember(); display != nil {
+		// upstream: agent-session.ts sendCustomMessage builds the message with `display: message.display`: undefined for a caller that left it out, and null for one that wrote null.
+		fields["display"] = display
+	}
 	if message.Details != nil {
 		fields["details"] = message.Details
 	}
-	app := agent.AgentMessage{Custom: fields}
+	app := agent.AgentMessage{Custom: fields}.WithOrderRecord()
 	var opts extension.SendMessageOptions
 	if options != nil {
 		opts = *options
@@ -89,7 +96,9 @@ func (s *Session) sendCustomMessage(ctx context.Context, message extension.Custo
 	}
 	if s.runState.settling.Load() {
 		s.runState.mu.Lock()
-		s.runState.deferred = append(s.runState.deferred, func() { s.reportRuntimeError("send_message", s.SendCustomMessage(ctx, message, &opts)) })
+		s.runState.deferred = append(s.runState.deferred, func() {
+			s.reportRuntimeErrorAfter(opts.AfterRun, "send_message", s.SendCustomMessage(ctx, message, &opts))
+		})
 		s.runState.mu.Unlock()
 		s.pendingBashMu.Unlock()
 		return nil
@@ -100,17 +109,17 @@ func (s *Session) sendCustomMessage(ctx context.Context, message extension.Custo
 	start := s.beginRunStartLocked()
 	s.pendingBashMu.Unlock()
 	if wait {
-		return s.startCustomRun(ctx, start, app, nil)
+		return s.startCustomRun(ctx, start, app, nil, nil)
 	}
 	if stage != nil {
 		stage.Prepare(ctx, func(ctx context.Context) {
-			s.reportRuntimeError("send_message", ignoreCancellation(s.startCustomRun(ctx, start, app, stage.Start)))
+			s.reportRuntimeErrorAfter(opts.AfterRun, "send_message", ignoreCancellation(s.startCustomRun(ctx, start, app, opts.AfterRun, stage.Start)))
 		})
 		return nil
 	}
 	// Pi disposes the runtime with the triggered run still starting and reports nothing for it; a Session closing under the run cancels it the same way.
 	if err := s.startExtensionTask(func() {
-		s.reportRuntimeError("send_message", ignoreCancellation(s.startCustomRun(ctx, start, app, nil)))
+		s.reportRuntimeErrorAfter(opts.AfterRun, "send_message", ignoreCancellation(s.startCustomRun(ctx, start, app, opts.AfterRun, nil)))
 	}); err != nil {
 		start.Abandon()
 		return err
@@ -120,7 +129,7 @@ func (s *Session) sendCustomMessage(ctx context.Context, message extension.Custo
 
 // startCustomRun is _startRun for the custom message app: it prepares the run that sendCustomMessage marked busy as start. With a nil
 // schedule it then runs it; otherwise it passes schedule the step that starts the run on an extension task.
-func (s *Session) startCustomRun(ctx context.Context, start *RunStart, app agent.AgentMessage, schedule func(start func())) error {
+func (s *Session) startCustomRun(ctx context.Context, start *RunStart, app agent.AgentMessage, after func(report func()), schedule func(start func())) error {
 	fail := func(err error) error {
 		start.Abandon()
 		return err
@@ -137,8 +146,8 @@ func (s *Session) startCustomRun(ctx context.Context, start *RunStart, app agent
 		return s.beginCustomRun(ctx, start, app, prepared)
 	}
 	schedule(func() {
-		if err := s.startExtensionTask(func() { s.reportRuntimeError("send_message", s.beginCustomRun(ctx, start, app, prepared)) }); err != nil {
-			s.reportRuntimeError("send_message", fail(err))
+		if err := s.startExtensionTask(func() { s.reportRuntimeErrorAfter(after, "send_message", s.beginCustomRun(ctx, start, app, prepared)) }); err != nil {
+			s.reportRuntimeErrorAfter(after, "send_message", fail(err))
 		}
 	})
 	return nil
@@ -207,9 +216,7 @@ func (s *Session) completeCustomMessage(ctx context.Context, finish context.Canc
 
 // appendCustomMessage runs while admission is excluded by pendingBashMu or while the active Agent is suspended at a completed turn.
 func (s *Session) appendCustomMessage(message agent.AgentMessage) error {
-	customType, _ := message.Custom["customType"].(string)
-	display, _ := message.Custom["display"].(bool)
-	if _, err := s.inner.AppendCustomMessageEntry(customType, message.Custom["content"], display, message.Custom["details"]); err != nil {
+	if _, err := s.inner.Load().AppendCustomMessage(message.Custom); err != nil {
 		return err
 	}
 	s.refreshContext()

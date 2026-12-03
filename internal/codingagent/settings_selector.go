@@ -9,7 +9,7 @@ import (
 	"strconv"
 
 	"github.com/MichaelKinsy/PiG/ai"
-	"github.com/MichaelKinsy/PiG/internal/jsstring"
+	"github.com/MichaelKinsy/PiG/internal/jsstring/localecompare"
 	"github.com/MichaelKinsy/PiG/tui"
 )
 
@@ -37,9 +37,7 @@ type SettingsConfig struct {
 	AvailableThemes         []string
 	HideThinkingBlock       bool
 	MermaidRenderingMode    MermaidRenderingMode
-	ShowCacheMissNotices    bool
 	CollapseChangelog       bool
-	EnableInstallTelemetry  bool
 	DoubleEscapeAction      string
 	TreeFilterMode          string
 	ShowHardwareCursor      bool
@@ -57,6 +55,7 @@ type SettingsConfig struct {
 	// FullscreenWheelScrollLines is upstream's WheelScrollLines: "auto" or a line count.
 	FullscreenWheelScrollLines WheelScrollLines
 	Warnings                   WarningSettings
+	Notices                    NoticeSettings
 	// MaskSecretInput feeds the PiG-only "Mask secret input" row.
 	// pig divergence (D80): configurable input privacy leaves the upstream setting order intact.
 	MaskSecretInput bool
@@ -81,9 +80,7 @@ type SettingsCallbacks struct {
 	OnThemePreview                     func(theme string)
 	OnHideThinkingBlockChange          func(hidden bool)
 	OnMermaidRenderingModeChange       func(mode MermaidRenderingMode)
-	OnShowCacheMissNoticesChange       func(shown bool)
 	OnCollapseChangelogChange          func(collapsed bool)
-	OnEnableInstallTelemetryChange     func(enabled bool)
 	OnDoubleEscapeActionChange         func(action string)
 	OnTreeFilterModeChange             func(mode string)
 	OnShowHardwareCursorChange         func(enabled bool)
@@ -100,6 +97,7 @@ type SettingsCallbacks struct {
 	OnFullscreenCopyOnSelectChange     func(enabled bool)
 	OnFullscreenWheelScrollLinesChange func(lines WheelScrollLines)
 	OnWarningsChange                   func(warnings WarningSettings)
+	OnNoticeChange                     func(key NoticeKey, shown bool)
 	// OnMaskSecretInputChange handles the PiG-only "Mask secret input" row.
 	// pig divergence (D80): configurable input privacy leaves the upstream setting order intact.
 	OnMaskSecretInputChange func(enabled bool)
@@ -175,6 +173,67 @@ func newWarningSettingsSubmenu(warnings WarningSettings, onChange func(WarningSe
 
 func (m *warningSettingsSubmenu) Render(width int) []string { return m.list.Render(width) }
 func (m *warningSettingsSubmenu) HandleInput(data string)   { m.list.HandleInput(data) }
+
+type noticeSettingsSubmenu struct {
+	tui.BaseComponent
+	list  *tui.SettingsList
+	state NoticeSettings
+}
+
+func newNoticeSettingsSubmenu(notices NoticeSettings, onChange func(NoticeKey, bool), onCancel func()) *noticeSettingsSubmenu {
+	menu := &noticeSettingsSubmenu{state: notices}
+	items := []tui.SettingItem{
+		{
+			ID:           string(NoticeCacheMisses),
+			Label:        "Cache misses",
+			Description:  "Show a notice when a response re-bills a significant part of the prompt cache",
+			CurrentValue: warningBoolString(menu.state.CacheMisses),
+			Values:       []string{"true", "false"},
+		},
+		{
+			ID:           string(NoticeCacheWarming),
+			Label:        "Cache warming",
+			Description:  "Show the cost of cache warming requests",
+			CurrentValue: warningBoolString(menu.state.CacheWarming),
+			Values:       []string{"true", "false"},
+		},
+		{
+			ID:           string(NoticeCompactionCosts),
+			Label:        "Compaction costs",
+			Description:  "Show the cost of compactions and branch summaries",
+			CurrentValue: warningBoolString(menu.state.CompactionCosts),
+			Values:       []string{"true", "false"},
+		},
+		{
+			ID:           string(NoticeReasoningDrops),
+			Label:        "Reasoning drops",
+			Description:  "Show a notice when a provider drops reasoning items from a request",
+			CurrentValue: warningBoolString(menu.state.ReasoningDrops),
+			Values:       []string{"true", "false"},
+		},
+	}
+	menu.list = tui.NewSettingsList(items, min(len(items), 10), tui.GetSettingsListTheme(), func(id, value string) {
+		shown := value == "true"
+		key := NoticeKey(id)
+		switch key {
+		case NoticeCacheMisses:
+			menu.state.CacheMisses = shown
+		case NoticeCacheWarming:
+			menu.state.CacheWarming = shown
+		case NoticeCompactionCosts:
+			menu.state.CompactionCosts = shown
+		case NoticeReasoningDrops:
+			menu.state.ReasoningDrops = shown
+		}
+		if onChange != nil {
+			onChange(key, shown)
+		}
+	}, onCancel)
+	return menu
+}
+
+func (m *noticeSettingsSubmenu) Render(width int) []string { return m.list.Render(width) }
+func (m *noticeSettingsSubmenu) HandleInput(data string)   { m.list.HandleInput(data) }
 
 // selectSubmenuStep reports a SelectSubmenu's selection change, selection and cancel as upstream's constructor callbacks do.
 type selectSubmenuStep struct {
@@ -407,7 +466,7 @@ func newModelThinkingSubmenu(config SettingsConfig, overrides map[string]string,
 			Description: func(map[string]string) string { return "Select a model to configure" },
 			Options: func(map[string]string) []tui.SelectItem {
 				sorted := slices.Clone(config.AvailableDefaultModels)
-				collator := jsstring.NewCollator()
+				collator := localecompare.NewCollator()
 				slices.SortStableFunc(sorted, func(a, b *ai.Model) int {
 					aKey, bKey := modelSpec(a), modelSpec(b)
 					if aKey == currentModelKey {
@@ -499,6 +558,7 @@ type SettingsSelectorComponent struct {
 func NewSettingsSelectorComponent(config SettingsConfig, callbacks SettingsCallbacks) *SettingsSelectorComponent {
 	supportsImages := tui.GetCapabilities().Images != ""
 	currentWarnings := config.Warnings
+	currentNotices := config.Notices
 	currentModelThinkingLevels := maps.Clone(config.ModelThinkingLevels)
 	if currentModelThinkingLevels == nil {
 		currentModelThinkingLevels = map[string]string{}
@@ -535,7 +595,8 @@ func NewSettingsSelectorComponent(config SettingsConfig, callbacks SettingsCallb
 		toggle("auto-resize-images", "Auto-resize images", "Resize large images to 2000x2000 max for better model compatibility", config.AutoResizeImages),
 		toggle("block-images", "Block images", "Prevent images from being sent to LLM providers", config.BlockImages),
 		toggle("skill-commands", "Skill commands", "Register skills as /skill:name commands", config.EnableSkillCommands),
-		toggle("show-hardware-cursor", "Show hardware cursor", "Use the terminal cursor instead of Pi's drawn cursor", config.ShowHardwareCursor),
+		// pig divergence (D2): the description names PiG where Pi's names Pi ("Product name in messages").
+		toggle("show-hardware-cursor", "Show hardware cursor", "Use the terminal cursor instead of PiG's drawn cursor", config.ShowHardwareCursor),
 		cycle("editor-padding", "Editor padding", "Horizontal padding for input editor (0-3)", strconv.Itoa(config.EditorPaddingX), "0", "1", "2", "3"),
 		cycle("output-padding", "Output padding", "Horizontal padding for messages, tool output, and command output", strconv.Itoa(int(config.OutputPad)), "0", "1"),
 		cycle("autocomplete-max-visible", "Autocomplete max items", "Max visible items in autocomplete dropdown (3-20)", strconv.Itoa(config.AutocompleteMaxVisible), "3", "5", "7", "10", "15", "20"),
@@ -549,10 +610,8 @@ func NewSettingsSelectorComponent(config SettingsConfig, callbacks SettingsCallb
 		cycle("cache-warming-mode", "Cache warming", "off; streaming while the agent runs; idle also between runs while continuation stays profitable", string(config.CacheWarmingMode), cacheWarmingModes...),
 		toggle("hide-thinking", "Hide thinking", "Hide thinking blocks in assistant responses", config.HideThinkingBlock),
 		cycle("mermaid-rendering", "Mermaid diagrams", "Render Mermaid code blocks as Unicode diagrams", string(config.MermaidRenderingMode), string(MermaidRenderingOff), string(MermaidRenderingFinal), string(MermaidRenderingStreaming)),
-		toggle("cache-miss-notices", "Cache miss notices", "Show transcript notices for cache costs and provider recovery diagnostics", config.ShowCacheMissNotices),
 		toggle("collapse-changelog", "Collapse changelog", "Show condensed changelog after updates", config.CollapseChangelog),
 		cycle("quiet-startup", "Quiet startup", "Disable verbose printing at startup (header: keep only the startup header)", config.QuietStartup.String(), "true", "header", "false"),
-		toggle("install-telemetry", "Install telemetry", "Send an anonymous version/update ping after changelog-detected updates", config.EnableInstallTelemetry),
 		cycle("default-project-trust", "Default project trust", "Fallback behavior when no extension or saved trust decision decides project trust", defaultProjectTrustLabel(config.DefaultProjectTrust), trustLabels...),
 		cycle("double-escape-action", "Double-escape action", "Action when pressing Escape twice with empty editor", config.DoubleEscapeAction, doubleEscapeActions()...),
 		cycle("tree-filter-mode", "Tree filter mode", "Default filter when opening /tree", config.TreeFilterMode, "default", "no-tools", "user-only", "labeled-only", "all"),
@@ -566,6 +625,27 @@ func NewSettingsSelectorComponent(config SettingsConfig, callbacks SettingsCallb
 					currentWarnings = warnings
 					if callbacks.OnWarningsChange != nil {
 						callbacks.OnWarningsChange(warnings)
+					}
+				}, func() { done(nil) })
+			},
+		},
+		tui.SettingItem{
+			ID: "notices", Label: "Notices", Description: "Notices about cache misses, cache warming, compaction costs and dropped reasoning", CurrentValue: "configure",
+			Submenu: func(_ string, doneWithOptions func(*string, *tui.SubmenuDoneOptions)) tui.Component {
+				done := func(value *string) { doneWithOptions(value, nil) }
+				return newNoticeSettingsSubmenu(currentNotices, func(key NoticeKey, shown bool) {
+					switch key {
+					case NoticeCacheMisses:
+						currentNotices.CacheMisses = shown
+					case NoticeCacheWarming:
+						currentNotices.CacheWarming = shown
+					case NoticeCompactionCosts:
+						currentNotices.CompactionCosts = shown
+					case NoticeReasoningDrops:
+						currentNotices.ReasoningDrops = shown
+					}
+					if callbacks.OnNoticeChange != nil {
+						callbacks.OnNoticeChange(key, shown)
 					}
 				}, func() { done(nil) })
 			},
@@ -595,7 +675,7 @@ func NewSettingsSelectorComponent(config SettingsConfig, callbacks SettingsCallb
 		cycle("tui-mode", "TUI mode", "Interface layout; regular mode uses the terminal's normal scrollback", config.TuiMode, "regular", "fullscreen"),
 		cycle("fullscreen-exit-output", "Fullscreen exit output", "Print the transcript or only a session resume hint when exiting fullscreen mode", string(config.FullscreenExitOutput), string(FullscreenExitOutputTranscript), string(FullscreenExitOutputResumeHint)),
 		cycle("fullscreen-scrollbar", "Fullscreen scrollbar", "Scrollbar behavior in fullscreen mode; has no effect in regular mode", config.FullscreenScrollbar, "auto", "always", "hidden"),
-		toggle("fullscreen-copy-on-select", "Fullscreen copy on select", "Automatically copy selected text in fullscreen mode; disable to copy selections with Ctrl+X", config.FullscreenCopyOnSelect),
+		toggle("fullscreen-copy-on-select", "Fullscreen copy on select", "Automatically copy selected text in fullscreen mode; disable to copy selections with "+tui.ActionKeyDisplayTextOr("app.message.copy", "ctrl+x"), config.FullscreenCopyOnSelect),
 		cycle("fullscreen-wheel-scroll-lines", "Fullscreen wheel scrolling", "Lines per mouse-wheel event in fullscreen mode; 'auto' speeds up fast wheel spins where the terminal does not", wheelScrollLinesLabel(config.FullscreenWheelScrollLines), wheelScrollLinesValues(config.FullscreenWheelScrollLines)...),
 		tui.SettingItem{
 			ID: "theme", Label: "Theme", Description: "Color theme for the interface", CurrentValue: config.CurrentTheme,
@@ -687,10 +767,6 @@ func (s *SettingsSelectorComponent) dispatch(callbacks SettingsCallbacks, id, ne
 		if callbacks.OnMermaidRenderingModeChange != nil {
 			callbacks.OnMermaidRenderingModeChange(MermaidRenderingMode(newValue))
 		}
-	case "cache-miss-notices":
-		if callbacks.OnShowCacheMissNoticesChange != nil {
-			callbacks.OnShowCacheMissNoticesChange(newValue == "true")
-		}
 	case "collapse-changelog":
 		if callbacks.OnCollapseChangelogChange != nil {
 			callbacks.OnCollapseChangelogChange(newValue == "true")
@@ -705,10 +781,6 @@ func (s *SettingsSelectorComponent) dispatch(callbacks SettingsCallbacks, id, ne
 				quiet = QuietStartupTrue
 			}
 			callbacks.OnQuietStartupChange(quiet)
-		}
-	case "install-telemetry":
-		if callbacks.OnEnableInstallTelemetryChange != nil {
-			callbacks.OnEnableInstallTelemetryChange(newValue == "true")
 		}
 	case "default-project-trust":
 		for _, entry := range defaultProjectTrustLabels {

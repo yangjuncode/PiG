@@ -32,8 +32,10 @@ import (
 	"github.com/MichaelKinsy/PiG/coding/rpcclient"
 	json "github.com/MichaelKinsy/PiG/extensions/sdk/json"
 	"github.com/MichaelKinsy/PiG/internal/codingagent"
+	"github.com/MichaelKinsy/PiG/internal/codingagent/tools"
 	"github.com/MichaelKinsy/PiG/internal/handleryield"
 	"github.com/MichaelKinsy/PiG/internal/sessionentry"
+	"github.com/MichaelKinsy/PiG/internal/viewcarrier"
 	"github.com/MichaelKinsy/PiG/tui/widthx"
 )
 
@@ -79,6 +81,10 @@ type rpcModeResources struct {
 	// SessionManager is the startup Session log, or nil to start a new one.
 	SessionManager *coding.SessionManager
 	ResumePath     string
+	// DiagnosticsReported is set when the caller already wrote the startup diagnostics of Build to stderr: --listen reports them when the server starts, so the connection that serves the startup build takes them without writing them again.
+	DiagnosticsReported bool
+	// Transport is where the session reads, writes and ends; nil is the process transport.
+	Transport *rpcTransport
 }
 
 type headlessCommandRunner interface {
@@ -200,7 +206,10 @@ func rpcResolvedSkills(skills []*codingagent.SkillDef, activePiglet *piglet.Pigl
 		if copy.FilePath == "" && activePiglet != nil {
 			// pig additive (D18): the synthesized path identifies the inline skill's manifest, not a file to reload as Markdown.
 			copy.SourceInfo.Source = "inline"
-			copy.FilePath = activePiglet.SourcePath()
+			// pig additive (D202): a skill the Binary baked has no file even when an overlay file is the Piglet's source.
+			if !activePiglet.BakedSkill(copy.Name) {
+				copy.FilePath = activePiglet.SourcePath()
+			}
 			if copy.FilePath == "" {
 				copy.FilePath = "builtin:piglet"
 			}
@@ -213,27 +222,28 @@ func rpcResolvedSkills(skills []*codingagent.SkillDef, activePiglet *piglet.Pigl
 
 // runRPCMode owns the `--mode rpc` runtime. EOF and termination triggers dispose and exit the process; startup failures and caller cancellation return to main. Protocol records bypass startup's stdout redirection.
 func runRPCMode(ctx context.Context, flags Args, activePiglet *piglet.Piglet, resources rpcModeResources) (exitCode int) {
-	defer func() {
-		if sig := receivedTerminationSignal.Load(); sig != 0 {
-			exitCode = 128 + int(sig)
-		}
-	}()
+	transport := resources.transport()
+	if transport.processOwned {
+		defer func() {
+			if sig := receivedTerminationSignal.Load(); sig != 0 {
+				exitCode = 128 + int(sig)
+			}
+		}()
+	}
 	// The process context owns extension processes. Cancelling the mode's own context stops admission, but extensions still receive session_shutdown afterwards.
 	processCtx := ctx
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
 	var writeMu sync.Mutex
-	// shutdownRequested is an extension's ctx.shutdown() (rpc-mode.ts
-	// shutdownHandler). Upstream checks it after each handled command and at
-	// agent_settled.
-	var shutdownRequested atomic.Bool
+	// shutdownGate is an extension's ctx.shutdown() request (rpc-mode.ts shutdownHandler) and the conditions under which checkShutdownRequested acts on it.
+	shutdownGate := newRPCShutdownGate()
 	// stdoutClosed is set when shutdown exits: upstream's process.exit
 	// follows its stdout flush, so the cleanup before the exit writes nothing.
 	stdoutClosed := atomic.Bool{}
 	// RPC owns raw stdout; incidental startup/extension output follows the process-wide guard to stderr. Records are serialized in the caller and written through output-guard's ordered raw-stdout tail, so no caller blocks on a stopped reader.
 	var stdoutFailed atomic.Bool
-	rawStdout := newStdoutQueue(codingagent.RawStdoutWriter(), func(error) {
+	rawStdout := newStdoutQueue(transport.out, func(error) {
 		stdoutFailed.Store(true)
 		cancel()
 	})
@@ -241,7 +251,10 @@ func runRPCMode(ctx context.Context, flags Args, activePiglet *piglet.Piglet, re
 	defer rawStdout.Close()
 	defer func() {
 		// A normal exit flushes the tail; a termination signal exits without waiting on a blocked reader.
-		if receivedTerminationSignal.Load() == 0 {
+		// pig additive (D232): a connection's tail is flushed on a server-wide signal too, bounded by flushConnectionTail.
+		if !transport.processOwned {
+			flushConnectionTail(rawStdout)
+		} else if receivedTerminationSignal.Load() == 0 {
 			rawStdout.Wait(context.Background())
 		}
 		if stdoutFailed.Load() && exitCode == 0 {
@@ -255,6 +268,15 @@ func runRPCMode(ctx context.Context, flags Args, activePiglet *piglet.Piglet, re
 			return
 		}
 		writeJSONLine(rawStdout, v)
+	}
+	// pig additive (D614): the plugin UI carrier's event lines are encoded when they are queued and enter the same ordered tail.
+	writeLine := func(line []byte) {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		if stdoutClosed.Load() {
+			return
+		}
+		_, _ = rawStdout.Write(line)
 	}
 	responses := &rpcResponseTurn{write: writeImmediate}
 	writeRPC := func(v any) {
@@ -281,7 +303,7 @@ func runRPCMode(ctx context.Context, flags Args, activePiglet *piglet.Piglet, re
 	if codingagent.ModelNetworkEnabled() {
 		registry := initial.Services.Registry()
 		registry.StartModelTask(ctx, func(taskContext context.Context) {
-			refreshCtx, cancelRefresh := context.WithTimeout(taskContext, 15*time.Second)
+			refreshCtx, cancelRefresh := context.WithTimeout(taskContext, 15*time.Second) // upstream: coding-agent/src/main.ts:952 setTimeout(() => controller.abort(), 15_000)
 			defer cancelRefresh()
 			registry.RefreshCatalogs(refreshCtx, codingagent.CatalogRefreshOptions{AllowNetwork: true})
 		})
@@ -301,7 +323,8 @@ func runRPCMode(ctx context.Context, flags Args, activePiglet *piglet.Piglet, re
 		ui: rpcUI, writeRPC: writeRPC, responses: responses,
 		promptWG: &promptWG, tasks: &rpcTaskGroup{},
 		conversionErr:   make(chan error, 1),
-		requestShutdown: func() { shutdownRequested.Store(true) },
+		requestShutdown: shutdownGate.Request,
+		shutdown:        shutdownGate,
 		stdoutWait:      func(ctx context.Context) { rawStdout.Wait(ctx) },
 	}
 	inputs := builder.rpcInputs(processCtx, initial, &rpcStartup{
@@ -334,10 +357,14 @@ func runRPCMode(ctx context.Context, flags Args, activePiglet *piglet.Piglet, re
 		fmt.Fprintf(os.Stderr, "pig --rpc: session: %v\n", err)
 		return 1
 	}
+	// main.ts takes the startup diagnostics from the runtime and writes them to stderr before the mode runs (c47ad0432bb8); stdout carries the RPC protocol only.
+	if startup := rt.TakeUnreportedDiagnostics(); !resources.DiagnosticsReported {
+		codingagent.WriteDiagnosticsToStderr(startup)
+	}
 	host.rt = rt
 	runRpcMode(withRPCModeOptions(ctx, rpcModeOptions{
-		exitCode: &exitCode, host: host, cancel: cancel, shutdownRequested: &shutdownRequested, stdoutClosed: &stdoutClosed,
-		rawStdout: rawStdout, responses: responses, writeRPC: writeRPC, writeImmediate: writeImmediate, rpcUI: rpcUI,
+		exitCode: &exitCode, host: host, cancel: cancel, shutdownGate: shutdownGate, stdoutClosed: &stdoutClosed,
+		rawStdout: rawStdout, transport: transport, responses: responses, writeRPC: writeRPC, writeImmediate: writeImmediate, writeLine: writeLine, rpcUI: rpcUI,
 		promptWG: &promptWG, bashWG: &bashWG, commandWG: &commandWG,
 	}), rt)
 	return exitCode
@@ -347,19 +374,21 @@ func runRPCMode(ctx context.Context, flags Args, activePiglet *piglet.Piglet, re
 // the server writes through.
 type rpcModeOptions struct {
 	// exitCode receives the process exit code the server ends with.
-	exitCode          *int
-	host              *rpcHost
-	cancel            context.CancelFunc
-	shutdownRequested *atomic.Bool
-	stdoutClosed      *atomic.Bool
-	rawStdout         *stdoutQueue
-	responses         *rpcResponseTurn
-	writeRPC          func(any)
-	writeImmediate    func(any)
-	rpcUI             *rpcUIContext
-	promptWG          *sync.WaitGroup
-	bashWG            *sync.WaitGroup
-	commandWG         *sync.WaitGroup
+	exitCode       *int
+	host           *rpcHost
+	cancel         context.CancelFunc
+	shutdownGate   *rpcShutdownGate
+	stdoutClosed   *atomic.Bool
+	rawStdout      *stdoutQueue
+	transport      rpcTransport
+	responses      *rpcResponseTurn
+	writeRPC       func(any)
+	writeImmediate func(any)
+	writeLine      func([]byte)
+	rpcUI          *rpcUIContext
+	promptWG       *sync.WaitGroup
+	bashWG         *sync.WaitGroup
+	commandWG      *sync.WaitGroup
 }
 
 type rpcModeOptionsKey struct{}
@@ -386,11 +415,12 @@ func runRpcMode(ctx context.Context, rt *coding.Runtime) {
 // serveRPCMode serves the commands of rt and returns the process exit code.
 func serveRPCMode(ctx context.Context, rt *coding.Runtime, options rpcModeOptions) (exitCode int) {
 	host, cancel := options.host, options.cancel
-	shutdownRequested, stdoutClosed, rawStdout := options.shutdownRequested, options.stdoutClosed, options.rawStdout
+	shutdownGate, stdoutClosed, rawStdout, transport := options.shutdownGate, options.stdoutClosed, options.rawStdout, options.transport
 	responses, writeRPC, writeImmediate, rpcUI := options.responses, options.writeRPC, options.writeImmediate, options.rpcUI
 	promptWG, bashWG, commandWG := options.promptWG, options.bashWG, options.commandWG
 	// Runtime.Close closes the current Session and retires its host. session_shutdown for quit has been emitted by then, by the shutdown below or by Close itself.
 	defer func() { _ = rt.Close() }()
+	defer host.releaseAllPostAckGates()
 	sess := func() *coding.Session { return rt.Session() }
 	services := func() *coding.AgentSessionServices { return rt.Services() }
 	// setModelResolved is the end of the chain of set_model auth checks: the next set_model resolves after it.
@@ -401,52 +431,99 @@ func serveRPCMode(ctx context.Context, rt *coding.Runtime, options rpcModeOption
 	var compactResolved <-chan struct{} = initialResolved
 	runner := func() *inproc.Runner { return rt.Session().ExtensionRunner() }
 	commandCatalog := func() headlessCommandCatalog { return host.admission.Load().catalog }
+	// pig additive (D614): the plugin UI carrier of this connection. It writes nothing until the client attaches, and its events enter the tail from one goroutine per attachment, which alone waits on the client.
+	views := viewcarrier.New(viewcarrier.Transport{
+		Host: func() viewcarrier.Host {
+			if _, bridge := rpcExtensionHost(sess()); bridge != nil {
+				return bridge
+			}
+			return nil
+		},
+		Write:   options.writeLine,
+		Flushed: rawStdout.Wait,
+	})
+	defer views.Close()
 
-	// Upstream shutdown() runs once, on stdin end, ctx.shutdown(), or a
-	// termination signal (rpc-mode.ts:728-744). It removes the signal
-	// handlers, stops writing Session events, and awaits runtimeHost.dispose():
-	// session_shutdown, then AgentSession.dispose, while the Session still runs.
-	// It then flushes stdout, unless the signal is SIGTERM, and exits without
-	// joining the remaining work: dialogs stdin can no longer answer stay
-	// pending, and their commands never respond.
+	// Upstream shutdown() runs once, on stdin end, ctx.shutdown(), or the first termination signal (rpc-mode.ts:728-744). It stops writing
+	// Session events and awaits runtimeHost.dispose(): session_shutdown, then AgentSession.dispose, while the Session still runs. It then
+	// flushes stdout, unless the signal is SIGTERM, and exits without joining the remaining work: dialogs stdin can no longer answer stay
+	// pending, and their commands never respond. A trigger after shutdown started does
+	// nothing and the signal handlers stay until exit; a repeated signal exits at once (rpcShutdown).
 	// The extension host of any Session reaches the process controls of every host the process started.
 	terminateProcesses := func() {
 		if extensionHost, _ := rpcExtensionHost(sess()); extensionHost != nil {
 			extensionHost.TerminateProcesses()
 		}
 	}
-	exitRPC := func(code int) {
-		stdoutClosed.Store(true)
-		if code != 128+int(syscall.SIGTERM) {
-			// Upstream flushes stdout before process.exit unless the signal is SIGTERM; the queued tail is that pending output.
+	// exitRPC ends the process once (rpcExit). Upstream flushes stdout before process.exit unless the signal is SIGTERM, and a repeated signal never waits for it (process.exit at once, rpc-mode.ts signalCount > 1); the queued tail is that pending output.
+	// pig additive (D102): a single signal during a shutdown that another trigger started does not own the exit.log line; the exit that ends the process does, and it says so.
+	// pig additive (D232): a connection's exit closes the connection only; the process, its extensions and its exit.log line outlive it, and it flushes its pending records on every exit, SIGTERM included, but never waits on a peer that stopped reading.
+	var termination *rpcTermination
+	exitRPC := newRPCExit(
+		func() { stdoutClosed.Store(true) },
+		func() {
+			if !transport.processOwned {
+				flushConnectionTail(rawStdout)
+				return
+			}
 			rawStdout.Wait(context.Background())
-		}
-		terminateProcesses()
-		// PIG_PROFILE files are written here because os.Exit skips main's deferred stop; unset, this is a no-op.
-		stopProfiles()
-		// Upstream process.exit does not wait for providers or suspended extension callbacks.
-		os.Exit(code)
-	}
-	forceSignal := func(sig os.Signal) {
-		terminateProcesses()
-		dieBySignal(sig)
-	}
-	var forced atomic.Pointer[forcedTermination]
-	defer func() { forced.Load().Stop() }()
+		},
+		func() {
+			if !transport.processOwned {
+				return
+			}
+			terminateProcesses()
+			// Pi rpc-mode.ts:743-745 (31b407dc63, #11889) kills tracked detached shells right before process.exit:
+			// dispose() only cancels a running `bash` command asynchronously, which races os.Exit and leaves the
+			// shell and its descendants running.
+			tools.KillTrackedDetachedChildren()
+			stopGCPolicy()
+			// PIG_PROFILE files are written here because os.Exit skips main's deferred stop; unset, this is a no-op.
+			stopProfiles()
+		},
+		func(code int, forced bool) {
+			if !transport.processOwned {
+				return
+			}
+			switch sig := syscall.Signal(termination.ignored.Load()); {
+			case forced:
+				codingagent.RecordEnding(codingagent.AgentDir(), fmt.Sprintf("received %s again during shutdown (exit %d)", codingagent.SignalName(syscall.Signal(code-128)), code))
+			case sig != 0:
+				codingagent.RecordEnding(codingagent.AgentDir(), fmt.Sprintf("received %s during shutdown, which completed (exit %d)", codingagent.SignalName(sig), code))
+			}
+		},
+		func(code int) {
+			if !transport.processOwned {
+				transport.exit(code)
+				// pig additive (D232): a connection's exit ends its mode, as os.Exit ends the process. A reader that finds the shutdown already started (an extension's ctx.shutdown(), a drained loop) waits on ctx (D234), and the command loop waits on it too, so without this the session would never be released, its extension processes would stay, and the server's signal would wait for it forever.
+				cancel()
+				return
+			}
+			// pig additive (D102): a claimed exit.log line is flushed first, and an emergency exit in flight ends the process with its 129.
+			codingagent.BeforeExit()
+			// Upstream process.exit does not wait for providers or suspended extension callbacks.
+			transport.exit(code)
+		},
+	)
 	var shutdown *rpcShutdown
 	shutdownInvoked := make(chan struct{})
+	// inputEnded closes when stdin ended: no response to a dialog can arrive after that.
+	inputEnded := make(chan struct{})
 	// A termination signal holds the run from the moment it arrives, before anything is killed: Pi's handler kills
 	// tracked children and awaits the disposal on its one event loop (rpc-mode.ts:366-376,726-744), so a run in flight
 	// goes on only once a session_shutdown handler awaits a timer or I/O, or after the Session is disposed.
 	var holdMu sync.Mutex
 	releaseHold := func() {}
-	setTerminationPrelude(func() {
+	prelude := func() {
 		release := sess().HoldAgentEvents()
 		holdMu.Lock()
 		releaseHold = release
 		holdMu.Unlock()
-	})
-	defer setTerminationPrelude(nil)
+	}
+	if transport.processOwned {
+		setTerminationPrelude(prelude)
+		defer setTerminationPrelude(nil)
+	}
 	release := func() {
 		holdMu.Lock()
 		fn := releaseHold
@@ -455,8 +532,11 @@ func serveRPCMode(ctx context.Context, rt *coding.Runtime, options rpcModeOption
 	}
 	//portlint:allow ctxmapping Pi's shutdown awaits runtimeHost.dispose() with no signal (rpc-mode.ts:726-744), and it runs after the mode's ctx ends, so it cannot derive from it
 	shutdownContext := handleryield.With(invocation.WithAcknowledgment(context.Background(), func() { close(shutdownInvoked) }), release)
+	// bound closes when the first bind has filled the extension runner (just before session_start dispatches), or the mode returns before that: the dispose waits for it (rpcShutdown.bound).
+	bound := make(chan struct{})
+	var boundOnce sync.Once
+	markBound := func() { boundOnce.Do(func() { close(bound) }) }
 	shutdown = newRPCShutdown(
-		func() { forced.Store(watchForcedTermination(shutdown.forceDie)) },
 		func() {
 			// Upstream writes each Session event when it is published, so the
 			// events already published reach stdout before it unsubscribes.
@@ -466,13 +546,42 @@ func serveRPCMode(ctx context.Context, rt *coding.Runtime, options rpcModeOption
 			host.detached.Store(true)
 		},
 		func() {
-			if extensionHost, _ := rpcExtensionHost(sess()); extensionHost != nil {
+			// pig additive (D232): a connection's session retires its own extension Host through the normal release; only a process about to exit holds its retirements for TerminateProcesses.
+			if extensionHost, _ := rpcExtensionHost(sess()); extensionHost != nil && transport.processOwned {
 				extensionHost.HoldRetirements()
+			}
+			// Pi's dispose awaits session.abort() before session_shutdown (agent-session-runtime.ts:409-417, Pi main 7a53c310a, #9126): agent.abort() runs synchronously, before the event loop turns, and the interrupted run settles while the Session is still connected. So the abort flag is set while a signal's hold is still in place (the killed tool's turn ends as aborted and starts no next request), then the hold ends and the run goes on to its end.
+			sess().RequestAbort()
+			release()
+			// A run that waits on a dialog stdin can no longer answer never settles, so Pi's await never returns, nothing keeps its event loop alive and the process exits without session_shutdown.
+			//portlint:allow ctxbackground Pi's dispose awaits session.abort() with no signal (agent-session-runtime.ts:409-417); the wait ends only when the process can make no progress
+			abortCtx, stopAbort := context.WithCancel(context.Background())
+			abandoned := make(chan struct{})
+			go func() {
+				defer close(abandoned)
+				select {
+				case <-inputEnded:
+				case <-abortCtx.Done():
+					return
+				}
+				select {
+				case <-rpcUI.PendingRequest():
+					stopAbort()
+				case <-abortCtx.Done():
+				}
+			}()
+			err := sess().WaitForIdle(abortCtx)
+			stopAbort()
+			<-abandoned
+			if err != nil {
+				return
 			}
 			rt.EmitQuitShutdownContext(shutdownContext)
 			invocation.Acknowledge(shutdownContext)
 			sess().Dispose()
 			release()
+			// Pi's runtimeHost.dispose() waits for credential writes in progress, so a started OAuth refresh is saved before the process exits. A repeated signal exits at once (repeatedSignal), so the wait is interruptible.
+			_ = rt.SettleCredentialWrites(shutdownContext)
 		},
 		func() {
 			select {
@@ -509,9 +618,12 @@ func serveRPCMode(ctx context.Context, rt *coding.Runtime, options rpcModeOption
 			}()
 			_ = sess().WaitForIdle(settleCtx)
 		},
-		exitRPC,
-		forceSignal,
+		// pig additive (D232): a connection flushes its records on every exit, SIGTERM included (exitRPC's wait is bounded for it).
+		func(code int) { exitRPC.run(code, !transport.processOwned || code != 128+int(syscall.SIGTERM), false) },
 	)
+	shutdown.bound = bound
+	host.bound = markBound
+	shutdown.abort = func(code int) { exitRPC.run(code, false, true) }
 	host.drain = shutdown.drained
 	// pig additive (D19): the host waits in-process for the commands Pi answers before it reads stdin's end, because their runtimes are other processes whose frames race the shutdown's own writes.
 	shutdown.settle = func() bool {
@@ -528,37 +640,85 @@ func serveRPCMode(ctx context.Context, rt *coding.Runtime, options rpcModeOption
 		return ctx.Err() == nil
 	}
 	defer shutdown.finish()
-	// checkRequestedShutdown is rpc-mode.ts checkShutdownRequested. It runs on
-	// the command loop and the event forwarder, so shutdown runs apart from
-	// them.
+	// checkShutdownRequested is rpc-mode.ts checkShutdownRequested. The gate runs it as a macrotask of the stdin executor, so the command that is running answers first; shutdown itself runs apart from the executor.
 	var shutdownTasks sync.WaitGroup
 	defer shutdownTasks.Wait()
-	scheduleRequestedShutdown := func() bool {
-		if !shutdownRequested.Load() {
-			return false
+	// Registered after the Wait: it runs before it and before finish, on every return and on a panic, so a mode that ends before its first bind does not leave a parked shutdown task waiting.
+	defer markBound()
+	shutdownGate.bind(
+		func(fn func()) { shutdownTasks.Go(fn) },
+		responses.Macrotask,
+		func() bool { return sess().IsIdle() },
+		func() bool {
+			select {
+			case <-shutdown.Started():
+				return true
+			default:
+				return false
+			}
+		},
+		func() {
+			shutdownTasks.Go(shutdown.requested)
+			// The next stdin batch begins after the extensions' session_shutdown handlers were invoked, as Pi's shutdown() reaches them synchronously.
+			select {
+			case <-shutdownInvoked:
+			case <-ctx.Done():
+			}
+		},
+	)
+	defer shutdownGate.unbind()
+	host.afterSettled = shutdownGate.Check
+	// Main's handler takes the first signal; the watcher takes the repeated ones.
+	// pig additive (D232): the process-wide signal state belongs to the process transport; a connection's repeated signal is the server's (runRPCListen).
+	if transport.processOwned {
+		repeated := watchRepeatedTermination(shutdown.repeatedSignal)
+		defer repeated.Stop()
+		// The hook is registered before the record, and cleared after it: while a signal can claim the shutdown at record time, a hook exists to run it, and finish runs one that a signal claimed and no hook got to (D234).
+		termination = &rpcTermination{
+			shutdown: shutdown, exit: exitRPC, release: release, done: ctx.Done(),
+			received:     func() syscall.Signal { return syscall.Signal(receivedTerminationSignal.Load()) },
+			recordEnding: func(reason string) { codingagent.RecordEnding(codingagent.AgentDir(), reason) },
 		}
-		shutdownTasks.Go(shutdown.requested)
-		return true
+		setTerminationShutdownHook(termination.hook)
+		defer setTerminationShutdownHook(nil)
+		setTerminationRecord(termination.record)
+		defer setTerminationRecord(nil)
+	} else if transport.register != nil {
+		// pig additive (D232): a connection hands its controls to the server's signal fan-out instead of the process hooks. As rpcTermination.hook does, a signal that finds the shutdown already started (D234) does not interrupt it: it releases the hold the prelude took on the Session's agent events and waits for the mode's end, so the server does not go on to cancel the context that owns the extension processes under a running dispose.
+		defer transport.register(rpcSessionControls{prelude: prelude, shutdown: func(sig syscall.Signal) {
+			if shutdown.signal(sig) {
+				return
+			}
+			release()
+			<-ctx.Done()
+		}})()
 	}
-	checkRequestedShutdown := func() {
-		if scheduleRequestedShutdown() {
-			<-shutdownInvoked
-		}
-	}
-	host.afterSettled = func() { scheduleRequestedShutdown() }
-	host.commandDone = checkRequestedShutdown
-	setTerminationShutdownHook(func() { shutdown.signal(syscall.Signal(receivedTerminationSignal.Load())) })
-	defer setTerminationShutdownHook(nil)
 
 	rt.SetRebindSession(func(ctx context.Context, session *coding.Session) error {
-		return host.bind(ctx, session, session.StartEvent(), false)
+		if err := host.bind(ctx, session, session.StartEvent(), false); err != nil {
+			return err
+		}
+		// rpc-mode.ts setRebindSession: stderr, never stdout: stdout carries the RPC protocol (c47ad0432bb8).
+		codingagent.WriteDiagnosticsToStderr(rt.TakeUnreportedDiagnostics())
+		return nil
 	})
 	// rpc-mode.ts:341-343: ctx.reload() runs session.reload() and then rebinds the Session's extensions.
 	rt.SetReload(func(ctx context.Context, session *coding.Session) error {
+		// Pi's loop reads no stdin chunk from the reload's first await to the continuation of the command that awaited it (rpcSettleGate): the hold ends once that command's handler has gone on from the reload to its response or its next await.
+		release := host.settle.holdReload()
+		defer extension.AfterCallerSettles(ctx, release)
+		// The handler awaits the reload from here. Pi dispatches every line of an input chunk before any await resumes (rpc-mode.ts:832-834), so the rest of the batch that carried the command runs first, on the extensions the reload replaces.
+		invocation.Acknowledge(ctx)
+		select {
+		case <-responses.Idle():
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 		previous := session.ExtensionRunner()
 		if err := session.Reload(ctx); err != nil {
-			// The old runner went stale after session_shutdown; its extension processes reject later calls with its message too.
-			if extensionHost := session.ExtensionHost(); extensionHost != nil && previous != nil && session.ExtensionRunner() == previous {
+			// A reload that failed after session_shutdown left the old runner stale; its extension processes reject later calls with its message too.
+			// a reload refused while the session runs or compacts (Pi c3b938e3e) touched nothing, so the running tool's context stays live.
+			if extensionHost := session.ExtensionHost(); extensionHost != nil && previous != nil && previous.IsStale() && session.ExtensionRunner() == previous {
 				extensionHost.Invalidate(previous.StaleMessage())
 			}
 			return err
@@ -566,8 +726,10 @@ func serveRPCMode(ctx context.Context, rt *coding.Runtime, options rpcModeOption
 		return host.bind(ctx, session, extension.SessionStartEvent{Type: codingagent.EventSessionStart, Reason: "reload"}, true)
 	})
 	first := rt.Session()
-	if err := host.bind(ctx, first, first.StartEvent(), false); err != nil {
-		fmt.Fprintf(os.Stderr, "pig --rpc: %v\n", err)
+	bindErr := host.bind(ctx, first, first.StartEvent(), false)
+	markBound()
+	if bindErr != nil {
+		fmt.Fprintf(os.Stderr, "pig --rpc: %v\n", bindErr)
 		return 1
 	}
 
@@ -587,8 +749,11 @@ func serveRPCMode(ctx context.Context, rt *coding.Runtime, options rpcModeOption
 	handleCycleModel := func(id rpcRequestID, currentSession *coding.Session, turn *rpcResponseTurn) {
 		// Pi's `await session.cycleModel()` resumes in microtasks once the model_select listeners returned, so the deferred UI calls of those listeners follow the response (rpcBackgroundGate).
 		release := host.background.hold()
+		releasePostAck := host.beginReplyGate("thinking_level_select")
 		// build runs in the continuation, where Pi samples the response's state (the thinking level) after its await.
-		answer := func(build func() any) { turn.Microtask(func() { writeRPC(build()); release() }) }
+		answer := func(build func() any) {
+			turn.Microtask(func() { turn.completeWith(build(), releasePostAck); release() })
+		}
 		result, complete, err := currentSession.BeginModelCycle(ctx, "forward")
 		if err != nil {
 			answer(func() any { return rpcError(id, "cycle_model", err.Error()) })
@@ -612,6 +777,7 @@ func serveRPCMode(ctx context.Context, rt *coding.Runtime, options rpcModeOption
 		if complete == nil {
 			publish()
 		} else {
+			releasePostAck()
 			goCommand(turn, func() { complete(); publish() })
 		}
 	}
@@ -677,8 +843,8 @@ func serveRPCMode(ctx context.Context, rt *coding.Runtime, options rpcModeOption
 		return nil
 	})
 	replacementCtx := context.WithValue(ctx, rpcCommandReplacement{}, true)
-	// awaitReplacement is upstream `await runtime.newSession()` and its siblings (rpc-mode.ts:808-810 dispatches every line at once): the replacement starts after the input batch that requested it, so a later command of that batch answers first from the old Session, and the response is written when the replacement and its second rebind finish.
-	// pig divergence (D146): Pi exits at stdin end while a replacement still awaits createRuntime and never answers it. Stdin end here waits for each replacement and writes its response.
+	// awaitReplacement is upstream `await runtime.newSession()` and its siblings (rpc-mode.ts:833 dispatches every line at once): the replacement starts after the input batch that requested it, so a later command of that batch answers first from the old Session, and the response is written when the replacement and its one rebind (the runtime's callback) finish.
+	// pig divergence (D146): Pi exits at stdin end (rpc-mode.ts:826-828, :744-755) while a replacement still awaits createRuntime and never answers it. Stdin end here waits for each replacement and writes its response.
 	var replacementWG sync.WaitGroup
 	var replacementMu sync.Mutex
 	var startedReplacements []*rpcPendingReplacement
@@ -701,7 +867,7 @@ func serveRPCMode(ctx context.Context, rt *coding.Runtime, options rpcModeOption
 			}
 		}
 	}
-	awaitReplacement := func(admission *rpcAdmission, turn *rpcResponseTurn, id rpcRequestID, command string, precheck func() error, replace func(context.Context) (any, bool, error)) {
+	awaitReplacement := func(admission *rpcAdmission, turn *rpcResponseTurn, id rpcRequestID, command string, precheck func() error, replace func(context.Context) (any, error)) {
 		pending := &rpcPendingReplacement{release: make(chan struct{}), settled: make(chan struct{}), prechecked: make(chan struct{})}
 		replacementMu.Lock()
 		startedReplacements = slices.DeleteFunc(startedReplacements, func(earlier *rpcPendingReplacement) bool {
@@ -776,17 +942,15 @@ func serveRPCMode(ctx context.Context, rt *coding.Runtime, options rpcModeOption
 			}
 			markPrechecked.Do(func() { close(pending.prechecked) })
 			awaitPrechecks()
+			// pig divergence (D146): Pi starts a second replacement while the first is unapplied (rpc-mode.ts:833, agent-session-runtime.ts:226-259) and so shuts a Session down twice or under its running session_start handler. A replacement starts here after the previous one applied.
 			select {
 			case <-previous:
 			case <-ctx.Done():
 				return nil, ctx.Err()
 			}
-			data, cancelled, err := replace(withRPCReplacementHold(replacementCtx, hold))
+			data, err := replace(withRPCReplacementHold(replacementCtx, hold))
 			if err != nil {
 				awaitHeadCompactionStarts()
-			}
-			if err == nil && !cancelled {
-				err = host.rebindAgain(ctx)
 			}
 			return data, err
 		})
@@ -837,12 +1001,14 @@ func serveRPCMode(ctx context.Context, rt *coding.Runtime, options rpcModeOption
 	// ── Command loop ───────────────────────────────────────────────────────
 
 	inputLines := make(chan [][]byte, 64)
+	// Input is attached: a ctx.shutdown() requested during startup is checked now.
+	shutdownGate.InputReady()
 	inputDone := make(chan error, 1)
 	// loopIdle is closed when the command loop has dispatched every line read
 	// before stdin ended.
 	loopIdle := make(chan struct{})
 	go func() {
-		err := rpcclient.ReadJSONLBatches(os.Stdin, func(lines [][]byte) bool {
+		err := rpcclient.ReadJSONLBatches(transport.in, func(lines [][]byte) bool {
 			select {
 			case inputLines <- lines:
 				return true
@@ -851,6 +1017,7 @@ func serveRPCMode(ctx context.Context, rt *coding.Runtime, options rpcModeOption
 			}
 		})
 		close(inputLines)
+		close(inputEnded)
 		if extensionHost, _ := rpcExtensionHost(sess()); extensionHost != nil {
 			extensionHost.EndInput()
 		}
@@ -876,24 +1043,21 @@ func serveRPCMode(ctx context.Context, rt *coding.Runtime, options rpcModeOption
 		case <-shutdown.Started():
 		case <-ctx.Done():
 		}
-		if ctx.Err() == nil {
-			shutdown.inputEnd()
+		if ctx.Err() == nil && !shutdown.inputEnd() {
+			// a shutdown that another trigger started goes on and ends the process; returning would end it under the dispose. A drained event loop (host.drain) still ends it.
+			<-ctx.Done()
+			inputDone <- nil
+			return
 		}
 		inputDone <- err
 	}()
 
 	var inputBatch [][]byte
-	commandChecked := true
 commandLoop:
 	for {
 		if len(inputBatch) == 0 && inputTurn != nil {
 			inputTurn.End()
 			inputTurn = nil
-		}
-		// Upstream checks for ctx.shutdown() once after each handled command.
-		if !commandChecked {
-			checkRequestedShutdown()
-			commandChecked = true
 		}
 		if ctx.Err() != nil {
 			break commandLoop
@@ -932,11 +1096,22 @@ commandLoop:
 		}
 
 		if env.Type == "extension_ui_response" {
-			rpcUI.HandleResponse(env.Raw)
+			deliverRPCDialogAnswer(turn, host.settle.reloading(), func() { rpcUI.HandleResponse(env.Raw) })
+			continue
+		}
+		// pig additive (D614): the seven plugin UI carrier commands. Every other type, a near miss of these names included, takes Pi's path below.
+		if viewcarrier.Handles(string(env.Type)) {
+			views.Handle(env.ID, string(env.Type), env.Raw, func(response any, written func()) {
+				turn.Microtask(func() {
+					writeImmediate(response)
+					if written != nil {
+						written()
+					}
+				})
+			})
 			continue
 		}
 
-		commandChecked = false
 		var adaptMessage string
 		var adaptFailed bool
 		if env, adaptMessage, adaptFailed = rpcJSAdapt(env); adaptFailed {
@@ -955,7 +1130,6 @@ commandLoop:
 				finishReplacements()
 				admission = host.admission.Load()
 				admission.command(env.ID, name, args)
-				commandChecked = true
 				continue
 			}
 			admission.prompt(env.ID, cmd)
@@ -1000,9 +1174,9 @@ commandLoop:
 			if cmd.ParentSession != "" {
 				options = &extension.NewSessionOptions{ParentSession: cmd.ParentSession}
 			}
-			awaitReplacement(admission, turn, env.ID, "new_session", nil, func(ctx context.Context) (any, bool, error) {
+			awaitReplacement(admission, turn, env.ID, "new_session", nil, func(ctx context.Context) (any, error) {
 				result, err := rt.NewSession(ctx, options)
-				return RPCCancelledResult{Cancelled: result.Cancelled}, result.Cancelled, err
+				return RPCCancelledResult{Cancelled: result.Cancelled}, err
 			})
 
 		// ── get_extensions ─────────────────────────────────────────────
@@ -1043,7 +1217,7 @@ commandLoop:
 				writeRPC(rpcError(env.ID, "set_model", err.Error()))
 				continue
 			}
-			models := rpcAvailableModels(services(), sess().Model())
+			models := services().ModelRuntime().GetAvailableSnapshot()
 			var newModel *ai.Model
 			for _, candidate := range models {
 				if candidate.ProviderMeta.ProviderID == cmd.Provider && candidate.ID == cmd.ModelID {
@@ -1075,18 +1249,19 @@ commandLoop:
 					close(applied)
 					return
 				}
+				releasePostAck := host.beginReplyGate("thinking_level_select")
 				complete, err := currentSession.BeginModelChange(ctx, newModel, extension.ModelSelectSourceUser)
 				if err == nil {
 					err = currentSession.FlushEvents(ctx)
 				}
 				if err != nil {
-					writeRPC(rpcError(commandID, "set_model", err.Error()))
+					turn.completeWith(rpcError(commandID, "set_model", err.Error()), releasePostAck)
 					release()
 					close(applied)
 					return
 				}
 				publish := func() {
-					writeRPC(rpcSuccess(commandID, "set_model", rpcModelValue(newModel)))
+					turn.completeWith(rpcSuccess(commandID, "set_model", rpcModelValue(newModel)), releasePostAck)
 					release()
 				}
 				if complete == nil {
@@ -1094,6 +1269,7 @@ commandLoop:
 					close(applied)
 					return
 				}
+				releasePostAck()
 				goCommand(turn, func() { complete(); close(applied); turn.Microtask(publish) })
 			})
 
@@ -1113,6 +1289,7 @@ commandLoop:
 			batchDispatched := turn.Idle()
 			// Pi's compact() awaits abort() before it creates its abort controller, so a compact of the same batch aborts nothing of an earlier one. Compactions chain: each starts after the previous one settled.
 			commandWG.Add(1)
+			shutdownGate.Begin()
 			previous := compactResolved
 			compactCtx, cancelCompact := context.WithCancel(ctx)
 			started := make(chan struct{})
@@ -1167,6 +1344,7 @@ commandLoop:
 				return rpcCompactionResult(result), nil
 			})
 			compacted.then(func(data any, err error) {
+				defer shutdownGate.End()
 				defer commandWG.Done()
 				if err != nil {
 					writeRPC(rpcError(commandID, "compact", err.Error()))
@@ -1187,7 +1365,7 @@ commandLoop:
 
 		// ── get_available_models ─────────────────────────────────────────
 		case RPCCommandGetAvailableModels:
-			models := rpcAvailableModels(services(), sess().Model())
+			models := services().ModelRuntime().GetAvailableSnapshot()
 			writeRPC(rpcSuccess(env.ID, "get_available_models", map[string]any{
 				"models": rpcModelList(models),
 			}))
@@ -1199,15 +1377,16 @@ commandLoop:
 				writeRPC(rpcError(env.ID, "set_thinking_level", err.Error()))
 				continue
 			}
+			releasePostAck := host.beginReplyGate("thinking_level_select")
 			if err := sess().SetThinkingLevel(ai.ModelThinkingLevel(cmd.Level)); err != nil {
-				writeRPC(rpcError(env.ID, "set_thinking_level", err.Error()))
+				turn.completeWith(rpcError(env.ID, "set_thinking_level", err.Error()), releasePostAck)
 				continue
 			}
 			if err := sess().FlushEvents(ctx); err != nil {
-				writeRPC(rpcError(env.ID, "set_thinking_level", err.Error()))
+				turn.completeWith(rpcError(env.ID, "set_thinking_level", err.Error()), releasePostAck)
 				continue
 			}
-			writeRPC(rpcSuccess(env.ID, "set_thinking_level", nil))
+			turn.completeWith(rpcSuccess(env.ID, "set_thinking_level", nil), releasePostAck)
 
 		// ── cycle_thinking_level ─────────────────────────────────────────────
 		case RPCCommandCycleThinkingLevel:
@@ -1219,17 +1398,18 @@ commandLoop:
 			current := sess().ThinkingLevel()
 			currentIndex := max(slices.Index(levels, current), 0)
 			nextLevel := levels[(currentIndex+1)%len(levels)]
+			releasePostAck := host.beginReplyGate("thinking_level_select")
 			if err := sess().SetThinkingLevel(nextLevel); err != nil {
-				writeRPC(rpcError(env.ID, "cycle_thinking_level", err.Error()))
+				turn.completeWith(rpcError(env.ID, "cycle_thinking_level", err.Error()), releasePostAck)
 				continue
 			}
 			if err := sess().FlushEvents(ctx); err != nil {
-				writeRPC(rpcError(env.ID, "cycle_thinking_level", err.Error()))
+				turn.completeWith(rpcError(env.ID, "cycle_thinking_level", err.Error()), releasePostAck)
 				continue
 			}
-			writeRPC(rpcSuccess(env.ID, "cycle_thinking_level", map[string]string{
+			turn.completeWith(rpcSuccess(env.ID, "cycle_thinking_level", map[string]string{
 				"level": string(nextLevel),
-			}))
+			}), releasePostAck)
 
 		case RPCCommandGetAvailableThinkingLevels:
 			levels := sess().AvailableThinkingLevels()
@@ -1276,7 +1456,9 @@ commandLoop:
 			}
 			// Run bash in a goroutine (may block for a long time).
 			bashWG.Add(1)
+			shutdownGate.Begin()
 			go func(id rpcRequestID, command string, excludeFromContext *bool) {
+				defer shutdownGate.End()
 				defer bashWG.Done()
 				// Upstream rpc-mode awaits emitUserBash first: a result override is
 				// recorded and returned without running the command, and a failed
@@ -1305,11 +1487,12 @@ commandLoop:
 					return
 				}
 				turn.complete(rpcSuccess(id, "bash", RPCBashResult{
-					Output:         result.Output,
-					ExitCode:       result.ExitCode,
-					Cancelled:      result.Cancelled,
-					Truncated:      result.Truncated,
-					FullOutputPath: result.FullOutputPath,
+					Output:          result.Output,
+					ExitCode:        result.ExitCode,
+					Cancelled:       result.Cancelled,
+					Truncated:       result.Truncated,
+					FullOutputPath:  result.FullOutputPath,
+					FullOutputError: result.FullOutputError,
 				}))
 			}(env.ID, cmd.Command, cmd.ExcludeFromContext)
 
@@ -1330,11 +1513,12 @@ commandLoop:
 				writeRPC(rpcError(env.ID, "set_session_name", "Session name cannot be empty"))
 				continue
 			}
+			releasePostAck := host.beginReplyGate("session_info_changed")
 			if err := sess().SetSessionName(name); err != nil {
-				writeRPC(rpcError(env.ID, "set_session_name", err.Error()))
+				turn.completeWith(rpcError(env.ID, "set_session_name", err.Error()), releasePostAck)
 				continue
 			}
-			writeRPC(rpcSuccess(env.ID, "set_session_name", nil))
+			turn.completeWith(rpcSuccess(env.ID, "set_session_name", nil), releasePostAck)
 
 		// ── get_session_stats ────────────────────────────────────────────────
 		case RPCCommandGetSessionStats:
@@ -1369,9 +1553,9 @@ commandLoop:
 				writeRPC(rpcError(env.ID, "switch_session", "EISDIR: illegal operation on a directory, read"))
 				continue
 			}
-			awaitReplacement(admission, turn, env.ID, "switch_session", func() error { return rt.ValidateSwitchSession(cmd.SessionPath) }, func(ctx context.Context) (any, bool, error) {
+			awaitReplacement(admission, turn, env.ID, "switch_session", func() error { return rt.ValidateSwitchSession(cmd.SessionPath) }, func(ctx context.Context) (any, error) {
 				result, err := rt.SwitchSession(ctx, cmd.SessionPath)
-				return RPCCancelledResult{Cancelled: result.Cancelled}, result.Cancelled, err
+				return RPCCancelledResult{Cancelled: result.Cancelled}, err
 			})
 
 		case RPCCommandFork:
@@ -1385,13 +1569,13 @@ commandLoop:
 				continue
 			}
 			currentSession := sess()
-			awaitReplacement(admission, turn, env.ID, "fork", func() error { return currentSession.ValidateFork(cmd.EntryID, "before") }, func(ctx context.Context) (any, bool, error) {
+			awaitReplacement(admission, turn, env.ID, "fork", func() error { return currentSession.ValidateFork(cmd.EntryID, "before") }, func(ctx context.Context) (any, error) {
 				result, err := rt.Fork(coding.WithForkSession(ctx, currentSession), cmd.EntryID, nil)
 				text := ""
 				if result.SelectedText != nil {
 					text = *result.SelectedText
 				}
-				return RPCForkResult{Text: text, Cancelled: result.Cancelled}, result.Cancelled, err
+				return RPCForkResult{Text: text, Cancelled: result.Cancelled}, err
 			})
 
 		case RPCCommandClone:
@@ -1401,9 +1585,9 @@ commandLoop:
 				continue
 			}
 			currentSession := sess()
-			awaitReplacement(admission, turn, env.ID, "clone", func() error { return currentSession.ValidateFork(*leaf, "at") }, func(ctx context.Context) (any, bool, error) {
+			awaitReplacement(admission, turn, env.ID, "clone", func() error { return currentSession.ValidateFork(*leaf, "at") }, func(ctx context.Context) (any, error) {
 				result, err := rt.Fork(coding.WithForkSession(ctx, currentSession), *leaf, &extension.ForkOptions{Position: "at"})
-				return RPCCancelledResult{Cancelled: result.Cancelled}, result.Cancelled, err
+				return RPCCancelledResult{Cancelled: result.Cancelled}, err
 			})
 
 		// ── get_messages ────────────────────────────────────────────────────────
@@ -1478,6 +1662,7 @@ commandLoop:
 				continue
 			}
 			if err := sess().SetSteeringMode(agent.QueueMode(cmd.Mode)); err != nil {
+				// pig divergence (D633): a failed save of the mode answers an error; Pi answers success (rpc-mode.ts:540-548).
 				writeRPC(rpcError(env.ID, "set_steering_mode", err.Error()))
 				continue
 			}
@@ -1490,6 +1675,7 @@ commandLoop:
 				continue
 			}
 			if err := sess().SetFollowUpMode(agent.QueueMode(cmd.Mode)); err != nil {
+				// pig divergence (D633): a failed save of the mode answers an error; Pi answers success (rpc-mode.ts:540-548).
 				writeRPC(rpcError(env.ID, "set_follow_up_mode", err.Error()))
 				continue
 			}
@@ -1525,6 +1711,8 @@ commandLoop:
 	// is in commandWG, so waiting first would deadlock on EOF.
 	cancel()
 	rpcUI.Close()
+	// The connection ended: its attachment ends with it, and an intent in flight settles stale.
+	views.Close()
 	host.tasks.CloseAndWait()
 	responses.Begin()
 	responses.End()
@@ -1561,23 +1749,6 @@ type rpcSessionTreeNode struct {
 	Children       []rpcSessionTreeNode `json:"children"`
 	Label          string               `json:"label,omitempty"`
 	LabelTimestamp string               `json:"labelTimestamp,omitempty"`
-}
-
-// rpcAvailableModels is the model runtime's availability snapshot, which is what Pi's get_available_models, set_model and cycle_model read (rpc-mode.ts:473,490-493; agent-session.ts getAvailableSnapshot). Only the PIG_TEST_FAUX provider, which has no catalog entry, joins it. With nothing available Pi answers [].
-// Ports packages/coding-agent/src/modes/rpc/rpc-mode.ts:get_available_models.
-func rpcAvailableModels(services *coding.AgentSessionServices, current *ai.Model) []*ai.Model {
-	models := services.ModelRuntime().GetAvailableSnapshot()
-	if current == nil || current.ID == "" || os.Getenv("PIG_TEST_FAUX") != "1" {
-		return models
-	}
-	provider := current.ProviderMeta.ProviderID
-	if provider == "" && current.Provider != nil {
-		provider = current.Provider.ID()
-	}
-	if provider != "test-faux" || slices.ContainsFunc(models, func(model *ai.Model) bool { return model.ProviderMeta.ProviderID == provider && model.ID == current.ID }) {
-		return models
-	}
-	return append(models, current)
 }
 
 func rpcModelList(models []*ai.Model) []*RPCModel {

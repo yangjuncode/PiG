@@ -79,7 +79,7 @@ func rpcAgentEvent(event agent.AgentEvent) ([]any, error) {
 		return []any{rpcObject{{"type", "compaction_start"}, {"reason", event.Reason}}}, nil
 	case agent.CompactionEndEvent:
 		out := rpcObject{{"type", "compaction_end"}, {"reason", event.Reason}}
-		if event.Summary != "" {
+		if event.HasResult {
 			result := rpcObject{{"summary", event.Summary}, {"firstKeptEntryId", event.FirstKeptEntryID}, {"tokensBefore", event.TokensBefore}, {"estimatedTokensAfter", event.EstimatedTokensAfter}}
 			if event.Usage != nil {
 				result = append(result, rpcField{"usage", rpcUsage(event.Usage)})
@@ -145,7 +145,11 @@ func rpcAgentEvent(event agent.AgentEvent) ([]any, error) {
 	case agent.EntryAppendedEvent:
 		return []any{rpcSessionEntryAppendedEvent{Type: "entry_appended", Entry: event.Entry}}, nil
 	case agent.ToolExecutionStartEvent:
-		return []any{rpcObject{{"type", "tool_execution_start"}, {"toolCallId", event.ToolCallID}, {"toolName", event.ToolName}, {"args", json.RawMessage(event.Args)}}}, nil
+		obj := rpcObject{{"type", "tool_execution_start"}, {"toolCallId", event.ToolCallID}, {"toolName", event.ToolName}, {"args", json.RawMessage(event.Args)}}
+		if event.Intent != "" {
+			obj = append(obj, rpcField{"intent", event.Intent})
+		}
+		return []any{obj}, nil
 	case agent.ToolExecutionUpdateEvent:
 		// The partial result is the object the tool passed to onUpdate (agent-loop.ts:778-786): shell startup has no content blocks and no details (bash.ts:321-323), output snapshots a text block and details (bash.ts:270-276), codemode no blocks and details (codemode/execute.ts:235).
 		partial, err := rpcToolResult(event.PartialResult)
@@ -473,9 +477,8 @@ func rpcAssistantContent(blocks []ai.AssistantContentBlock) ([]any, error) {
 	return out, nil
 }
 
-// rpcBlockScratch is what a streamed text or thinking block carries beyond its stable fields: the provider event index while its content block is open, and a thinking signature that is present but empty.
+// rpcBlockScratch is what a streamed text or thinking block carries beyond its stable fields: a thinking signature that is present but empty.
 type rpcBlockScratch struct {
-	index          *int
 	emptySignature bool
 }
 
@@ -486,25 +489,21 @@ func rpcStreamingBlockScratch(block ai.AssistantContentBlock) (rpcBlockScratch, 
 		return rpcBlockScratch{}, err
 	}
 	var fields struct {
-		Index     *int    `json:"index"`
 		Signature *string `json:"thinkingSignature"`
 	}
 	if err := json.Unmarshal(encoded, &fields); err != nil {
 		return rpcBlockScratch{}, err
 	}
-	return rpcBlockScratch{index: fields.Index, emptySignature: fields.Signature != nil && *fields.Signature == ""}, nil
+	return rpcBlockScratch{emptySignature: fields.Signature != nil && *fields.Signature == ""}, nil
 }
 
-// apply adds the scratch fields in Pi's property order: signature after the thinking text, index last.
+// apply adds the empty thinking signature after the thinking text, where Pi's property order has it.
 func (scratch rpcBlockScratch) apply(object rpcObject) rpcObject {
 	if scratch.emptySignature {
 		fields := make(rpcObject, 0, len(object)+2)
 		fields = append(fields, object[:2]...)
 		fields = append(fields, rpcField{"thinkingSignature", ""})
 		object = append(fields, object[2:]...)
-	}
-	if scratch.index != nil {
-		object = append(object, rpcField{"index", *scratch.index})
 	}
 	return object
 }
@@ -524,7 +523,7 @@ func rpcToolResultContent(blocks []ai.ToolResultMessageContent) ([]any, error) {
 func rpcContentBlock(block ai.ContentBlock) (any, error) {
 	switch block := block.(type) {
 	case ai.TextContent, ai.ToolCall, ai.ThinkingContent:
-		// These blocks own the provider's optional streaming scratch fields (`index`, `partialJson`, ...), the presence of an empty thinking signature, and their JSON order.
+		// These blocks own the presence of an empty thinking signature and their JSON order.
 		return block, nil
 	case ai.ImageContent:
 		return rpcObject{{"type", "image"}, {"data", block.Data}, {"mimeType", block.MimeType}}, nil

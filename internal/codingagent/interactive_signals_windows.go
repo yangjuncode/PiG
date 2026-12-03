@@ -3,6 +3,8 @@
 // 中文导读：交互模式信号处理。
 package codingagent
 
+// Ports packages/coding-agent/src/modes/interactive/interactive-mode.ts (handleCtrlZ; the resize handler is the pig terminal wiring of the same lifecycle).
+
 import (
 	"context"
 	"os"
@@ -43,6 +45,9 @@ func (m *InteractiveMode) installResizeHandler(ctx context.Context) func() {
 	}()
 	return func() {}
 }
+
+// installContinueHandler does nothing on Windows: there is no SIGCONT.
+func (m *InteractiveMode) installContinueHandler(context.Context) func() { return func() {} }
 
 // handleSuspend shows a status message on Windows: suspend-to-background needs
 // SIGTSTP job control, which Windows lacks. Mirrors upstream handleCtrlZ's

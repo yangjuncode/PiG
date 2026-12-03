@@ -56,10 +56,18 @@ type Boundary struct {
 	HasHead bool
 }
 
-// Result is the selected user items in ID order, and whether a head "self" write (a reset) was placed.
+// Result is the selected user items in ID order, the first entry the boundary placed, a write's or a user item's (a run it starts begins
+// there, LiveRun.first; HasFirst: whether it placed one), and whether a head "self" write (a reset) was placed.
 type Result struct {
-	Users []session.ID
-	Reset bool
+	Users    []session.ID
+	First    session.ID
+	HasFirst bool
+	Reset    bool
+}
+
+// Start is what startRun takes for the run the boundary's users start.
+func (r Result) Start() RunStart {
+	return RunStart{Inputs: r.Users, First: r.First, HasFirst: r.HasFirst}
 }
 
 // Prepare is prepareBoundary: table reads must precede the commit's first table write, so callers prepare the boundary at
@@ -95,6 +103,20 @@ func itemMode(item *delta.Obj) string {
 
 func queued(inbox *delta.Obj) *delta.Arr { return inbox.Arr("items") }
 
+// pickQueued is the indexes of the queued items of mode, all of them in queueMode "all", else the first.
+func pickQueued(items *delta.Arr, mode, queueMode string) []int {
+	var indexes []int
+	for i := range items.Len() {
+		if itemMode(items.Obj(i)) == mode {
+			indexes = append(indexes, i)
+		}
+	}
+	if queueMode != ModeAll && len(indexes) > 1 {
+		indexes = indexes[:1]
+	}
+	return indexes
+}
+
 // Apply is applyBoundary: it places the queued items a boundary selects (spec section 6): every write, the first or all
 // steers, and at final the first or all follow-ups. A selected reset turns a postTools boundary into final. Writes are
 // placed first and user items after them, each in ID order, so user items queued before a reset run in the new context. A
@@ -102,33 +124,21 @@ func queued(inbox *delta.Obj) *delta.Arr { return inbox.Arr("items") }
 // Selected and stale items are removed positionally, after the entries are appended.
 func Apply(tx *session.Tx, b *Boundary, final bool, now float64) (Result, error) {
 	items := queued(b.Inbox)
-	n := items.Len()
 	reset := HasQueuedReset(items)
 	var writes []int
-	for i := range n {
+	for i := range items.Len() {
 		if itemMode(items.Obj(i)) == "write" {
 			writes = append(writes, i)
 		}
 	}
 	final = final || reset
-	pick := func(mode, queueMode string) []int {
-		var indexes []int
-		for i := range n {
-			if itemMode(items.Obj(i)) == mode {
-				indexes = append(indexes, i)
-			}
-		}
-		if queueMode != ModeAll && len(indexes) > 1 {
-			indexes = indexes[:1]
-		}
-		return indexes
-	}
-	users := pick("steer", b.Modes.Steering)
+	users := pickQueued(items, "steer", b.Modes.Steering)
 	if final {
-		users = append(users, pick("followUp", b.Modes.FollowUp)...)
+		users = append(users, pickQueued(items, "followUp", b.Modes.FollowUp)...)
 	}
 	slices.Sort(users)
-
+	var first session.ID
+	var hasFirst bool
 	for _, index := range writes {
 		item := items.Obj(index)
 		draft := item.Obj("entry").Snapshot()
@@ -153,6 +163,9 @@ func Apply(tx *session.Tx, b *Boundary, final bool, now float64) (Result, error)
 		if err := tx.PlaceSubmission(itemID(item), session.ID(entryID.(float64))); err != nil {
 			return Result{}, err
 		}
+		if !hasFirst {
+			first, hasFirst = session.ID(entryID.(float64)), true
+		}
 	}
 	placed := make([]session.ID, 0, len(users))
 	for _, index := range users {
@@ -166,6 +179,9 @@ func Apply(tx *session.Tx, b *Boundary, final bool, now float64) (Result, error)
 			return Result{}, err
 		}
 		placed = append(placed, itemID(item))
+		if !hasFirst {
+			first, hasFirst = session.ID(entryID.(float64)), true
+		}
 	}
 	removed := append(slices.Clone(writes), users...)
 	slices.SortFunc(removed, func(a, b int) int { return b - a })
@@ -174,7 +190,7 @@ func Apply(tx *session.Tx, b *Boundary, final bool, now float64) (Result, error)
 			return Result{}, err
 		}
 	}
-	return Result{Users: placed, Reset: reset}, nil
+	return Result{Users: placed, First: first, HasFirst: hasFirst, Reset: reset}, nil
 }
 
 // IsStale is isStale: whether a head write targets an entry before the active range, so placing it would bring back cut
@@ -247,6 +263,19 @@ func HasQueuedReset(items *delta.Arr) bool {
 	return false
 }
 
+// TakesContinuation is generation.ts takesContinuation without the continuation itself: whether an answer's `onYield` continuation is
+// taken (spec section 8.3), decided from the inbox before the final boundary places anything: only when it holds no user item, of
+// which the boundary would select one, and no reset, which would otherwise run first.
+func TakesContinuation(b *Boundary) bool {
+	items := queued(b.Inbox)
+	for i := range items.Len() {
+		if mode := itemMode(items.Obj(i)); mode == "steer" || mode == "followUp" {
+			return false
+		}
+	}
+	return !HasQueuedReset(items)
+}
+
 // Unanswered is the settlement {status: "unanswered", reason}.
 func Unanswered(reason string) *jv.Object {
 	settlement := jv.NewObject()
@@ -271,15 +300,21 @@ func RemoveItem(tx *session.Tx, conversationID, id session.ID) error {
 	return nil
 }
 
-// WithdrawQueued is withdrawQueuedInputs, used by Conversation.abort() and abort cascades: each queued input settles
-// unanswered with reason aborted and leaves the inbox; queued writes stay for later placement.
-func WithdrawQueued(tx *session.Tx, conversationID session.ID) error {
-	return WithdrawQueuedFor(tx, conversationID, "aborted")
+// WithdrawAborted is withdrawAbortedInputs, used by Conversation.abort() and abort cascades: each queued input settles
+// unanswered with reason aborted and leaves the inbox, except those submitted with onAbort "keep" (an item that stores any
+// other value withdraws); queued writes stay for later placement.
+func WithdrawAborted(tx *session.Tx, conversationID session.ID) error {
+	return withdrawInputs(tx, conversationID, "aborted", func(item *delta.Obj) bool { return item.Get("onAbort") != OnAbortKeep })
 }
 
-// WithdrawQueuedFor is withdrawQueuedInputs with a reason: each queued input settles unanswered with reason and leaves the
-// inbox; queued writes stay for later placement.
+// WithdrawQueuedFor is withdrawQueuedInputs: every queued input, kept ones too, settles unanswered with reason and leaves the
+// inbox, as a failed run does under afterFailedRun "withdraw"; queued writes stay for later placement.
 func WithdrawQueuedFor(tx *session.Tx, conversationID session.ID, reason string) error {
+	return withdrawInputs(tx, conversationID, reason, func(*delta.Obj) bool { return true })
+}
+
+// withdrawInputs settles and removes the queued inputs withdraws selects, keeping the order of the items that stay.
+func withdrawInputs(tx *session.Tx, conversationID session.ID, reason string, withdraws func(item *delta.Obj) bool) error {
 	inbox, err := tx.Doc(Def, session.DocArgs{Owner: conversationID})
 	if err != nil {
 		return err
@@ -287,7 +322,7 @@ func WithdrawQueuedFor(tx *session.Tx, conversationID session.ID, reason string)
 	items := queued(inbox)
 	for i := items.Len() - 1; i >= 0; i-- {
 		item := items.Obj(i)
-		if itemMode(item) == "write" {
+		if itemMode(item) == "write" || !withdraws(item) {
 			continue
 		}
 		if err := tx.SettleSubmission(itemID(item), Unanswered(reason)); err != nil {

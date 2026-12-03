@@ -39,7 +39,11 @@ type ToolRenderContext struct {
 	// Card identifies the tool card being rendered. Go mechanic (not a
 	// divergence): a renderer that runs in an extension process keeps State
 	// and its last component there, so the host names the card they belong
-	// to; upstream passes the card's objects themselves.
+	// to; upstream passes the card's objects themselves. The host frees the
+	// extension-side state of a card once no component its renderers returned
+	// is reachable, so a caller that goes on rendering a card keeps those
+	// components, as upstream's card keeps callRendererComponent and
+	// resultRendererComponent (tool-execution.ts).
 	Card string `json:"-"`
 }
 
@@ -57,6 +61,14 @@ const (
 //
 // Go carries the upstream abort signal and extension values through one
 // context.Context. Use [FromContext] to access the extension context.
+//
+// A ctx that has already ended when the call reaches the host does not stop the
+// call: an extension tool of the subprocess host is entered with its signal
+// aborted, as Pi runs tool.execute with an aborted signal (pig divergence
+// D111: an agent-loop call never reaches this point aborted, because the loop
+// answers "Operation aborted" first, as Pi's does). The tool's host calls are
+// answered, and a tool that has not settled ToolAbortGrace after the abort
+// ends as "Operation aborted".
 type ToolExecuteFunc = func(
 	ctx context.Context,
 	toolCallID string,
@@ -170,10 +182,17 @@ type ToolDefinition struct {
 	ConstrainedSampling json.RawMessage          `json:"constrainedSampling,omitempty"`
 	RenderShell         ToolRenderShell          `json:"renderShell,omitempty"`
 	PrepareArguments    ToolPrepareArgumentsFunc `json:"-"`
-	ExecutionMode       ToolExecutionMode        `json:"executionMode,omitempty"`
-	Execute             ToolExecuteFunc          `json:"-"`
-	RenderCall          ToolRenderCallFunc       `json:"-"`
-	RenderResult        ToolRenderResultFunc     `json:"-"`
+	// LenientValidation opts this tool out of hard host-side JSON Schema rejection.
+	LenientValidation bool `json:"lenientValidation,omitempty"`
+	// IntentField names a top-level string argument key to extract into ToolExecutionStartEvent.Intent and strip from args.
+	IntentField string `json:"intentField,omitempty"`
+	// StreamsPartialArgs opts this tool into fire-and-forget partial argument notifications during streaming.
+	StreamsPartialArgs bool                 `json:"streamsPartialArgs,omitempty"`
+	OnPartialArgs      ToolPartialArgsFunc  `json:"-"`
+	ExecutionMode      ToolExecutionMode    `json:"executionMode,omitempty"`
+	Execute            ToolExecuteFunc      `json:"-"`
+	RenderCall         ToolRenderCallFunc   `json:"-"`
+	RenderResult       ToolRenderResultFunc `json:"-"`
 	// DefaultActive is whether registering the tool activates it. Default: true
 	// for direct and model-only tools; other exposures are never activated on
 	// registration. A tool with DefaultActive false is activated by naming it in
@@ -205,8 +224,6 @@ type ToolDefinition struct {
 	// sets it for a tool built from Pi's create<Tool>ToolDefinition, whose
 	// renderers are that built-in tool's (D73).
 	BuiltInRenderers string `json:"-"`
-	// ValidationParameters is the host-only representation of non-enumerable TypeBox metadata.
-	ValidationParameters json.RawMessage `json:"-"`
 	// OutputSchema is the schema of the structured result. upstream: types.ts:585
 	OutputSchema json.RawMessage `json:"outputSchema,omitempty"`
 	// Exposure is how the model reaches the tool. Default: direct. upstream: types.ts:590
@@ -295,3 +312,17 @@ func DispatchStartedFromContext(ctx context.Context) func() {
 	started, _ := ctx.Value(dispatchStartedKey{}).(func())
 	return started
 }
+
+// ToolPartialArgsEvent carries coalesced partial JSON tool arguments streamed from the model
+// to a tool that opted into StreamsPartialArgs.
+type ToolPartialArgsEvent struct {
+	ToolCallID   string          `json:"toolCallId"`
+	ToolName     string          `json:"toolName"`
+	ContentIndex int             `json:"contentIndex"`
+	PartialArgs  json.RawMessage `json:"partialArgs"`
+	Complete     bool            `json:"complete,omitempty"`
+	ChildSession string          `json:"childSession,omitempty"`
+}
+
+// ToolPartialArgsFunc receives fire-and-forget partial tool-argument previews during streaming.
+type ToolPartialArgsFunc = func(ctx context.Context, evt ToolPartialArgsEvent)

@@ -32,11 +32,11 @@ func (s *Session) SetActiveToolsByName(names []string) {
 	defer s.toolRegistryMu.Unlock()
 	previous := s.ActiveToolNames()
 	s.setActiveToolsByName(names)
-	// A loadout that deactivates a tool replaces the restored one, whose pending tools are dropped. One that only adds tools, like activating tool_search, keeps them.
+	// A loadout that deactivates a tool of the restored one replaces it, and its pending tools are dropped. One that only adds tools, like activating tool_search, keeps them, and so does one that only deactivates tools outside the restored loadout, such as an extension's own tool that the restore or reload activated as newly registered.
 	// upstream: agent-session.ts setActiveToolsByName
 	active := s.ActiveToolNames()
 	for _, name := range previous {
-		if !slices.Contains(active, name) {
+		if !slices.Contains(active, name) && slices.Contains(s.restoredToolNames, name) {
 			s.pendingToolNames = nil
 			break
 		}
@@ -196,8 +196,8 @@ func (s *Session) SetSystemPromptSections(sections ai.OrderedSections) {
 func (s *Session) restoreToolsFromTranscript(modifiers ...string) error {
 	// The transcript is read before the loadout locks, so they are not held while the whole branch is read.
 	// 先投影拿系统消息（含 ToolsAdded 声明累积），再上锁——投影要
-	// 遍历整支，不能持锁做。
-	systems, err := replayedTranscript(s.inner)
+	// 遍历整支，不能持锁做。inner 是 atomic 指针，读快照用 Load()。
+	systems, err := replayedTranscript(s.inner.Load())
 	if err != nil {
 		return err
 	}
@@ -226,6 +226,7 @@ func (s *Session) applyTranscriptTools(messages []agent.AgentMessage, modifiers 
 	s.toolRegistryMu.Lock()
 	defer s.toolRegistryMu.Unlock()
 	s.pendingToolNames = nil
+	s.restoredToolNames = nil
 	if len(systems) == 0 {
 		return
 	}
@@ -233,6 +234,8 @@ func (s *Session) applyTranscriptTools(messages []agent.AgentMessage, modifiers 
 	for _, tool := range ai.GetCurrentTools(systems) {
 		names = append(names, tool.Name)
 	}
+	// The loadout the branch recorded, which the pending tools belong to (upstream: agent-session.ts _restoredToolNames).
+	s.restoredToolNames = icodingagent.ApplyToolModifiers(slices.Clone(names), modifiers)
 	// 声明里有、但当下注册表还没有的工具（比如 MCP 还在连）记为
 	// pending：下次 RefreshTools 里它们一旦注册就自动激活。
 	base := map[string]struct{}{}

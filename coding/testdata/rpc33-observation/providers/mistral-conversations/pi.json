@@ -1,5 +1,5 @@
 {
-  "piVersion": "1.4.0+74f46864",
+  "piVersion": "1.7.0",
   "node": "v24.19.0",
   "api": "mistral-conversations",
   "bodies": {
@@ -75,8 +75,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-read-target.txt"
-                    },
-                    "partialArgs": "{\"path\":\"parity-read-target.txt\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -290,7 +289,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 4
+                "durationMs": 5
               }
             },
             {
@@ -329,7 +328,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 4
+                "durationMs": 5
               }
             },
             {
@@ -368,7 +367,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 4
+                "durationMs": 5
               }
             },
             {
@@ -407,7 +406,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 4
+                "durationMs": 5
               }
             },
             {
@@ -446,7 +445,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 4
+                "durationMs": 5
               }
             }
           ]
@@ -517,8 +516,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-read-target.txt"
-                    },
-                    "partialArgs": "{\"path\":\"parity-read-target.txt\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -701,7 +699,7 @@
             "stopReason": "toolUse",
             "responseId": "chatcmpl-strict",
             "rawStopReason": "tool_calls",
-            "durationMs": 27
+            "durationMs": 28
           }
         },
         {
@@ -816,7 +814,7 @@
             "stopReason": "toolUse",
             "responseId": "chatcmpl-strict",
             "rawStopReason": "tool_calls",
-            "durationMs": 27,
+            "durationMs": 28,
             "thinkingLevel": "off"
           }
         }
@@ -882,8 +880,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-read-target.txt"
-                    },
-                    "partialArgs": "{\"path\":\"parity-read-target.txt\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -945,7 +942,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 153
+                "durationMs": 154
               }
             },
             {
@@ -984,7 +981,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 153
+                "durationMs": 154
               }
             },
             {
@@ -1023,7 +1020,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 153
+                "durationMs": 154
               }
             }
           ]
@@ -1311,8 +1308,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-read-target.txt"
-                    },
-                    "partialArgs": "{\"path\":\"parity-read-target.txt\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -1374,7 +1370,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 153
+                "durationMs": 152
               }
             },
             {
@@ -1413,7 +1409,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 153
+                "durationMs": 152
               }
             },
             {
@@ -1452,7 +1448,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 153,
+                "durationMs": 152,
                 "thinkingLevel": "off"
               }
             }
@@ -1665,8 +1661,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-read-target.txt"
-                    },
-                    "partialArgs": "{\"path\":\"parity-read-target.txt\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -1704,8 +1699,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-read-target.txt"
-                    },
-                    "partialArgs": "{\"path\":\"parity-read-target.txt\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -1767,7 +1761,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 180
+                "durationMs": 178
               }
             },
             {
@@ -1806,7 +1800,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 180
+                "durationMs": 178
               }
             }
           ]
@@ -1884,8 +1878,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-read-target.txt"
-                    },
-                    "partialArgs": "{\"path\":\"parity-read-target.txt\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -1923,8 +1916,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-read-target.txt"
-                    },
-                    "partialArgs": "{\"path\":\"parity-read-target.txt\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -1986,7 +1978,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 183
+                "durationMs": 178
               }
             },
             {
@@ -2025,7 +2017,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 183
+                "durationMs": 178
               }
             }
           ]
@@ -2098,8 +2090,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-read-target.txt"
-                    },
-                    "partialArgs": "{\"path\":\"parity-read-target.txt\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -2137,8 +2128,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-read-target.txt"
-                    },
-                    "partialArgs": "{\"path\":\"parity-read-target.txt\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -2384,7 +2374,7 @@
             "stopReason": "toolUse",
             "responseId": "chatcmpl-strict",
             "rawStopReason": "tool_calls",
-            "durationMs": 201,
+            "durationMs": 200,
             "thinkingLevel": "off"
           }
         }
@@ -2466,8 +2456,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-read-target.txt"
-                    },
-                    "partialArgs": "{\"path\":\"parity-read-target.txt\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -2529,7 +2518,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 354
+                "durationMs": 353
               }
             },
             {
@@ -2568,7 +2557,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 354
+                "durationMs": 353
               }
             },
             {
@@ -2607,7 +2596,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 354
+                "durationMs": 353
               }
             }
           ]
@@ -2723,7 +2712,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 354
+                "durationMs": 353
               }
             },
             {
@@ -2762,7 +2751,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 354
+                "durationMs": 353
               }
             },
             {
@@ -2801,7 +2790,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 354
+                "durationMs": 353
               }
             },
             {
@@ -2840,7 +2829,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 354
+                "durationMs": 353
               }
             }
           ]
@@ -2927,8 +2916,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-read-target.txt"
-                    },
-                    "partialArgs": "{\"path\":\"parity-read-target.txt\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -3213,7 +3201,7 @@
             "stopReason": "toolUse",
             "responseId": "chatcmpl-strict",
             "rawStopReason": "tool_calls",
-            "durationMs": 379,
+            "durationMs": 378,
             "thinkingLevel": "off"
           }
         }
@@ -3279,8 +3267,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-read-target.txt"
-                    },
-                    "partialArgs": "{\"path\":\"parity-read-target.txt\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -3342,7 +3329,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 153
+                "durationMs": 152
               }
             },
             {
@@ -3381,7 +3368,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 153
+                "durationMs": 152
               }
             },
             {
@@ -3420,7 +3407,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 153
+                "durationMs": 152
               }
             }
           ]
@@ -3520,7 +3507,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 154
+                "durationMs": 152
               }
             },
             {
@@ -3559,7 +3546,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 154
+                "durationMs": 152
               }
             },
             {
@@ -3598,7 +3585,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 154
+                "durationMs": 152
               }
             },
             {
@@ -3637,7 +3624,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 154
+                "durationMs": 152
               }
             }
           ]
@@ -3708,8 +3695,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-read-target.txt"
-                    },
-                    "partialArgs": "{\"path\":\"parity-read-target.txt\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -3771,7 +3757,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 153
+                "durationMs": 152
               }
             },
             {
@@ -3810,7 +3796,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 153
+                "durationMs": 152
               }
             },
             {
@@ -3849,7 +3835,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 153,
+                "durationMs": 152,
                 "thinkingLevel": "off"
               }
             }
@@ -3994,7 +3980,7 @@
             "stopReason": "toolUse",
             "responseId": "chatcmpl-strict",
             "rawStopReason": "tool_calls",
-            "durationMs": 178,
+            "durationMs": 175,
             "thinkingLevel": "off"
           }
         }
@@ -4266,8 +4252,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-"
-                    },
-                    "partialArgs": "{\"path\":\"parity-"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -4311,8 +4296,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-"
-                    },
-                    "partialArgs": "{\"path\":\"parity-"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -4356,8 +4340,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-read-target.txt"
-                    },
-                    "partialArgs": "{\"path\":\"parity-read-target.txt\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -4401,8 +4384,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-read-target.txt"
-                    },
-                    "partialArgs": "{\"path\":\"parity-read-target.txt\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -4447,8 +4429,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-read-target.txt"
-                    },
-                    "partialArgs": "{\"path\":\"parity-read-target.txt\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -4493,8 +4474,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-read-target.txt"
-                    },
-                    "partialArgs": "{\"path\":\"parity-read-target.txt\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -4564,7 +4544,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 5
+                "durationMs": 3
               }
             },
             {
@@ -4611,7 +4591,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 5
+                "durationMs": 3
               }
             }
           ]
@@ -4790,8 +4770,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-"
-                    },
-                    "partialArgs": "{\"path\":\"parity-"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -4835,8 +4814,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-read-target.txt"
-                    },
-                    "partialArgs": "{\"path\":\"parity-read-target.txt\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -4880,8 +4858,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-read-target.txt"
-                    },
-                    "partialArgs": "{\"path\":\"parity-read-target.txt\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -4925,8 +4902,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-read-target.txt"
-                    },
-                    "partialArgs": "{\"path\":\"parity-read-target.txt\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -4971,8 +4947,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-read-target.txt"
-                    },
-                    "partialArgs": "{\"path\":\"parity-read-target.txt\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -5018,8 +4993,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-read-target.txt"
-                    },
-                    "partialArgs": "{\"path\":\"parity-read-target.txt\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -5089,7 +5063,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 3
+                "durationMs": 6
               }
             },
             {
@@ -5136,7 +5110,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 3
+                "durationMs": 6
               }
             },
             {
@@ -5183,7 +5157,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 3
+                "durationMs": 6
               }
             },
             {
@@ -5230,7 +5204,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 3
+                "durationMs": 6
               }
             },
             {
@@ -5277,7 +5251,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 3
+                "durationMs": 6
               }
             },
             {
@@ -5324,7 +5298,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 3
+                "durationMs": 6
               }
             }
           ]
@@ -5565,8 +5539,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-"
-                    },
-                    "partialArgs": "{\"path\":\"parity-"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -5610,8 +5583,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-read-target.txt"
-                    },
-                    "partialArgs": "{\"path\":\"parity-read-target.txt\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -5655,8 +5627,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-read-target.txt"
-                    },
-                    "partialArgs": "{\"path\":\"parity-read-target.txt\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -5701,8 +5672,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-read-target.txt"
-                    },
-                    "partialArgs": "{\"path\":\"parity-read-target.txt\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -5772,7 +5742,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 3
+                "durationMs": 2
               }
             },
             {
@@ -5819,7 +5789,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 3
+                "durationMs": 2
               }
             },
             {
@@ -5866,7 +5836,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 3
+                "durationMs": 2
               }
             },
             {
@@ -5913,7 +5883,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 3
+                "durationMs": 2
               }
             },
             {
@@ -5960,7 +5930,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 3,
+                "durationMs": 2,
                 "thinkingLevel": "off"
               }
             }
@@ -6596,8 +6566,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-"
-                    },
-                    "partialArgs": "{\"path\":\"parity-"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -6641,8 +6610,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-"
-                    },
-                    "partialArgs": "{\"path\":\"parity-"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -6686,8 +6654,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-read-target.txt"
-                    },
-                    "partialArgs": "{\"path\":\"parity-read-target.txt\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -6731,8 +6698,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-read-target.txt"
-                    },
-                    "partialArgs": "{\"path\":\"parity-read-target.txt\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -6777,8 +6743,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-read-target.txt"
-                    },
-                    "partialArgs": "{\"path\":\"parity-read-target.txt\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -6823,8 +6788,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-read-target.txt"
-                    },
-                    "partialArgs": "{\"path\":\"parity-read-target.txt\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -6894,7 +6858,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 155
+                "durationMs": 153
               }
             },
             {
@@ -6941,7 +6905,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 155
+                "durationMs": 153
               }
             }
           ]
@@ -7114,8 +7078,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-"
-                    },
-                    "partialArgs": "{\"path\":\"parity-"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -7159,8 +7122,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-read-target.txt"
-                    },
-                    "partialArgs": "{\"path\":\"parity-read-target.txt\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -7204,8 +7166,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-read-target.txt"
-                    },
-                    "partialArgs": "{\"path\":\"parity-read-target.txt\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -7249,8 +7210,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-read-target.txt"
-                    },
-                    "partialArgs": "{\"path\":\"parity-read-target.txt\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -7295,8 +7255,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-read-target.txt"
-                    },
-                    "partialArgs": "{\"path\":\"parity-read-target.txt\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -7342,8 +7301,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-read-target.txt"
-                    },
-                    "partialArgs": "{\"path\":\"parity-read-target.txt\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -7413,7 +7371,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 153
+                "durationMs": 152
               }
             },
             {
@@ -7460,7 +7418,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 153
+                "durationMs": 152
               }
             },
             {
@@ -7507,7 +7465,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 153
+                "durationMs": 152
               }
             },
             {
@@ -7554,7 +7512,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 153
+                "durationMs": 152
               }
             },
             {
@@ -7601,7 +7559,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 153
+                "durationMs": 152
               }
             },
             {
@@ -7648,7 +7606,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 153
+                "durationMs": 152
               }
             }
           ]
@@ -7889,8 +7847,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-"
-                    },
-                    "partialArgs": "{\"path\":\"parity-"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -7934,8 +7891,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-read-target.txt"
-                    },
-                    "partialArgs": "{\"path\":\"parity-read-target.txt\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -7979,8 +7935,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-read-target.txt"
-                    },
-                    "partialArgs": "{\"path\":\"parity-read-target.txt\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -8025,8 +7980,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-read-target.txt"
-                    },
-                    "partialArgs": "{\"path\":\"parity-read-target.txt\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -8096,7 +8050,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 153
+                "durationMs": 151
               }
             },
             {
@@ -8143,7 +8097,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 153
+                "durationMs": 151
               }
             },
             {
@@ -8190,7 +8144,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 153
+                "durationMs": 151
               }
             },
             {
@@ -8237,7 +8191,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 153
+                "durationMs": 151
               }
             },
             {
@@ -8284,7 +8238,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 153,
+                "durationMs": 151,
                 "thinkingLevel": "off"
               }
             }
@@ -8641,7 +8595,7 @@
             "stopReason": "toolUse",
             "responseId": "chatcmpl-strict",
             "rawStopReason": "tool_calls",
-            "durationMs": 175,
+            "durationMs": 173,
             "thinkingLevel": "off"
           }
         }
@@ -8999,8 +8953,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-"
-                    },
-                    "partialArgs": "{\"path\":\"parity-"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -9044,8 +8997,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-"
-                    },
-                    "partialArgs": "{\"path\":\"parity-"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -9089,8 +9041,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-"
-                    },
-                    "partialArgs": "{\"path\":\"parity-"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -9134,8 +9085,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-read-target.txt"
-                    },
-                    "partialArgs": "{\"path\":\"parity-read-target.txt\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -9203,7 +9153,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 381
+                "durationMs": 380
               }
             },
             {
@@ -9250,7 +9200,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 381
+                "durationMs": 380
               }
             }
           ]
@@ -9645,8 +9595,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-"
-                    },
-                    "partialArgs": "{\"path\":\"parity-"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -9690,8 +9639,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-"
-                    },
-                    "partialArgs": "{\"path\":\"parity-"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -9735,8 +9683,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-"
-                    },
-                    "partialArgs": "{\"path\":\"parity-"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -9780,8 +9727,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-read-target.txt"
-                    },
-                    "partialArgs": "{\"path\":\"parity-read-target.txt\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -9849,7 +9795,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 381
+                "durationMs": 378
               }
             },
             {
@@ -9896,7 +9842,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 381
+                "durationMs": 378
               }
             }
           ]
@@ -10259,8 +10205,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-"
-                    },
-                    "partialArgs": "{\"path\":\"parity-"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -10304,8 +10249,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-"
-                    },
-                    "partialArgs": "{\"path\":\"parity-"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -10349,8 +10293,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-"
-                    },
-                    "partialArgs": "{\"path\":\"parity-"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -10394,8 +10337,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-read-target.txt"
-                    },
-                    "partialArgs": "{\"path\":\"parity-read-target.txt\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -10857,7 +10799,7 @@
             "stopReason": "toolUse",
             "responseId": "chatcmpl-strict",
             "rawStopReason": "tool_calls",
-            "durationMs": 403,
+            "durationMs": 401,
             "thinkingLevel": "off"
           }
         }
@@ -11267,8 +11209,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-"
-                    },
-                    "partialArgs": "{\"path\":\"parity-"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -11312,8 +11253,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-"
-                    },
-                    "partialArgs": "{\"path\":\"parity-"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -11357,8 +11297,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-"
-                    },
-                    "partialArgs": "{\"path\":\"parity-"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -11402,8 +11341,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-read-target.txt"
-                    },
-                    "partialArgs": "{\"path\":\"parity-read-target.txt\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -11965,8 +11903,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-"
-                    },
-                    "partialArgs": "{\"path\":\"parity-"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -12010,8 +11947,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-"
-                    },
-                    "partialArgs": "{\"path\":\"parity-"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -12055,8 +11991,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-"
-                    },
-                    "partialArgs": "{\"path\":\"parity-"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -12100,8 +12035,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-read-target.txt"
-                    },
-                    "partialArgs": "{\"path\":\"parity-read-target.txt\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -12169,7 +12103,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 1033
+                "durationMs": 1030
               }
             },
             {
@@ -12216,7 +12150,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 1033
+                "durationMs": 1030
               }
             }
           ]
@@ -12631,8 +12565,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-"
-                    },
-                    "partialArgs": "{\"path\":\"parity-"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -12676,8 +12609,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-"
-                    },
-                    "partialArgs": "{\"path\":\"parity-"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -12721,8 +12653,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-"
-                    },
-                    "partialArgs": "{\"path\":\"parity-"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -12766,8 +12697,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-read-target.txt"
-                    },
-                    "partialArgs": "{\"path\":\"parity-read-target.txt\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -12835,7 +12765,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 1035
+                "durationMs": 1029
               }
             },
             {
@@ -12882,7 +12812,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 1035,
+                "durationMs": 1029,
                 "thinkingLevel": "off"
               }
             }
@@ -13229,7 +13159,7 @@
             "stopReason": "toolUse",
             "responseId": "chatcmpl-strict",
             "rawStopReason": "tool_calls",
-            "durationMs": 1057,
+            "durationMs": 1052,
             "thinkingLevel": "off"
           }
         }
@@ -13499,8 +13429,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-"
-                    },
-                    "partialArgs": "{\"path\":\"parity-"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -13544,8 +13473,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-"
-                    },
-                    "partialArgs": "{\"path\":\"parity-"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -13589,8 +13517,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-read-target.txt"
-                    },
-                    "partialArgs": "{\"path\":\"parity-read-target.txt\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -13634,8 +13561,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-read-target.txt"
-                    },
-                    "partialArgs": "{\"path\":\"parity-read-target.txt\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -13680,8 +13606,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-read-target.txt"
-                    },
-                    "partialArgs": "{\"path\":\"parity-read-target.txt\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -13726,8 +13651,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-read-target.txt"
-                    },
-                    "partialArgs": "{\"path\":\"parity-read-target.txt\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -13797,7 +13721,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 304
+                "durationMs": 306
               }
             },
             {
@@ -13844,7 +13768,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 304
+                "durationMs": 306
               }
             }
           ]
@@ -14047,8 +13971,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-"
-                    },
-                    "partialArgs": "{\"path\":\"parity-"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -14092,8 +14015,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-read-target.txt"
-                    },
-                    "partialArgs": "{\"path\":\"parity-read-target.txt\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -14137,8 +14059,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-read-target.txt"
-                    },
-                    "partialArgs": "{\"path\":\"parity-read-target.txt\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -14183,8 +14104,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-read-target.txt"
-                    },
-                    "partialArgs": "{\"path\":\"parity-read-target.txt\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -14230,8 +14150,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-read-target.txt"
-                    },
-                    "partialArgs": "{\"path\":\"parity-read-target.txt\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -14301,7 +14220,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 304
+                "durationMs": 303
               }
             },
             {
@@ -14348,7 +14267,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 304
+                "durationMs": 303
               }
             },
             {
@@ -14395,7 +14314,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 304
+                "durationMs": 303
               }
             },
             {
@@ -14442,7 +14361,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 304
+                "durationMs": 303
               }
             },
             {
@@ -14489,7 +14408,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 304
+                "durationMs": 303
               }
             },
             {
@@ -14536,7 +14455,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 304
+                "durationMs": 303
               }
             }
           ]
@@ -14811,8 +14730,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-"
-                    },
-                    "partialArgs": "{\"path\":\"parity-"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -14856,8 +14774,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-read-target.txt"
-                    },
-                    "partialArgs": "{\"path\":\"parity-read-target.txt\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -14901,8 +14818,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-read-target.txt"
-                    },
-                    "partialArgs": "{\"path\":\"parity-read-target.txt\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -14947,8 +14863,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "parity-read-target.txt"
-                    },
-                    "partialArgs": "{\"path\":\"parity-read-target.txt\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -15514,7 +15429,7 @@
             "stopReason": "toolUse",
             "responseId": "chatcmpl-strict",
             "rawStopReason": "tool_calls",
-            "durationMs": 331,
+            "durationMs": 328,
             "thinkingLevel": "off"
           }
         }
@@ -15633,8 +15548,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "a"
-                    },
-                    "partialArgs": "{\"path\":\"a\""
+                    }
                   },
                   {
                     "type": "toolCall",
@@ -15642,8 +15556,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "b"
-                    },
-                    "partialArgs": "{\"path\":\"b\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -15683,8 +15596,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "a"
-                    },
-                    "partialArgs": "{\"path\":\"a\"}"
+                    }
                   },
                   {
                     "type": "toolCall",
@@ -15692,8 +15604,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "b"
-                    },
-                    "partialArgs": "{\"path\":\"b\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -15733,8 +15644,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "a"
-                    },
-                    "partialArgs": "{\"path\":\"a\"}"
+                    }
                   },
                   {
                     "type": "toolCall",
@@ -15742,8 +15652,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "b"
-                    },
-                    "partialArgs": "{\"path\":\"b\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -15783,8 +15692,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "a"
-                    },
-                    "partialArgs": "{\"path\":\"a\"}"
+                    }
                   },
                   {
                     "type": "toolCall",
@@ -15792,8 +15700,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "b"
-                    },
-                    "partialArgs": "{\"path\":\"b\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -15917,7 +15824,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 4
+                "durationMs": 3
               }
             },
             {
@@ -15968,7 +15875,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 4
+                "durationMs": 3
               }
             },
             {
@@ -16019,7 +15926,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 4
+                "durationMs": 3
               }
             },
             {
@@ -16070,7 +15977,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 4
+                "durationMs": 3
               }
             },
             {
@@ -16121,7 +16028,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 4
+                "durationMs": 3
               }
             }
           ]
@@ -16213,8 +16120,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "a"
-                    },
-                    "partialArgs": "{\"path\":\"a\""
+                    }
                   },
                   {
                     "type": "toolCall",
@@ -16222,8 +16128,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "b"
-                    },
-                    "partialArgs": "{\"path\":\"b\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -16263,8 +16168,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "a"
-                    },
-                    "partialArgs": "{\"path\":\"a\"}"
+                    }
                   },
                   {
                     "type": "toolCall",
@@ -16272,8 +16176,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "b"
-                    },
-                    "partialArgs": "{\"path\":\"b\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -16347,7 +16250,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 3
+                "durationMs": 2
               }
             },
             {
@@ -16398,7 +16301,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 3
+                "durationMs": 2
               }
             },
             {
@@ -16449,7 +16352,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 3
+                "durationMs": 2
               }
             },
             {
@@ -16500,7 +16403,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 3
+                "durationMs": 2
               }
             },
             {
@@ -16551,7 +16454,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 3
+                "durationMs": 2
               }
             },
             {
@@ -16602,7 +16505,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 3
+                "durationMs": 2
               }
             },
             {
@@ -16653,7 +16556,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 3
+                "durationMs": 2
               }
             },
             {
@@ -16704,7 +16607,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 3
+                "durationMs": 2
               }
             },
             {
@@ -16755,7 +16658,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 3
+                "durationMs": 2
               }
             },
             {
@@ -16806,7 +16709,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 3
+                "durationMs": 2
               }
             }
           ]
@@ -16934,8 +16837,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "a"
-                    },
-                    "partialArgs": "{\"path\":\"a\""
+                    }
                   },
                   {
                     "type": "toolCall",
@@ -16943,8 +16845,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "b"
-                    },
-                    "partialArgs": "{\"path\":\"b\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -16984,8 +16885,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "a"
-                    },
-                    "partialArgs": "{\"path\":\"a\"}"
+                    }
                   },
                   {
                     "type": "toolCall",
@@ -16993,8 +16893,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "b"
-                    },
-                    "partialArgs": "{\"path\":\"b\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -17034,8 +16933,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "a"
-                    },
-                    "partialArgs": "{\"path\":\"a\"}"
+                    }
                   },
                   {
                     "type": "toolCall",
@@ -17043,8 +16941,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "b"
-                    },
-                    "partialArgs": "{\"path\":\"b\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -17118,7 +17015,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 2
+                "durationMs": 3
               }
             },
             {
@@ -17169,7 +17066,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 2
+                "durationMs": 3
               }
             },
             {
@@ -17220,7 +17117,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 2
+                "durationMs": 3
               }
             },
             {
@@ -17271,7 +17168,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 2
+                "durationMs": 3
               }
             },
             {
@@ -17322,7 +17219,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 2
+                "durationMs": 3
               }
             },
             {
@@ -17373,7 +17270,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 2
+                "durationMs": 3
               }
             },
             {
@@ -17424,7 +17321,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 2,
+                "durationMs": 3,
                 "thinkingLevel": "off"
               }
             }
@@ -17447,8 +17344,7 @@
                 "name": "read",
                 "arguments": {
                   "path": "a"
-                },
-                "partialArgs": "{\"path\":\"a\"}"
+                }
               },
               {
                 "type": "toolCall",
@@ -17456,8 +17352,7 @@
                 "name": "read",
                 "arguments": {
                   "path": "b"
-                },
-                "partialArgs": "{\"path\":\"b\"}"
+                }
               }
             ],
             "api": "mistral-conversations",
@@ -17773,7 +17668,7 @@
             "stopReason": "toolUse",
             "responseId": "chatcmpl-strict",
             "rawStopReason": "tool_calls",
-            "durationMs": 29,
+            "durationMs": 27,
             "thinkingLevel": "off"
           }
         }
@@ -17892,8 +17787,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "a"
-                    },
-                    "partialArgs": "{\"path\":\"a\""
+                    }
                   },
                   {
                     "type": "toolCall",
@@ -17901,8 +17795,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "b"
-                    },
-                    "partialArgs": "{\"path\":\"b\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -17942,8 +17835,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "a"
-                    },
-                    "partialArgs": "{\"path\":\"a\"}"
+                    }
                   },
                   {
                     "type": "toolCall",
@@ -17951,8 +17843,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "b"
-                    },
-                    "partialArgs": "{\"path\":\"b\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -17992,8 +17883,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "a"
-                    },
-                    "partialArgs": "{\"path\":\"a\"}"
+                    }
                   },
                   {
                     "type": "toolCall",
@@ -18001,8 +17891,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "b"
-                    },
-                    "partialArgs": "{\"path\":\"b\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -18042,8 +17931,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "a"
-                    },
-                    "partialArgs": "{\"path\":\"a\"}"
+                    }
                   },
                   {
                     "type": "toolCall",
@@ -18051,8 +17939,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "b"
-                    },
-                    "partialArgs": "{\"path\":\"b\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -18176,7 +18063,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 154
+                "durationMs": 152
               }
             },
             {
@@ -18227,7 +18114,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 154
+                "durationMs": 152
               }
             },
             {
@@ -18278,7 +18165,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 154
+                "durationMs": 152
               }
             },
             {
@@ -18329,7 +18216,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 154
+                "durationMs": 152
               }
             },
             {
@@ -18380,7 +18267,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 154
+                "durationMs": 152
               }
             }
           ]
@@ -18498,8 +18385,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "a"
-                    },
-                    "partialArgs": "{\"path\":\"a\"}"
+                    }
                   },
                   {
                     "type": "toolCall",
@@ -18507,8 +18393,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "b"
-                    },
-                    "partialArgs": "{\"path\":\"b\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -18582,7 +18467,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 153
+                "durationMs": 152
               }
             },
             {
@@ -18633,7 +18518,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 153
+                "durationMs": 152
               }
             },
             {
@@ -18684,7 +18569,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 153
+                "durationMs": 152
               }
             },
             {
@@ -18735,7 +18620,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 153
+                "durationMs": 152
               }
             },
             {
@@ -18786,7 +18671,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 153
+                "durationMs": 152
               }
             },
             {
@@ -18837,7 +18722,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 153
+                "durationMs": 152
               }
             },
             {
@@ -18888,7 +18773,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 153
+                "durationMs": 152
               }
             },
             {
@@ -18939,7 +18824,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 153
+                "durationMs": 152
               }
             },
             {
@@ -18990,7 +18875,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 153
+                "durationMs": 152
               }
             },
             {
@@ -19041,7 +18926,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 153
+                "durationMs": 152
               }
             }
           ]
@@ -19169,8 +19054,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "a"
-                    },
-                    "partialArgs": "{\"path\":\"a\""
+                    }
                   },
                   {
                     "type": "toolCall",
@@ -19178,8 +19062,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "b"
-                    },
-                    "partialArgs": "{\"path\":\"b\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -19219,8 +19102,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "a"
-                    },
-                    "partialArgs": "{\"path\":\"a\"}"
+                    }
                   },
                   {
                     "type": "toolCall",
@@ -19228,8 +19110,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "b"
-                    },
-                    "partialArgs": "{\"path\":\"b\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -19269,8 +19150,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "a"
-                    },
-                    "partialArgs": "{\"path\":\"a\"}"
+                    }
                   },
                   {
                     "type": "toolCall",
@@ -19278,8 +19158,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "b"
-                    },
-                    "partialArgs": "{\"path\":\"b\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -19353,7 +19232,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 154
+                "durationMs": 151
               }
             },
             {
@@ -19404,7 +19283,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 154
+                "durationMs": 151
               }
             },
             {
@@ -19455,7 +19334,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 154
+                "durationMs": 151
               }
             },
             {
@@ -19506,7 +19385,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 154
+                "durationMs": 151
               }
             },
             {
@@ -19557,7 +19436,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 154
+                "durationMs": 151
               }
             },
             {
@@ -19608,7 +19487,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 154
+                "durationMs": 151
               }
             },
             {
@@ -19659,7 +19538,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 154,
+                "durationMs": 151,
                 "thinkingLevel": "off"
               }
             }
@@ -20143,8 +20022,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "a"
-                    },
-                    "partialArgs": "{\"path\":\"a\""
+                    }
                   },
                   {
                     "type": "toolCall",
@@ -20152,8 +20030,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "b"
-                    },
-                    "partialArgs": "{\"path\":\"b\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -20193,8 +20070,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "a"
-                    },
-                    "partialArgs": "{\"path\":\"a\""
+                    }
                   },
                   {
                     "type": "toolCall",
@@ -20202,8 +20078,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "b"
-                    },
-                    "partialArgs": "{\"path\":\"b\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -20243,8 +20118,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "a"
-                    },
-                    "partialArgs": "{\"path\":\"a\""
+                    }
                   },
                   {
                     "type": "toolCall",
@@ -20252,8 +20126,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "b"
-                    },
-                    "partialArgs": "{\"path\":\"b\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -20293,8 +20166,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "a"
-                    },
-                    "partialArgs": "{\"path\":\"a\""
+                    }
                   },
                   {
                     "type": "toolCall",
@@ -20302,8 +20174,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "b"
-                    },
-                    "partialArgs": "{\"path\":\"b\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -20343,8 +20214,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "a"
-                    },
-                    "partialArgs": "{\"path\":\"a\""
+                    }
                   },
                   {
                     "type": "toolCall",
@@ -20352,8 +20222,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "b"
-                    },
-                    "partialArgs": "{\"path\":\"b\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -20393,8 +20262,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "a"
-                    },
-                    "partialArgs": "{\"path\":\"a\"}"
+                    }
                   },
                   {
                     "type": "toolCall",
@@ -20402,8 +20270,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "b"
-                    },
-                    "partialArgs": "{\"path\":\"b\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -20475,7 +20342,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 256
+                "durationMs": 252
               }
             },
             {
@@ -20526,7 +20393,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 256
+                "durationMs": 252
               }
             },
             {
@@ -20577,7 +20444,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 256
+                "durationMs": 252
               }
             }
           ]
@@ -20767,8 +20634,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "a"
-                    },
-                    "partialArgs": "{\"path\":\"a\""
+                    }
                   },
                   {
                     "type": "toolCall",
@@ -20776,8 +20642,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "b"
-                    },
-                    "partialArgs": "{\"path\":\"b\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -20817,8 +20682,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "a"
-                    },
-                    "partialArgs": "{\"path\":\"a\""
+                    }
                   },
                   {
                     "type": "toolCall",
@@ -20826,8 +20690,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "b"
-                    },
-                    "partialArgs": "{\"path\":\"b\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -20867,8 +20730,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "a"
-                    },
-                    "partialArgs": "{\"path\":\"a\""
+                    }
                   },
                   {
                     "type": "toolCall",
@@ -20876,8 +20738,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "b"
-                    },
-                    "partialArgs": "{\"path\":\"b\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -20917,8 +20778,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "a"
-                    },
-                    "partialArgs": "{\"path\":\"a\""
+                    }
                   },
                   {
                     "type": "toolCall",
@@ -20926,8 +20786,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "b"
-                    },
-                    "partialArgs": "{\"path\":\"b\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -20967,8 +20826,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "a"
-                    },
-                    "partialArgs": "{\"path\":\"a\""
+                    }
                   },
                   {
                     "type": "toolCall",
@@ -20976,8 +20834,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "b"
-                    },
-                    "partialArgs": "{\"path\":\"b\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -21017,8 +20874,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "a"
-                    },
-                    "partialArgs": "{\"path\":\"a\"}"
+                    }
                   },
                   {
                     "type": "toolCall",
@@ -21026,8 +20882,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "b"
-                    },
-                    "partialArgs": "{\"path\":\"b\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -21099,7 +20954,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 255
+                "durationMs": 253
               }
             },
             {
@@ -21150,7 +21005,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 255
+                "durationMs": 253
               }
             },
             {
@@ -21201,7 +21056,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 255
+                "durationMs": 253
               }
             }
           ]
@@ -21369,8 +21224,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "a"
-                    },
-                    "partialArgs": "{\"path\":\"a\""
+                    }
                   },
                   {
                     "type": "toolCall",
@@ -21378,8 +21232,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "b"
-                    },
-                    "partialArgs": "{\"path\":\"b\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -21419,8 +21272,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "a"
-                    },
-                    "partialArgs": "{\"path\":\"a\""
+                    }
                   },
                   {
                     "type": "toolCall",
@@ -21428,8 +21280,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "b"
-                    },
-                    "partialArgs": "{\"path\":\"b\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -21469,8 +21320,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "a"
-                    },
-                    "partialArgs": "{\"path\":\"a\""
+                    }
                   },
                   {
                     "type": "toolCall",
@@ -21478,8 +21328,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "b"
-                    },
-                    "partialArgs": "{\"path\":\"b\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -21519,8 +21368,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "a"
-                    },
-                    "partialArgs": "{\"path\":\"a\""
+                    }
                   },
                   {
                     "type": "toolCall",
@@ -21528,8 +21376,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "b"
-                    },
-                    "partialArgs": "{\"path\":\"b\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -21569,8 +21416,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "a"
-                    },
-                    "partialArgs": "{\"path\":\"a\""
+                    }
                   },
                   {
                     "type": "toolCall",
@@ -21578,8 +21424,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "b"
-                    },
-                    "partialArgs": "{\"path\":\"b\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -21619,8 +21464,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "a"
-                    },
-                    "partialArgs": "{\"path\":\"a\"}"
+                    }
                   },
                   {
                     "type": "toolCall",
@@ -21628,8 +21472,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "b"
-                    },
-                    "partialArgs": "{\"path\":\"b\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -22120,7 +21963,7 @@
             "stopReason": "toolUse",
             "responseId": "chatcmpl-strict",
             "rawStopReason": "tool_calls",
-            "durationMs": 277,
+            "durationMs": 275,
             "thinkingLevel": "off"
           }
         }
@@ -22311,8 +22154,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "a"
-                    },
-                    "partialArgs": "{\"path\":\"a\""
+                    }
                   },
                   {
                     "type": "toolCall",
@@ -22320,8 +22162,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "b"
-                    },
-                    "partialArgs": "{\"path\":\"b\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -22361,8 +22202,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "a"
-                    },
-                    "partialArgs": "{\"path\":\"a\""
+                    }
                   },
                   {
                     "type": "toolCall",
@@ -22370,8 +22210,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "b"
-                    },
-                    "partialArgs": "{\"path\":\"b\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -22411,8 +22250,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "a"
-                    },
-                    "partialArgs": "{\"path\":\"a\""
+                    }
                   },
                   {
                     "type": "toolCall",
@@ -22420,8 +22258,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "b"
-                    },
-                    "partialArgs": "{\"path\":\"b\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -22461,8 +22298,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "a"
-                    },
-                    "partialArgs": "{\"path\":\"a\""
+                    }
                   },
                   {
                     "type": "toolCall",
@@ -22470,8 +22306,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "b"
-                    },
-                    "partialArgs": "{\"path\":\"b\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -22511,8 +22346,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "a"
-                    },
-                    "partialArgs": "{\"path\":\"a\""
+                    }
                   },
                   {
                     "type": "toolCall",
@@ -22520,8 +22354,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "b"
-                    },
-                    "partialArgs": "{\"path\":\"b\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -22561,8 +22394,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "a"
-                    },
-                    "partialArgs": "{\"path\":\"a\"}"
+                    }
                   },
                   {
                     "type": "toolCall",
@@ -22570,8 +22402,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "b"
-                    },
-                    "partialArgs": "{\"path\":\"b\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -22643,7 +22474,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 655
+                "durationMs": 657
               }
             },
             {
@@ -22694,7 +22525,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 655
+                "durationMs": 657
               }
             },
             {
@@ -22745,7 +22576,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 655
+                "durationMs": 657
               }
             }
           ]
@@ -22967,8 +22798,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "a"
-                    },
-                    "partialArgs": "{\"path\":\"a\""
+                    }
                   },
                   {
                     "type": "toolCall",
@@ -22976,8 +22806,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "b"
-                    },
-                    "partialArgs": "{\"path\":\"b\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -23017,8 +22846,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "a"
-                    },
-                    "partialArgs": "{\"path\":\"a\""
+                    }
                   },
                   {
                     "type": "toolCall",
@@ -23026,8 +22854,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "b"
-                    },
-                    "partialArgs": "{\"path\":\"b\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -23067,8 +22894,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "a"
-                    },
-                    "partialArgs": "{\"path\":\"a\""
+                    }
                   },
                   {
                     "type": "toolCall",
@@ -23076,8 +22902,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "b"
-                    },
-                    "partialArgs": "{\"path\":\"b\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -23117,8 +22942,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "a"
-                    },
-                    "partialArgs": "{\"path\":\"a\""
+                    }
                   },
                   {
                     "type": "toolCall",
@@ -23126,8 +22950,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "b"
-                    },
-                    "partialArgs": "{\"path\":\"b\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -23167,8 +22990,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "a"
-                    },
-                    "partialArgs": "{\"path\":\"a\""
+                    }
                   },
                   {
                     "type": "toolCall",
@@ -23176,8 +22998,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "b"
-                    },
-                    "partialArgs": "{\"path\":\"b\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -23217,8 +23038,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "a"
-                    },
-                    "partialArgs": "{\"path\":\"a\"}"
+                    }
                   },
                   {
                     "type": "toolCall",
@@ -23226,8 +23046,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "b"
-                    },
-                    "partialArgs": "{\"path\":\"b\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -23299,7 +23118,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 655
+                "durationMs": 653
               }
             },
             {
@@ -23350,7 +23169,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 655
+                "durationMs": 653
               }
             },
             {
@@ -23401,7 +23220,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 655
+                "durationMs": 653
               }
             }
           ]
@@ -23601,8 +23420,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "a"
-                    },
-                    "partialArgs": "{\"path\":\"a\""
+                    }
                   },
                   {
                     "type": "toolCall",
@@ -23610,8 +23428,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "b"
-                    },
-                    "partialArgs": "{\"path\":\"b\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -23651,8 +23468,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "a"
-                    },
-                    "partialArgs": "{\"path\":\"a\""
+                    }
                   },
                   {
                     "type": "toolCall",
@@ -23660,8 +23476,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "b"
-                    },
-                    "partialArgs": "{\"path\":\"b\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -23701,8 +23516,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "a"
-                    },
-                    "partialArgs": "{\"path\":\"a\""
+                    }
                   },
                   {
                     "type": "toolCall",
@@ -23710,8 +23524,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "b"
-                    },
-                    "partialArgs": "{\"path\":\"b\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -23751,8 +23564,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "a"
-                    },
-                    "partialArgs": "{\"path\":\"a\""
+                    }
                   },
                   {
                     "type": "toolCall",
@@ -23760,8 +23572,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "b"
-                    },
-                    "partialArgs": "{\"path\":\"b\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -23801,8 +23612,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "a"
-                    },
-                    "partialArgs": "{\"path\":\"a\""
+                    }
                   },
                   {
                     "type": "toolCall",
@@ -23810,8 +23620,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "b"
-                    },
-                    "partialArgs": "{\"path\":\"b\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -23851,8 +23660,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "a"
-                    },
-                    "partialArgs": "{\"path\":\"a\"}"
+                    }
                   },
                   {
                     "type": "toolCall",
@@ -23860,8 +23668,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "b"
-                    },
-                    "partialArgs": "{\"path\":\"b\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -24352,7 +24159,7 @@
             "stopReason": "toolUse",
             "responseId": "chatcmpl-strict",
             "rawStopReason": "tool_calls",
-            "durationMs": 678,
+            "durationMs": 677,
             "thinkingLevel": "off"
           }
         }
@@ -24473,8 +24280,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "a"
-                    },
-                    "partialArgs": "{\"path\":\"a\""
+                    }
                   },
                   {
                     "type": "toolCall",
@@ -24482,8 +24288,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "b"
-                    },
-                    "partialArgs": "{\"path\":\"b\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -24523,8 +24328,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "a"
-                    },
-                    "partialArgs": "{\"path\":\"a\""
+                    }
                   },
                   {
                     "type": "toolCall",
@@ -24532,8 +24336,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "b"
-                    },
-                    "partialArgs": "{\"path\":\"b\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -24573,8 +24376,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "a"
-                    },
-                    "partialArgs": "{\"path\":\"a\""
+                    }
                   },
                   {
                     "type": "toolCall",
@@ -24582,8 +24384,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "b"
-                    },
-                    "partialArgs": "{\"path\":\"b\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -24623,8 +24424,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "a"
-                    },
-                    "partialArgs": "{\"path\":\"a\""
+                    }
                   },
                   {
                     "type": "toolCall",
@@ -24632,8 +24432,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "b"
-                    },
-                    "partialArgs": "{\"path\":\"b\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -24673,8 +24472,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "a"
-                    },
-                    "partialArgs": "{\"path\":\"a\""
+                    }
                   },
                   {
                     "type": "toolCall",
@@ -24682,8 +24480,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "b"
-                    },
-                    "partialArgs": "{\"path\":\"b\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -24723,8 +24520,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "a"
-                    },
-                    "partialArgs": "{\"path\":\"a\""
+                    }
                   },
                   {
                     "type": "toolCall",
@@ -24732,8 +24528,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "b"
-                    },
-                    "partialArgs": "{\"path\":\"b\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -24773,8 +24568,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "a"
-                    },
-                    "partialArgs": "{\"path\":\"a\"}"
+                    }
                   },
                   {
                     "type": "toolCall",
@@ -24782,8 +24576,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "b"
-                    },
-                    "partialArgs": "{\"path\":\"b\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -24855,7 +24648,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 304
+                "durationMs": 308
               }
             },
             {
@@ -24906,7 +24699,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 304
+                "durationMs": 308
               }
             },
             {
@@ -24957,7 +24750,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 304
+                "durationMs": 308
               }
             }
           ]
@@ -25077,8 +24870,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "a"
-                    },
-                    "partialArgs": "{\"path\":\"a\""
+                    }
                   },
                   {
                     "type": "toolCall",
@@ -25086,8 +24878,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "b"
-                    },
-                    "partialArgs": "{\"path\":\"b\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -25127,8 +24918,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "a"
-                    },
-                    "partialArgs": "{\"path\":\"a\""
+                    }
                   },
                   {
                     "type": "toolCall",
@@ -25136,8 +24926,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "b"
-                    },
-                    "partialArgs": "{\"path\":\"b\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -25177,8 +24966,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "a"
-                    },
-                    "partialArgs": "{\"path\":\"a\""
+                    }
                   },
                   {
                     "type": "toolCall",
@@ -25186,8 +24974,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "b"
-                    },
-                    "partialArgs": "{\"path\":\"b\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -25227,8 +25014,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "a"
-                    },
-                    "partialArgs": "{\"path\":\"a\""
+                    }
                   },
                   {
                     "type": "toolCall",
@@ -25236,8 +25022,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "b"
-                    },
-                    "partialArgs": "{\"path\":\"b\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -25277,8 +25062,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "a"
-                    },
-                    "partialArgs": "{\"path\":\"a\""
+                    }
                   },
                   {
                     "type": "toolCall",
@@ -25286,8 +25070,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "b"
-                    },
-                    "partialArgs": "{\"path\":\"b\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -25327,8 +25110,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "a"
-                    },
-                    "partialArgs": "{\"path\":\"a\""
+                    }
                   },
                   {
                     "type": "toolCall",
@@ -25336,8 +25118,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "b"
-                    },
-                    "partialArgs": "{\"path\":\"b\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -25377,8 +25158,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "a"
-                    },
-                    "partialArgs": "{\"path\":\"a\""
+                    }
                   },
                   {
                     "type": "toolCall",
@@ -25386,8 +25166,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "b"
-                    },
-                    "partialArgs": "{\"path\":\"b\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -25459,7 +25238,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 304
+                "durationMs": 302
               }
             },
             {
@@ -25510,7 +25289,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 304
+                "durationMs": 302
               }
             },
             {
@@ -25561,7 +25340,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 304
+                "durationMs": 302
               }
             },
             {
@@ -25612,7 +25391,7 @@
                 "stopReason": "toolUse",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "tool_calls",
-                "durationMs": 304
+                "durationMs": 302
               }
             }
           ]
@@ -25742,8 +25521,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "a"
-                    },
-                    "partialArgs": "{\"path\":\"a\""
+                    }
                   },
                   {
                     "type": "toolCall",
@@ -25751,8 +25529,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "b"
-                    },
-                    "partialArgs": "{\"path\":\"b\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -25792,8 +25569,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "a"
-                    },
-                    "partialArgs": "{\"path\":\"a\""
+                    }
                   },
                   {
                     "type": "toolCall",
@@ -25801,8 +25577,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "b"
-                    },
-                    "partialArgs": "{\"path\":\"b\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -25842,8 +25617,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "a"
-                    },
-                    "partialArgs": "{\"path\":\"a\""
+                    }
                   },
                   {
                     "type": "toolCall",
@@ -25851,8 +25625,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "b"
-                    },
-                    "partialArgs": "{\"path\":\"b\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -25892,8 +25665,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "a"
-                    },
-                    "partialArgs": "{\"path\":\"a\""
+                    }
                   },
                   {
                     "type": "toolCall",
@@ -25901,8 +25673,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "b"
-                    },
-                    "partialArgs": "{\"path\":\"b\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -25942,8 +25713,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "a"
-                    },
-                    "partialArgs": "{\"path\":\"a\""
+                    }
                   },
                   {
                     "type": "toolCall",
@@ -25951,8 +25721,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "b"
-                    },
-                    "partialArgs": "{\"path\":\"b\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -25992,8 +25761,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "a"
-                    },
-                    "partialArgs": "{\"path\":\"a\""
+                    }
                   },
                   {
                     "type": "toolCall",
@@ -26001,8 +25769,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "b"
-                    },
-                    "partialArgs": "{\"path\":\"b\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -26042,8 +25809,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "a"
-                    },
-                    "partialArgs": "{\"path\":\"a\"}"
+                    }
                   },
                   {
                     "type": "toolCall",
@@ -26051,8 +25817,7 @@
                     "name": "read",
                     "arguments": {
                       "path": "b"
-                    },
-                    "partialArgs": "{\"path\":\"b\"}"
+                    }
                   }
                 ],
                 "api": "mistral-conversations",
@@ -26544,7 +26309,7 @@
             "stopReason": "toolUse",
             "responseId": "chatcmpl-strict",
             "rawStopReason": "tool_calls",
-            "durationMs": 329,
+            "durationMs": 325,
             "thinkingLevel": "off"
           }
         }
@@ -26665,7 +26430,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "error",
-                "errorMessage": "Provider stopped with: error (server error)"
+                "errorMessage": "Provider stopped with: error"
               }
             },
             {
@@ -26699,7 +26464,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "error",
-                "errorMessage": "Provider stopped with: error (server error)"
+                "errorMessage": "Provider stopped with: error"
               }
             },
             {
@@ -26733,8 +26498,8 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "error",
-                "errorMessage": "Provider stopped with: error (server error)",
-                "durationMs": 4
+                "errorMessage": "Provider stopped with: error",
+                "durationMs": 3
               }
             },
             {
@@ -26768,8 +26533,8 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "error",
-                "errorMessage": "Provider stopped with: error (server error)",
-                "durationMs": 4
+                "errorMessage": "Provider stopped with: error",
+                "durationMs": 3
               }
             }
           ]
@@ -26845,7 +26610,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "error",
-                "errorMessage": "Provider stopped with: error (server error)"
+                "errorMessage": "Provider stopped with: error"
               }
             },
             {
@@ -26879,7 +26644,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "error",
-                "errorMessage": "Provider stopped with: error (server error)",
+                "errorMessage": "Provider stopped with: error",
                 "durationMs": 2
               }
             },
@@ -26914,7 +26679,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "error",
-                "errorMessage": "Provider stopped with: error (server error)",
+                "errorMessage": "Provider stopped with: error",
                 "durationMs": 2
               }
             },
@@ -26949,7 +26714,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "error",
-                "errorMessage": "Provider stopped with: error (server error)",
+                "errorMessage": "Provider stopped with: error",
                 "durationMs": 2
               }
             },
@@ -26984,7 +26749,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "error",
-                "errorMessage": "Provider stopped with: error (server error)",
+                "errorMessage": "Provider stopped with: error",
                 "durationMs": 2
               }
             },
@@ -27019,7 +26784,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "error",
-                "errorMessage": "Provider stopped with: error (server error)",
+                "errorMessage": "Provider stopped with: error",
                 "durationMs": 2
               }
             }
@@ -27142,7 +26907,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "error",
-                "errorMessage": "Provider stopped with: error (server error)"
+                "errorMessage": "Provider stopped with: error"
               }
             },
             {
@@ -27176,7 +26941,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "error",
-                "errorMessage": "Provider stopped with: error (server error)"
+                "errorMessage": "Provider stopped with: error"
               }
             },
             {
@@ -27210,7 +26975,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "error",
-                "errorMessage": "Provider stopped with: error (server error)",
+                "errorMessage": "Provider stopped with: error",
                 "durationMs": 2
               }
             },
@@ -27245,7 +27010,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "error",
-                "errorMessage": "Provider stopped with: error (server error)",
+                "errorMessage": "Provider stopped with: error",
                 "durationMs": 2,
                 "thinkingLevel": "off"
               }
@@ -27284,7 +27049,7 @@
             "stopReason": "error",
             "responseId": "chatcmpl-strict",
             "rawStopReason": "error",
-            "errorMessage": "Provider stopped with: error (server error)"
+            "errorMessage": "Provider stopped with: error"
           }
         },
         {
@@ -27404,8 +27169,8 @@
             "stopReason": "error",
             "responseId": "chatcmpl-strict",
             "rawStopReason": "error",
-            "errorMessage": "Provider stopped with: error (server error)",
-            "durationMs": 28,
+            "errorMessage": "Provider stopped with: error",
+            "durationMs": 27,
             "thinkingLevel": "off"
           }
         }
@@ -27526,7 +27291,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "error",
-                "errorMessage": "Provider stopped with: error (server error)"
+                "errorMessage": "Provider stopped with: error"
               }
             },
             {
@@ -27560,7 +27325,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "error",
-                "errorMessage": "Provider stopped with: error (server error)"
+                "errorMessage": "Provider stopped with: error"
               }
             },
             {
@@ -27594,8 +27359,8 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "error",
-                "errorMessage": "Provider stopped with: error (server error)",
-                "durationMs": 154
+                "errorMessage": "Provider stopped with: error",
+                "durationMs": 152
               }
             },
             {
@@ -27629,8 +27394,8 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "error",
-                "errorMessage": "Provider stopped with: error (server error)",
-                "durationMs": 154
+                "errorMessage": "Provider stopped with: error",
+                "durationMs": 152
               }
             }
           ]
@@ -27732,7 +27497,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "error",
-                "errorMessage": "Provider stopped with: error (server error)",
+                "errorMessage": "Provider stopped with: error",
                 "durationMs": 153
               }
             },
@@ -27767,7 +27532,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "error",
-                "errorMessage": "Provider stopped with: error (server error)",
+                "errorMessage": "Provider stopped with: error",
                 "durationMs": 153
               }
             },
@@ -27802,7 +27567,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "error",
-                "errorMessage": "Provider stopped with: error (server error)",
+                "errorMessage": "Provider stopped with: error",
                 "durationMs": 153
               }
             },
@@ -27837,7 +27602,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "error",
-                "errorMessage": "Provider stopped with: error (server error)",
+                "errorMessage": "Provider stopped with: error",
                 "durationMs": 153
               }
             },
@@ -27872,7 +27637,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "error",
-                "errorMessage": "Provider stopped with: error (server error)",
+                "errorMessage": "Provider stopped with: error",
                 "durationMs": 153
               }
             }
@@ -27995,7 +27760,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "error",
-                "errorMessage": "Provider stopped with: error (server error)"
+                "errorMessage": "Provider stopped with: error"
               }
             },
             {
@@ -28029,7 +27794,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "error",
-                "errorMessage": "Provider stopped with: error (server error)"
+                "errorMessage": "Provider stopped with: error"
               }
             },
             {
@@ -28063,7 +27828,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "error",
-                "errorMessage": "Provider stopped with: error (server error)",
+                "errorMessage": "Provider stopped with: error",
                 "durationMs": 153
               }
             },
@@ -28098,7 +27863,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "error",
-                "errorMessage": "Provider stopped with: error (server error)",
+                "errorMessage": "Provider stopped with: error",
                 "durationMs": 153,
                 "thinkingLevel": "off"
               }
@@ -28249,8 +28014,8 @@
             "stopReason": "error",
             "responseId": "chatcmpl-strict",
             "rawStopReason": "error",
-            "errorMessage": "Provider stopped with: error (server error)",
-            "durationMs": 173,
+            "errorMessage": "Provider stopped with: error",
+            "durationMs": 172,
             "thinkingLevel": "off"
           }
         }
@@ -28409,7 +28174,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "error",
-                "errorMessage": "Provider stopped with: error (server error)"
+                "errorMessage": "Provider stopped with: error"
               }
             },
             {
@@ -28443,8 +28208,8 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "error",
-                "errorMessage": "Provider stopped with: error (server error)",
-                "durationMs": 228
+                "errorMessage": "Provider stopped with: error",
+                "durationMs": 229
               }
             },
             {
@@ -28478,8 +28243,8 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "error",
-                "errorMessage": "Provider stopped with: error (server error)",
-                "durationMs": 228
+                "errorMessage": "Provider stopped with: error",
+                "durationMs": 229
               }
             }
           ]
@@ -28651,7 +28416,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "error",
-                "errorMessage": "Provider stopped with: error (server error)"
+                "errorMessage": "Provider stopped with: error"
               }
             },
             {
@@ -28685,8 +28450,8 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "error",
-                "errorMessage": "Provider stopped with: error (server error)",
-                "durationMs": 230
+                "errorMessage": "Provider stopped with: error",
+                "durationMs": 229
               }
             },
             {
@@ -28720,8 +28485,8 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "error",
-                "errorMessage": "Provider stopped with: error (server error)",
-                "durationMs": 230
+                "errorMessage": "Provider stopped with: error",
+                "durationMs": 229
               }
             }
           ]
@@ -28881,7 +28646,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "error",
-                "errorMessage": "Provider stopped with: error (server error)"
+                "errorMessage": "Provider stopped with: error"
               }
             },
             {
@@ -28915,8 +28680,8 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "error",
-                "errorMessage": "Provider stopped with: error (server error)",
-                "durationMs": 228
+                "errorMessage": "Provider stopped with: error",
+                "durationMs": 227
               }
             },
             {
@@ -28950,8 +28715,8 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "error",
-                "errorMessage": "Provider stopped with: error (server error)",
-                "durationMs": 228,
+                "errorMessage": "Provider stopped with: error",
+                "durationMs": 227,
                 "thinkingLevel": "off"
               }
             }
@@ -29101,8 +28866,8 @@
             "stopReason": "error",
             "responseId": "chatcmpl-strict",
             "rawStopReason": "error",
-            "errorMessage": "Provider stopped with: error (server error)",
-            "durationMs": 252,
+            "errorMessage": "Provider stopped with: error",
+            "durationMs": 249,
             "thinkingLevel": "off"
           }
         }
@@ -29273,7 +29038,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "error",
-                "errorMessage": "Provider stopped with: error (server error)"
+                "errorMessage": "Provider stopped with: error"
               }
             },
             {
@@ -29307,8 +29072,8 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "error",
-                "errorMessage": "Provider stopped with: error (server error)",
-                "durationMs": 379
+                "errorMessage": "Provider stopped with: error",
+                "durationMs": 378
               }
             },
             {
@@ -29342,8 +29107,8 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "error",
-                "errorMessage": "Provider stopped with: error (server error)",
-                "durationMs": 379
+                "errorMessage": "Provider stopped with: error",
+                "durationMs": 378
               }
             }
           ]
@@ -29527,7 +29292,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "error",
-                "errorMessage": "Provider stopped with: error (server error)"
+                "errorMessage": "Provider stopped with: error"
               }
             },
             {
@@ -29561,8 +29326,8 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "error",
-                "errorMessage": "Provider stopped with: error (server error)",
-                "durationMs": 383
+                "errorMessage": "Provider stopped with: error",
+                "durationMs": 378
               }
             },
             {
@@ -29596,8 +29361,8 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "error",
-                "errorMessage": "Provider stopped with: error (server error)",
-                "durationMs": 383
+                "errorMessage": "Provider stopped with: error",
+                "durationMs": 378
               }
             }
           ]
@@ -29769,7 +29534,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "error",
-                "errorMessage": "Provider stopped with: error (server error)"
+                "errorMessage": "Provider stopped with: error"
               }
             },
             {
@@ -29803,8 +29568,8 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "error",
-                "errorMessage": "Provider stopped with: error (server error)",
-                "durationMs": 381
+                "errorMessage": "Provider stopped with: error",
+                "durationMs": 377
               }
             },
             {
@@ -29838,8 +29603,8 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "error",
-                "errorMessage": "Provider stopped with: error (server error)",
-                "durationMs": 381,
+                "errorMessage": "Provider stopped with: error",
+                "durationMs": 377,
                 "thinkingLevel": "off"
               }
             }
@@ -29989,8 +29754,8 @@
             "stopReason": "error",
             "responseId": "chatcmpl-strict",
             "rawStopReason": "error",
-            "errorMessage": "Provider stopped with: error (server error)",
-            "durationMs": 404,
+            "errorMessage": "Provider stopped with: error",
+            "durationMs": 400,
             "thinkingLevel": "off"
           }
         }
@@ -30113,7 +29878,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "error",
-                "errorMessage": "Provider stopped with: error (server error)"
+                "errorMessage": "Provider stopped with: error"
               }
             },
             {
@@ -30147,7 +29912,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "error",
-                "errorMessage": "Provider stopped with: error (server error)"
+                "errorMessage": "Provider stopped with: error"
               }
             },
             {
@@ -30181,8 +29946,8 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "error",
-                "errorMessage": "Provider stopped with: error (server error)",
-                "durationMs": 305
+                "errorMessage": "Provider stopped with: error",
+                "durationMs": 304
               }
             },
             {
@@ -30216,8 +29981,8 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "error",
-                "errorMessage": "Provider stopped with: error (server error)",
-                "durationMs": 305
+                "errorMessage": "Provider stopped with: error",
+                "durationMs": 304
               }
             }
           ]
@@ -30321,7 +30086,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "error",
-                "errorMessage": "Provider stopped with: error (server error)"
+                "errorMessage": "Provider stopped with: error"
               }
             },
             {
@@ -30355,7 +30120,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "error",
-                "errorMessage": "Provider stopped with: error (server error)"
+                "errorMessage": "Provider stopped with: error"
               }
             },
             {
@@ -30389,8 +30154,8 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "error",
-                "errorMessage": "Provider stopped with: error (server error)",
-                "durationMs": 306
+                "errorMessage": "Provider stopped with: error",
+                "durationMs": 305
               }
             },
             {
@@ -30424,8 +30189,8 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "error",
-                "errorMessage": "Provider stopped with: error (server error)",
-                "durationMs": 306
+                "errorMessage": "Provider stopped with: error",
+                "durationMs": 305
               }
             },
             {
@@ -30459,8 +30224,8 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "error",
-                "errorMessage": "Provider stopped with: error (server error)",
-                "durationMs": 306
+                "errorMessage": "Provider stopped with: error",
+                "durationMs": 305
               }
             }
           ]
@@ -30584,7 +30349,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "error",
-                "errorMessage": "Provider stopped with: error (server error)"
+                "errorMessage": "Provider stopped with: error"
               }
             },
             {
@@ -30618,7 +30383,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "error",
-                "errorMessage": "Provider stopped with: error (server error)"
+                "errorMessage": "Provider stopped with: error"
               }
             },
             {
@@ -30652,8 +30417,8 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "error",
-                "errorMessage": "Provider stopped with: error (server error)",
-                "durationMs": 305
+                "errorMessage": "Provider stopped with: error",
+                "durationMs": 304
               }
             },
             {
@@ -30687,8 +30452,8 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "error",
-                "errorMessage": "Provider stopped with: error (server error)",
-                "durationMs": 305,
+                "errorMessage": "Provider stopped with: error",
+                "durationMs": 304,
                 "thinkingLevel": "off"
               }
             }
@@ -30838,8 +30603,8 @@
             "stopReason": "error",
             "responseId": "chatcmpl-strict",
             "rawStopReason": "error",
-            "errorMessage": "Provider stopped with: error (server error)",
-            "durationMs": 329,
+            "errorMessage": "Provider stopped with: error",
+            "durationMs": 325,
             "thinkingLevel": "off"
           }
         }
@@ -30990,7 +30755,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "errorMessage": "Mistral stream ended without a finish reason",
-                "durationMs": 4
+                "durationMs": 3
               }
             },
             {
@@ -31024,7 +30789,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "errorMessage": "Mistral stream ended without a finish reason",
-                "durationMs": 4
+                "durationMs": 3
               }
             }
           ]
@@ -31545,7 +31310,7 @@
             "stopReason": "error",
             "responseId": "chatcmpl-strict",
             "errorMessage": "Mistral stream ended without a finish reason",
-            "durationMs": 29,
+            "durationMs": 27,
             "thinkingLevel": "off"
           }
         }
@@ -31696,7 +31461,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "errorMessage": "Mistral stream ended without a finish reason",
-                "durationMs": 154
+                "durationMs": 153
               }
             },
             {
@@ -31730,7 +31495,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "errorMessage": "Mistral stream ended without a finish reason",
-                "durationMs": 154
+                "durationMs": 153
               }
             }
           ]
@@ -32239,7 +32004,7 @@
             "stopReason": "error",
             "responseId": "chatcmpl-strict",
             "errorMessage": "Mistral stream ended without a finish reason",
-            "durationMs": 176,
+            "durationMs": 172,
             "thinkingLevel": "off"
           }
         }
@@ -32585,7 +32350,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "errorMessage": "Mistral stream ended without a finish reason",
-                "durationMs": 179
+                "durationMs": 178
               }
             },
             {
@@ -32619,7 +32384,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "errorMessage": "Mistral stream ended without a finish reason",
-                "durationMs": 179
+                "durationMs": 178
               }
             }
           ]
@@ -32771,7 +32536,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "errorMessage": "Mistral stream ended without a finish reason",
-                "durationMs": 178
+                "durationMs": 177
               }
             },
             {
@@ -32805,7 +32570,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "errorMessage": "Mistral stream ended without a finish reason",
-                "durationMs": 178,
+                "durationMs": 177,
                 "thinkingLevel": "off"
               }
             }
@@ -32933,7 +32698,7 @@
             "stopReason": "error",
             "responseId": "chatcmpl-strict",
             "errorMessage": "Mistral stream ended without a finish reason",
-            "durationMs": 199,
+            "durationMs": 196,
             "thinkingLevel": "off"
           }
         }
@@ -33287,7 +33052,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "errorMessage": "Mistral stream ended without a finish reason",
-                "durationMs": 228
+                "durationMs": 227
               }
             },
             {
@@ -33321,7 +33086,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "errorMessage": "Mistral stream ended without a finish reason",
-                "durationMs": 228
+                "durationMs": 227
               }
             }
           ]
@@ -33477,7 +33242,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "errorMessage": "Mistral stream ended without a finish reason",
-                "durationMs": 228
+                "durationMs": 229
               }
             },
             {
@@ -33511,7 +33276,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "errorMessage": "Mistral stream ended without a finish reason",
-                "durationMs": 228,
+                "durationMs": 229,
                 "thinkingLevel": "off"
               }
             }
@@ -33639,7 +33404,7 @@
             "stopReason": "error",
             "responseId": "chatcmpl-strict",
             "errorMessage": "Mistral stream ended without a finish reason",
-            "durationMs": 248,
+            "durationMs": 247,
             "thinkingLevel": "off"
           }
         }
@@ -33790,7 +33555,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "errorMessage": "Mistral stream ended without a finish reason",
-                "durationMs": 455
+                "durationMs": 454
               }
             },
             {
@@ -33824,7 +33589,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "errorMessage": "Mistral stream ended without a finish reason",
-                "durationMs": 455
+                "durationMs": 454
               }
             }
           ]
@@ -33985,7 +33750,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "errorMessage": "Mistral stream ended without a finish reason",
-                "durationMs": 454
+                "durationMs": 455
               }
             },
             {
@@ -34019,7 +33784,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "errorMessage": "Mistral stream ended without a finish reason",
-                "durationMs": 454
+                "durationMs": 455
               }
             }
           ]
@@ -34171,7 +33936,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "errorMessage": "Mistral stream ended without a finish reason",
-                "durationMs": 454
+                "durationMs": 455
               }
             },
             {
@@ -34205,7 +33970,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "errorMessage": "Mistral stream ended without a finish reason",
-                "durationMs": 454,
+                "durationMs": 455,
                 "thinkingLevel": "off"
               }
             }
@@ -34333,7 +34098,7 @@
             "stopReason": "error",
             "responseId": "chatcmpl-strict",
             "errorMessage": "Mistral stream ended without a finish reason",
-            "durationMs": 474,
+            "durationMs": 472,
             "thinkingLevel": "off"
           }
         }
@@ -35421,7 +35186,7 @@
                 "stopReason": "stop",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "stop",
-                "durationMs": 154
+                "durationMs": 153
               }
             },
             {
@@ -35456,7 +35221,7 @@
                 "stopReason": "stop",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "stop",
-                "durationMs": 154
+                "durationMs": 153
               }
             }
           ]
@@ -35612,7 +35377,7 @@
                 "stopReason": "stop",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "stop",
-                "durationMs": 153
+                "durationMs": 152
               }
             },
             {
@@ -35647,7 +35412,7 @@
                 "stopReason": "stop",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "stop",
-                "durationMs": 153,
+                "durationMs": 152,
                 "thinkingLevel": "off"
               }
             }
@@ -35779,7 +35544,7 @@
             "stopReason": "stop",
             "responseId": "chatcmpl-strict",
             "rawStopReason": "stop",
-            "durationMs": 174,
+            "durationMs": 172,
             "thinkingLevel": "off"
           }
         }
@@ -35934,7 +35699,7 @@
                 "stopReason": "stop",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "stop",
-                "durationMs": 204
+                "durationMs": 202
               }
             },
             {
@@ -35969,7 +35734,7 @@
                 "stopReason": "stop",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "stop",
-                "durationMs": 204
+                "durationMs": 202
               }
             }
           ]
@@ -36490,7 +36255,7 @@
             "stopReason": "stop",
             "responseId": "chatcmpl-strict",
             "rawStopReason": "stop",
-            "durationMs": 222,
+            "durationMs": 220,
             "thinkingLevel": "off"
           }
         }
@@ -36657,7 +36422,7 @@
                 "stopReason": "stop",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "stop",
-                "durationMs": 355
+                "durationMs": 354
               }
             },
             {
@@ -36692,7 +36457,7 @@
                 "stopReason": "stop",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "stop",
-                "durationMs": 355
+                "durationMs": 354
               }
             }
           ]
@@ -37072,7 +36837,7 @@
                 "stopReason": "stop",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "stop",
-                "durationMs": 352
+                "durationMs": 355
               }
             },
             {
@@ -37107,7 +36872,7 @@
                 "stopReason": "stop",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "stop",
-                "durationMs": 352,
+                "durationMs": 355,
                 "thinkingLevel": "off"
               }
             }
@@ -37237,7 +37002,7 @@
             "stopReason": "stop",
             "responseId": "chatcmpl-strict",
             "rawStopReason": "stop",
-            "durationMs": 375,
+            "durationMs": 372,
             "thinkingLevel": "off"
           }
         }
@@ -37392,7 +37157,7 @@
                 "stopReason": "stop",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "stop",
-                "durationMs": 453
+                "durationMs": 454
               }
             },
             {
@@ -37427,7 +37192,7 @@
                 "stopReason": "stop",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "stop",
-                "durationMs": 453
+                "durationMs": 454
               }
             }
           ]
@@ -37785,7 +37550,7 @@
                 "stopReason": "stop",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "stop",
-                "durationMs": 455
+                "durationMs": 452
               }
             },
             {
@@ -37820,7 +37585,7 @@
                 "stopReason": "stop",
                 "responseId": "chatcmpl-strict",
                 "rawStopReason": "stop",
-                "durationMs": 455,
+                "durationMs": 452,
                 "thinkingLevel": "off"
               }
             }
@@ -38167,7 +37932,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "errorMessage": "Unexpected end of JSON input",
-                "durationMs": 4
+                "durationMs": 3
               }
             },
             {
@@ -38201,7 +37966,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "errorMessage": "Unexpected end of JSON input",
-                "durationMs": 4
+                "durationMs": 3
               }
             },
             {
@@ -38235,7 +38000,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "errorMessage": "Unexpected end of JSON input",
-                "durationMs": 4
+                "durationMs": 3
               }
             },
             {
@@ -38269,7 +38034,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "errorMessage": "Unexpected end of JSON input",
-                "durationMs": 4
+                "durationMs": 3
               }
             }
           ]
@@ -38386,7 +38151,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "errorMessage": "Unexpected end of JSON input",
-                "durationMs": 3
+                "durationMs": 2
               }
             },
             {
@@ -38420,7 +38185,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "errorMessage": "Unexpected end of JSON input",
-                "durationMs": 3,
+                "durationMs": 2,
                 "thinkingLevel": "off"
               }
             }
@@ -38458,7 +38223,7 @@
             "stopReason": "error",
             "responseId": "chatcmpl-strict",
             "errorMessage": "Unexpected end of JSON input",
-            "durationMs": 29
+            "durationMs": 27
           }
         },
         {
@@ -38534,7 +38299,7 @@
             "stopReason": "error",
             "responseId": "chatcmpl-strict",
             "errorMessage": "Unexpected end of JSON input",
-            "durationMs": 29,
+            "durationMs": 27,
             "thinkingLevel": "off"
           }
         }
@@ -38775,7 +38540,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "errorMessage": "Unexpected end of JSON input",
-                "durationMs": 154
+                "durationMs": 152
               }
             },
             {
@@ -38809,7 +38574,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "errorMessage": "Unexpected end of JSON input",
-                "durationMs": 154
+                "durationMs": 152
               }
             },
             {
@@ -38843,7 +38608,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "errorMessage": "Unexpected end of JSON input",
-                "durationMs": 154
+                "durationMs": 152
               }
             }
           ]
@@ -38960,7 +38725,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "errorMessage": "Unexpected end of JSON input",
-                "durationMs": 153
+                "durationMs": 151
               }
             },
             {
@@ -38994,7 +38759,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "errorMessage": "Unexpected end of JSON input",
-                "durationMs": 153,
+                "durationMs": 151,
                 "thinkingLevel": "off"
               }
             }
@@ -39100,7 +38865,7 @@
             "stopReason": "error",
             "responseId": "chatcmpl-strict",
             "errorMessage": "Unexpected end of JSON input",
-            "durationMs": 174,
+            "durationMs": 171,
             "thinkingLevel": "off"
           }
         }
@@ -39407,7 +39172,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "errorMessage": "Unexpected end of JSON input",
-                "durationMs": 179
+                "durationMs": 178
               }
             }
           ]
@@ -39558,7 +39323,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "errorMessage": "Unexpected end of JSON input",
-                "durationMs": 176,
+                "durationMs": 178,
                 "thinkingLevel": "off"
               }
             }
@@ -39664,7 +39429,7 @@
             "stopReason": "error",
             "responseId": "chatcmpl-strict",
             "errorMessage": "Unexpected end of JSON input",
-            "durationMs": 202,
+            "durationMs": 200,
             "thinkingLevel": "off"
           }
         }
@@ -39818,7 +39583,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "errorMessage": "Unexpected end of JSON input",
-                "durationMs": 230
+                "durationMs": 228
               }
             }
           ]
@@ -39979,7 +39744,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "errorMessage": "Unexpected end of JSON input",
-                "durationMs": 229
+                "durationMs": 227
               }
             }
           ]
@@ -40134,7 +39899,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "errorMessage": "Unexpected end of JSON input",
-                "durationMs": 228,
+                "durationMs": 229,
                 "thinkingLevel": "off"
               }
             }
@@ -40240,7 +40005,7 @@
             "stopReason": "error",
             "responseId": "chatcmpl-strict",
             "errorMessage": "Unexpected end of JSON input",
-            "durationMs": 252,
+            "durationMs": 251,
             "thinkingLevel": "off"
           }
         }
@@ -40356,7 +40121,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "errorMessage": "Unexpected end of JSON input",
-                "durationMs": 155
+                "durationMs": 153
               }
             },
             {
@@ -40390,7 +40155,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "errorMessage": "Unexpected end of JSON input",
-                "durationMs": 155
+                "durationMs": 153
               }
             }
           ]
@@ -40481,7 +40246,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "errorMessage": "Unexpected end of JSON input",
-                "durationMs": 157
+                "durationMs": 156
               }
             },
             {
@@ -40515,7 +40280,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "errorMessage": "Unexpected end of JSON input",
-                "durationMs": 157
+                "durationMs": 156
               }
             },
             {
@@ -40549,7 +40314,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "errorMessage": "Unexpected end of JSON input",
-                "durationMs": 157
+                "durationMs": 156
               }
             }
           ]
@@ -40666,7 +40431,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "errorMessage": "Unexpected end of JSON input",
-                "durationMs": 153
+                "durationMs": 154
               }
             },
             {
@@ -40700,7 +40465,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "errorMessage": "Unexpected end of JSON input",
-                "durationMs": 153,
+                "durationMs": 154,
                 "thinkingLevel": "off"
               }
             }
@@ -40806,7 +40571,7 @@
             "stopReason": "error",
             "responseId": "chatcmpl-strict",
             "errorMessage": "Unexpected end of JSON input",
-            "durationMs": 178,
+            "durationMs": 176,
             "thinkingLevel": "off"
           }
         }
@@ -41019,7 +40784,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "errorMessage": "Unexpected token 'o', \"oops\" is not valid JSON",
-                "durationMs": 3
+                "durationMs": 2
               }
             },
             {
@@ -41053,7 +40818,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "errorMessage": "Unexpected token 'o', \"oops\" is not valid JSON",
-                "durationMs": 3
+                "durationMs": 2
               }
             },
             {
@@ -41087,7 +40852,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "errorMessage": "Unexpected token 'o', \"oops\" is not valid JSON",
-                "durationMs": 3
+                "durationMs": 2
               }
             },
             {
@@ -41121,7 +40886,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "errorMessage": "Unexpected token 'o', \"oops\" is not valid JSON",
-                "durationMs": 3
+                "durationMs": 2
               }
             }
           ]
@@ -41309,7 +41074,7 @@
             "stopReason": "error",
             "responseId": "chatcmpl-strict",
             "errorMessage": "Unexpected token 'o', \"oops\" is not valid JSON",
-            "durationMs": 29
+            "durationMs": 27
           }
         },
         {
@@ -41385,7 +41150,7 @@
             "stopReason": "error",
             "responseId": "chatcmpl-strict",
             "errorMessage": "Unexpected token 'o', \"oops\" is not valid JSON",
-            "durationMs": 29,
+            "durationMs": 27,
             "thinkingLevel": "off"
           }
         }
@@ -41500,7 +41265,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "errorMessage": "Unexpected token 'o', \"oops\" is not valid JSON",
-                "durationMs": 154
+                "durationMs": 153
               }
             },
             {
@@ -41534,7 +41299,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "errorMessage": "Unexpected token 'o', \"oops\" is not valid JSON",
-                "durationMs": 154
+                "durationMs": 153
               }
             }
           ]
@@ -41808,7 +41573,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "errorMessage": "Unexpected token 'o', \"oops\" is not valid JSON",
-                "durationMs": 152
+                "durationMs": 153
               }
             },
             {
@@ -41842,7 +41607,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "errorMessage": "Unexpected token 'o', \"oops\" is not valid JSON",
-                "durationMs": 152,
+                "durationMs": 153,
                 "thinkingLevel": "off"
               }
             }
@@ -41948,7 +41713,7 @@
             "stopReason": "error",
             "responseId": "chatcmpl-strict",
             "errorMessage": "Unexpected token 'o', \"oops\" is not valid JSON",
-            "durationMs": 175,
+            "durationMs": 171,
             "thinkingLevel": "off"
           }
         }
@@ -42253,7 +42018,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "errorMessage": "Unexpected token 'o', \"oops\" is not valid JSON",
-                "durationMs": 178
+                "durationMs": 177
               }
             }
           ]
@@ -42403,7 +42168,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "errorMessage": "Unexpected token 'o', \"oops\" is not valid JSON",
-                "durationMs": 179,
+                "durationMs": 177,
                 "thinkingLevel": "off"
               }
             }
@@ -42509,7 +42274,7 @@
             "stopReason": "error",
             "responseId": "chatcmpl-strict",
             "errorMessage": "Unexpected token 'o', \"oops\" is not valid JSON",
-            "durationMs": 201,
+            "durationMs": 200,
             "thinkingLevel": "off"
           }
         }
@@ -42662,7 +42427,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "errorMessage": "Unexpected token 'o', \"oops\" is not valid JSON",
-                "durationMs": 229
+                "durationMs": 227
               }
             }
           ]
@@ -42976,7 +42741,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "errorMessage": "Unexpected token 'o', \"oops\" is not valid JSON",
-                "durationMs": 229,
+                "durationMs": 227,
                 "thinkingLevel": "off"
               }
             }
@@ -43082,7 +42847,7 @@
             "stopReason": "error",
             "responseId": "chatcmpl-strict",
             "errorMessage": "Unexpected token 'o', \"oops\" is not valid JSON",
-            "durationMs": 253,
+            "durationMs": 249,
             "thinkingLevel": "off"
           }
         }
@@ -43197,7 +42962,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "errorMessage": "Unexpected token 'o', \"oops\" is not valid JSON",
-                "durationMs": 153
+                "durationMs": 152
               }
             },
             {
@@ -43231,7 +42996,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "errorMessage": "Unexpected token 'o', \"oops\" is not valid JSON",
-                "durationMs": 153
+                "durationMs": 152
               }
             }
           ]
@@ -43321,7 +43086,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "errorMessage": "Unexpected token 'o', \"oops\" is not valid JSON",
-                "durationMs": 153
+                "durationMs": 152
               }
             },
             {
@@ -43355,7 +43120,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "errorMessage": "Unexpected token 'o', \"oops\" is not valid JSON",
-                "durationMs": 153
+                "durationMs": 152
               }
             },
             {
@@ -43389,7 +43154,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "errorMessage": "Unexpected token 'o', \"oops\" is not valid JSON",
-                "durationMs": 153
+                "durationMs": 152
               }
             }
           ]
@@ -43505,7 +43270,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "errorMessage": "Unexpected token 'o', \"oops\" is not valid JSON",
-                "durationMs": 153
+                "durationMs": 151
               }
             },
             {
@@ -43539,7 +43304,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "errorMessage": "Unexpected token 'o', \"oops\" is not valid JSON",
-                "durationMs": 153,
+                "durationMs": 151,
                 "thinkingLevel": "off"
               }
             }
@@ -43645,7 +43410,7 @@
             "stopReason": "error",
             "responseId": "chatcmpl-strict",
             "errorMessage": "Unexpected token 'o', \"oops\" is not valid JSON",
-            "durationMs": 178,
+            "durationMs": 175,
             "thinkingLevel": "off"
           }
         }
@@ -43761,7 +43526,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "errorMessage": "Invalid Mistral streaming event",
-                "durationMs": 3
+                "durationMs": 2
               }
             },
             {
@@ -43795,7 +43560,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "errorMessage": "Invalid Mistral streaming event",
-                "durationMs": 3
+                "durationMs": 2
               }
             }
           ]
@@ -44151,7 +43916,7 @@
             "stopReason": "error",
             "responseId": "chatcmpl-strict",
             "errorMessage": "Invalid Mistral streaming event",
-            "durationMs": 28
+            "durationMs": 27
           }
         },
         {
@@ -44227,7 +43992,7 @@
             "stopReason": "error",
             "responseId": "chatcmpl-strict",
             "errorMessage": "Invalid Mistral streaming event",
-            "durationMs": 28,
+            "durationMs": 27,
             "thinkingLevel": "off"
           }
         }
@@ -44468,7 +44233,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "errorMessage": "Invalid Mistral streaming event",
-                "durationMs": 154
+                "durationMs": 152
               }
             },
             {
@@ -44502,7 +44267,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "errorMessage": "Invalid Mistral streaming event",
-                "durationMs": 154
+                "durationMs": 152
               }
             },
             {
@@ -44536,7 +44301,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "errorMessage": "Invalid Mistral streaming event",
-                "durationMs": 154
+                "durationMs": 152
               }
             }
           ]
@@ -44653,7 +44418,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "errorMessage": "Invalid Mistral streaming event",
-                "durationMs": 153
+                "durationMs": 152
               }
             },
             {
@@ -44687,7 +44452,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "errorMessage": "Invalid Mistral streaming event",
-                "durationMs": 153,
+                "durationMs": 152,
                 "thinkingLevel": "off"
               }
             }
@@ -44793,7 +44558,7 @@
             "stopReason": "error",
             "responseId": "chatcmpl-strict",
             "errorMessage": "Invalid Mistral streaming event",
-            "durationMs": 175,
+            "durationMs": 172,
             "thinkingLevel": "off"
           }
         }
@@ -44943,7 +44708,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "errorMessage": "Invalid Mistral streaming event",
-                "durationMs": 179
+                "durationMs": 178
               }
             }
           ]
@@ -45100,7 +44865,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "errorMessage": "Invalid Mistral streaming event",
-                "durationMs": 178
+                "durationMs": 177
               }
             }
           ]
@@ -45251,7 +45016,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "errorMessage": "Invalid Mistral streaming event",
-                "durationMs": 177,
+                "durationMs": 178,
                 "thinkingLevel": "off"
               }
             }
@@ -45357,7 +45122,7 @@
             "stopReason": "error",
             "responseId": "chatcmpl-strict",
             "errorMessage": "Invalid Mistral streaming event",
-            "durationMs": 203,
+            "durationMs": 199,
             "thinkingLevel": "off"
           }
         }
@@ -45511,7 +45276,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "errorMessage": "Invalid Mistral streaming event",
-                "durationMs": 228
+                "durationMs": 227
               }
             }
           ]
@@ -45672,7 +45437,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "errorMessage": "Invalid Mistral streaming event",
-                "durationMs": 230
+                "durationMs": 229
               }
             }
           ]
@@ -45827,7 +45592,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "errorMessage": "Invalid Mistral streaming event",
-                "durationMs": 228,
+                "durationMs": 227,
                 "thinkingLevel": "off"
               }
             }
@@ -45933,7 +45698,7 @@
             "stopReason": "error",
             "responseId": "chatcmpl-strict",
             "errorMessage": "Invalid Mistral streaming event",
-            "durationMs": 253,
+            "durationMs": 250,
             "thinkingLevel": "off"
           }
         }
@@ -46174,7 +45939,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "errorMessage": "Invalid Mistral streaming event",
-                "durationMs": 153
+                "durationMs": 152
               }
             },
             {
@@ -46208,7 +45973,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "errorMessage": "Invalid Mistral streaming event",
-                "durationMs": 153
+                "durationMs": 152
               }
             },
             {
@@ -46242,7 +46007,7 @@
                 "stopReason": "error",
                 "responseId": "chatcmpl-strict",
                 "errorMessage": "Invalid Mistral streaming event",
-                "durationMs": 153
+                "durationMs": 152
               }
             }
           ]
@@ -46499,7 +46264,7 @@
             "stopReason": "error",
             "responseId": "chatcmpl-strict",
             "errorMessage": "Invalid Mistral streaming event",
-            "durationMs": 177,
+            "durationMs": 175,
             "thinkingLevel": "off"
           }
         }

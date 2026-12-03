@@ -1,5 +1,8 @@
 package coding
 
+// Ports packages/coding-agent/src/core/sdk.ts (createAgent's initial state, convertToLlm and thinking-level restore).
+// Ports packages/coding-agent/src/core/agent-session-runtime.ts (teardownCurrent's session_shutdown emission).
+
 import (
 	"context"
 	"errors"
@@ -8,7 +11,6 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"reflect"
 	"runtime/debug"
 	"slices"
 	"strings"
@@ -27,6 +29,7 @@ import (
 	icodingagent "github.com/MichaelKinsy/PiG/internal/codingagent"
 	"github.com/MichaelKinsy/PiG/internal/codingagent/compaction"
 	"github.com/MichaelKinsy/PiG/internal/codingagent/tools"
+	"github.com/MichaelKinsy/PiG/internal/compactprogress"
 	"github.com/MichaelKinsy/PiG/internal/imageprocessing"
 	"github.com/MichaelKinsy/PiG/internal/jsstring"
 )
@@ -96,9 +99,10 @@ type Session struct {
 	rebindSession            func(context.Context, extension.SessionStartEvent) error
 	beforeSessionReplacement func(context.Context) error
 	services                 *AgentSessionServices
-	inner                    *icodingagent.Session
-	contextUsageMu           sync.Mutex
-	contextUsageMemo         contextUsageMemo
+	// inner is the session log. ReplaceInner stores it under mu, while ID, Path, CWD and Inner read it from any goroutine without mu (a host call reads the id while a swap holds mu through the host report), so it is read and stored atomically.
+	inner            atomic.Pointer[icodingagent.Session]
+	contextUsageMu   sync.Mutex
+	contextUsageMemo contextUsageMemo
 	// boundaryRecords are the entry records the latest boundary projection handed its dispatch.
 	boundaryRecords boundaryRecords
 	agent           *agent.Agent
@@ -108,17 +112,23 @@ type Session struct {
 	tools                   []agent.AgentTool
 	toolRegistryMu          sync.RWMutex
 	toolRegistry            sessionToolRegistry
+	hasPartialArgTools      atomic.Bool
+	partialArgs             partialArgsTracker
 	// pendingToolNames are tools of the restored or reloaded loadout that are not registered yet, such as tools of MCP servers that are still connecting, in insertion order. They are activated when they are registered, and dropped when SetActiveToolsByName deactivates a tool or the next agent run starts. toolRegistryMu guards them.
 	//
 	// upstream: agent-session.ts _pendingToolNames
 	pendingToolNames []string
-	modelRuntime     *ModelRuntime
-	modelRegistry    *ModelRegistry
-	sessionDir       string
-	noSession        bool
-	scopedModels     sessionScopedModels
-	runnerMu         sync.RWMutex
-	runner           *inproc.Runner // extension runner for event dispatch
+	// restoredToolNames is the restored or reloaded loadout that pendingToolNames belongs to. toolRegistryMu guards it.
+	//
+	// upstream: agent-session.ts _restoredToolNames
+	restoredToolNames []string
+	modelRuntime      *ModelRuntime
+	modelRegistry     *ModelRegistry
+	sessionDir        string
+	noSession         atomic.Bool // whether the installed log has no file: ReplaceInner stores it under mu, /new, /fork and Clone read it without mu
+	scopedModels      sessionScopedModels
+	runnerMu          sync.RWMutex
+	runner            *inproc.Runner // extension runner for event dispatch
 	// sharedRunner is the Runtime- or Clone-source-owned runner this Session borrowed; its owner invalidates it.
 	sharedRunner *inproc.Runner
 	// extensionHost is the extension host of the Runtime that created the Session (Session.ExtensionHost).
@@ -138,6 +148,9 @@ type Session struct {
 	closeDone         chan struct{}
 	closeOnce         sync.Once
 	replicatedState   changeobservers.Observers
+	// replicatedBegin and replicatedEnd bracket a change of the identity state (model, session id, name, file): the first runs before the change is visible, the second after replicatedState reported it (beginReplicatedChange).
+	replicatedBegin changeobservers.Observers
+	replicatedEnd   changeobservers.Observers
 	// successorOwnsResources makes Close leave the session-ID keyed provider resources alone: the Session that replaced this one carries the same ID and owns them now.
 	successorOwnsResources atomic.Bool
 	// eventsDone ends the Session event executor: the forwarder stops, the
@@ -151,13 +164,15 @@ type Session struct {
 	queued atomic.Int64
 	// executorEnded is set under execMu once the executor stopped and closed events.
 	executorEnded bool
-	// discardEvents is set by DiscardEvents: no Events consumer exists, so nothing is sent on events and barriers are acknowledged when they execute.
-	discardEvents       atomic.Bool
+	// eventsSubscribed is set by Events: a consumer exists, so events are sent on events. Until then, as for a Pi session with no listener, an event reaches nobody and a barrier is acknowledged when it executes. DiscardEvents clears it.
+	eventsSubscribed    atomic.Bool
 	modelChangeMu       sync.Mutex
 	detachModelObserver func()
 	detachAgentEvents   func()
 	// agentEventHold holds the Agent at its next event while a termination signal's disposal runs; see HoldAgentEvents.
 	agentEventHold agentEventHold
+	// eventRegions reports the tasks of Pi's event loop that a run of the interactive mode executes, as markers on Events; see sessionEventRegions.
+	eventRegions sessionEventRegions
 
 	// Only the admitted Agent run reads or changes actionable-boundary state.
 	boundaryTurnIndex         int
@@ -166,22 +181,29 @@ type Session struct {
 	lastAssistantMessage      *agent.AssistantMessage
 	// boundaryEncodings keeps the encodings of the latest boundary preview's messages for the next dispatch.
 	boundaryEncodings boundarywire.Encodings
+	// contextEncodings and contextWithSystemEncodings keep the encodings of the conversation's messages from one model request to the next, for the context and the context_with_system dispatch.
+	contextEncodings, contextWithSystemEncodings boundarywire.Encodings
 
 	mu sync.Mutex // protects Session state
 
 	// runState is the active run's streaming, abort, and idle state.
 	runState sessionRunState
 
-	resourceLoader atomic.Pointer[resourceLoaderRef]
-	// extensionBindings are the mode bindings the last BindExtensions call supplied; a reload applies them to the rebuilt runner (agent-session.ts hasBindings).
-	extensionBindings         atomic.Pointer[ExtensionBindings]
+	resourceLoader  atomic.Pointer[resourceLoaderRef]
+	ownedLoaderOnce sync.Once
+	// extensionBindings are the mode bindings the last BindExtensions call supplied; a reload applies them to the rebuilt runner.
+	extensionBindings atomic.Pointer[ExtensionBindings]
+	// extensionsBound is set by BindExtensions, with any bindings: a reload restarts the extensions only for a host that bound them (agent-session.ts _extensionsBound).
+	extensionsBound           atomic.Bool
 	extensionBindingsMu       sync.Mutex
 	extensionErrorUnsubscribe func()
 	baseSystemPrompt          atomic.Pointer[string]
 	baseSystemPromptOptions   atomic.Pointer[extension.BuildSystemPromptOptions]
+	systemPromptOptionsWatch  systemPromptOptionsWatch
 	systemPromptResources     atomic.Pointer[SystemPromptResources]
 	baseSystemSections        ai.OrderedSections
 	runPrompt                 atomic.Pointer[icodingagent.BeforeAgentStartRun]
+	runSystemPromptMemo       runSystemPromptMemo
 	structuredSystemPrompt    bool
 	// defaultSystemPrompt reports that the Session built its own prompt,
 	// which it rebuilds when the active tools change.
@@ -205,13 +227,14 @@ type Session struct {
 	// Compaction state.
 	// compacting is true while any compaction (manual or auto) is in flight.
 	manualCompacting      bool
-	compacting            atomic.Bool        // true while Compact() or runAutoCompaction() is in flight
-	compactMu             sync.Mutex         // protects compaction and tree-navigation ownership
-	compactCancel         context.CancelFunc // non-nil while Compact() or runAutoCompaction() is in flight
-	compactDone           chan struct{}      // closed when the current compaction releases ownership
-	compactAbortRequested bool               // cancellation arrived before compactCancel was installed
-	branchSumCancel       context.CancelFunc // non-nil while tree navigation owns its abortable operation
-	branchSumDone         chan struct{}      // closed when the current tree navigation releases ownership
+	compacting            atomic.Bool                              // true while Compact() or runAutoCompaction() is in flight
+	compactMu             sync.Mutex                               // protects compaction and tree-navigation ownership
+	compactCancel         context.CancelFunc                       // non-nil while Compact() or runAutoCompaction() is in flight
+	compactionProgress    atomic.Pointer[compactprogress.Progress] // the streamed-summary counter of the compaction in flight
+	compactDone           chan struct{}                            // closed when the current compaction releases ownership
+	compactAbortRequested bool                                     // cancellation arrived before compactCancel was installed
+	branchSumCancel       context.CancelFunc                       // non-nil while tree navigation owns its abortable operation
+	branchSumDone         chan struct{}                            // closed when the current tree navigation releases ownership
 
 	// overflowRecoveryAttempted prevents recursive overflow compaction.
 	// Set to true on the first overflow recovery attempt; any subsequent
@@ -223,10 +246,13 @@ type Session struct {
 
 	// retryAttempt counts committed automatic retries of the current retry
 	// sequence (agent-session.ts _retryAttempt).
-	retryAttempt  atomic.Int32
-	retryMu       sync.Mutex
-	retryCancel   *sessionRetryWait
-	retrySchedule func(func())
+	retryAttempt atomic.Int32
+	// retryPendingDecision caches what DefaultRetryDecider returned at noteAssistantMessageEnd for prepareRetry.
+	retryPendingMsg      *agent.AssistantMessage
+	retryPendingDecision *ai.RetryDecision
+	retryMu              sync.Mutex
+	retryCancel          *sessionRetryWait
+	retrySchedule        func(func())
 
 	// assistantEnds carries, in message_end order, what the agent goroutine
 	// decided when each assistant message persisted, for forwardAgentEvents to
@@ -243,16 +269,23 @@ type Session struct {
 	// messages persisted since.
 	entryIDsMu        sync.Mutex
 	entryIDsByMessage map[any]string
+	// messageSeqs numbers the messages extension events carry, so an extension process shares one object between the events and the session entry a message persists, as Pi does.
+	messageSeqs messageSequences
 
 	queueMu        sync.Mutex
 	queuedSteering []string
-	queuedFollowUp []string
+	// queuedImageMessages holds the queued user messages that carry images, keyed by the first block of their content, until delivery normalizes them (agent-session.ts _queuedMessagesWithImages).
+	queuedImageMessages sync.Map
+	queuedFollowUp      []string
 
 	// completer is the SimpleCompleter used by Compact and NavigateTree.
 	// nil → compaction.ProviderCompleter{} (real LLM call via s.Model()).
 	// Override in tests to inject a fake.
 	completer compaction.SimpleCompleter
 	streamFn  compaction.StreamFn
+	// runtimeStream is set on a session CreateAgentSession built: its agent's default stream resolves auth through modelRuntime itself
+	// (upstream markRuntimeStreamFunction, agent-session.ts), so summaries must not pre-resolve it.
+	runtimeStream bool
 
 	// agentStartMu guards agentStartMessages: the custom messages the last
 	// before_agent_start dispatch returned, waiting for the prompt they join.
@@ -348,6 +381,12 @@ type SessionOptions struct {
 	// codemode and tool_search; only tool_search can declare them
 	// (sdk.ts tools, agent-session.ts allowedToolNames).
 	AllowedTools map[string]struct{}
+
+	// ToolScope, when non-nil, is a Piglet's tool scope (pig additive, D23), compiled into the registry filter. The
+	// registry admits a tool only when AllowedTools and ExcludedTools (Pi's _isAllowedTool) and ToolScope all admit it,
+	// at every place _isAllowedTool applies: the definitions, the registry, getAllTools, activation and the refresh after
+	// a late registration. nil leaves the registry exactly as `--tools` and `--exclude-tools` leave it.
+	ToolScope *extension.ToolScope
 
 	// InitialActiveToolNames, when non-nil, are the tools active at start, in
 	// this order (agent-session.ts initialActiveToolNames). The active list
@@ -492,6 +531,13 @@ func NewSession(svcs *AgentSessionServices, opts SessionOptions) (*Session, erro
 			return nil, err
 		}
 	}
+	// If NewSession returns an error after acquiring an owned loader reference, release it so its Extension Host does not leak (D19).
+	var constructed *Session
+	defer func() {
+		if constructed == nil && resourceLoader.owned != nil {
+			resourceLoader.owned.release()
+		}
+	}()
 	if opts.Runner == nil {
 		// upstream: agent-session.ts _buildRuntime builds the ExtensionRunner over resourceLoader.getExtensions().
 		loaded := resourceLoader.loader.GetExtensions()
@@ -522,6 +568,11 @@ func NewSession(svcs *AgentSessionServices, opts SessionOptions) (*Session, erro
 		if thinkingBudgets == nil {
 			thinkingBudgets = &ai.ThinkingBudgets{}
 		}
+	}
+	// sdk.ts:435 gives the Agent settingsManager.getTransport(), which is "auto" unless the settings name one (settings-defaults.ts:5); a Transport the caller names takes its place.
+	transport := opts.Transport
+	if transport == "" {
+		transport = ai.Transport(svcs.SettingsManager().GetTransport())
 	}
 
 	settings := svcs.Settings()
@@ -642,7 +693,7 @@ func NewSession(svcs *AgentSessionServices, opts SessionOptions) (*Session, erro
 			FollowUpMode:               agent.QueueMode(svcs.SettingsManager().GetFollowUpMode()),
 			BeforeToolCallHooks:        opts.BeforeToolCall,
 			AfterToolCallHooks:         append([]agent.AfterToolCallHook(nil), opts.AfterToolCall...),
-			Transport:                  opts.Transport,
+			Transport:                  transport,
 			PreparePrompt:              preparePrompt,
 			PrepareToolResult:          prepareToolResult,
 			DefaultStreamFn:            cacheWarmingStreamFn(func() *Session { return sess }),
@@ -788,7 +839,6 @@ func NewSession(svcs *AgentSessionServices, opts SessionOptions) (*Session, erro
 	sess = &Session{
 		processImage:            imageprocessing.ProcessImage,
 		services:                svcs,
-		inner:                   inner,
 		agent:                   agent,
 		previousPrepareRequest:  previousRequest,
 		previousPrepareNextTurn: previousNextTurn,
@@ -797,7 +847,6 @@ func NewSession(svcs *AgentSessionServices, opts SessionOptions) (*Session, erro
 		modelRuntime:            svcs.ModelRuntime(),
 		modelRegistry:           svcs.Registry(),
 		sessionDir:              opts.SessionDir,
-		noSession:               opts.NoSession,
 		runner:                  opts.Runner,
 		extensionHost:           opts.extensionHost,
 		sharedRunner:            sharedRunner(opts),
@@ -813,12 +862,17 @@ func NewSession(svcs *AgentSessionServices, opts SessionOptions) (*Session, erro
 			transport:       opts.Transport,
 		},
 	}
+	sess.inner.Store(inner)
+	sess.noSession.Store(opts.NoSession)
 	sess.resourceLoader.Store(resourceLoader)
 	sess.SetScopedModels(opts.ScopedModels)
 	var initialToolNames []string
 	for _, tool := range allTools {
 		initialToolNames = append(initialToolNames, tool.Name())
 	}
+	sess.toolRegistryMu.Lock()
+	sess.refreshPartialArgToolsLocked()
+	sess.toolRegistryMu.Unlock()
 	sess.SetActiveToolsByName(initialToolNames)
 	// upstream: agent-session.ts constructor restores the transcript's tools when no initial loadout is given. A Session over a caller-supplied session manager that is not a clone is that case; the CLI, like sdk.ts, always gives one.
 	// 从转录恢复工具集：恢复旧会话时转录里记着当时激活了哪些工具
@@ -840,11 +894,12 @@ func NewSession(svcs *AgentSessionServices, opts SessionOptions) (*Session, erro
 	// The Session passes a tool_execution_update on to its listeners, its Events consumer and the extensions' tool_execution_update handlers; with none of them, nothing sees it.
 	// A message_update likewise reaches only its listeners, its Events consumer and the extensions' message_update handlers; and while a termination signal holds the Agent at its next event (HoldAgentEvents), every event must stop there.
 	sess.detachAgentEvents = agent.SubscribeObservingUpdates(sess.handleAgentEvent, func() bool {
-		return sess.hasListeners() || !sess.discardEvents.Load() || sess.HasExtensionHandlers(icodingagent.EventToolExecutionUpdate)
+		return sess.hasListeners() || sess.eventsSubscribed.Load() || sess.HasExtensionHandlers(icodingagent.EventToolExecutionUpdate)
 	}, func() bool {
-		return sess.hasListeners() || !sess.discardEvents.Load() || sess.agentEventHold.held() || sess.HasExtensionHandlers(icodingagent.EventMessageUpdate)
+		return sess.hasListeners() || sess.eventsSubscribed.Load() || sess.agentEventHold.held() || sess.HasExtensionHandlers(icodingagent.EventMessageUpdate)
 	})
 	sess.installAgentBoundaryHooks()
+	sess.eventRegions.init(sess)
 	sess.installExtensionHooks(opts.Agent != nil)
 	if opts.existing == nil {
 		// A clone shares its source's runner; the source keeps the binding.
@@ -861,7 +916,9 @@ func NewSession(svcs *AgentSessionServices, opts SessionOptions) (*Session, erro
 	// 事件管道 goroutine：rawEvents → 同步监听 + 扩展 + events 通道，
 	// 直到 closeDone。
 	sess.installCacheWarmer(inner, opts.CacheWarmer)
+	//portlint:allow asyncorder forwardAgentEvents is the Session's event executor: rawEvents is a FIFO and the ordering point, as agent.subscribe(_handleAgentEvent) (agent-session.ts:546, 1164) runs its listeners in emission order; it ends by closing events once the Session closes
 	go sess.forwardAgentEvents()
+	constructed = sess
 	return sess, nil
 }
 
@@ -883,12 +940,7 @@ func replayedTranscriptIf(replay bool, inner *icodingagent.Session) ([]agent.Age
 // 收集整支（含压缩点之前）的全部 system 消息——工具声明重放只看
 // 这些；工具列表类型非法时带上游抛的 TypeError。
 func replayedTranscript(inner *icodingagent.Session) ([]agent.AgentMessage, error) {
-	var systems []agent.AgentMessage
-	for _, entry := range inner.GetBranch() {
-		if message, ok := icodingagent.AsMessage(entry); ok && message.Message.System != nil {
-			systems = append(systems, message.Message)
-		}
-	}
+	systems := inner.GetBranchSystemMessages()
 	return systems, agent.ToolReplayError(systems)
 }
 
@@ -906,15 +958,17 @@ func (s *Session) persistMessage(msg agent.AgentMessage) error {
 		s.overflowRecoveryAttempted.Store(false)
 	}
 	var err error
-	if in := s.inner; in != nil {
+	if in := s.inner.Load(); in != nil {
 		var id string
 		if msg.Custom != nil {
-			// 自定义消息（customType/display/details）走专用追加入口。
-			customType, _ := msg.Custom["customType"].(string)
-			display, _ := msg.Custom["display"].(bool)
-			id, err = in.AppendCustomMessageEntry(customType, msg.Custom["content"], display, msg.Custom["details"])
+			// 自定义消息（customType/display/details 等成员）由
+			// AppendCustomMessage 统一拆包追加。
+			id, err = in.AppendCustomMessage(msg.Custom)
 		} else {
 			id, err = in.AppendMessage(msg)
+			if err == nil {
+				in.NoteMessageEntry(id, s.messageSeqs.Numbered(msg))
+			}
 		}
 		if err == nil {
 			s.rememberMessageEntry(msg, id)
@@ -958,9 +1012,8 @@ func restoreSessionRuntimeState(inner *icodingagent.Session, services *AgentSess
 	// Assistant messages name the physical model that answered, so a virtual selection is only in model_change entries. upstream: sdk.ts:201-205
 	// sdk.ts:224-231 keeps the saved model only while its provider has configured auth; otherwise the session keeps the model it had (none at startup).
 	if selected := GetBranchSelection(branch, services.ModelRuntime().GetModel); restoreModel && selected != nil && !selected.Unresolvable && selected.Provider != "" && selected.ModelID != "" && services.ModelRuntime().HasConfiguredAuth(selected.Provider) {
-		if restored := services.ModelRuntime().GetModel(selected.Provider, selected.ModelID); IsVirtualModel(restored) {
-			model = restored
-		} else if restored, err := BuildModel(selected.Provider+"/"+selected.ModelID, services); err == nil {
+		// sdk.ts:224-231 restores only a model modelRuntime.getModel finds, and that is the model the session takes: the object the registry lists, not a second lookup of its id. One no catalog describes leaves the session its model.
+		if restored := services.ModelRuntime().GetModel(selected.Provider, selected.ModelID); restored != nil {
 			model = restored
 		}
 	}
@@ -1031,11 +1084,19 @@ func BuildUserContent(text string, images []ai.ImageContent) ai.UserContentBlock
 // Send appends a text prompt to the session, runs the agent loop until the LLM
 // stops calling tools or until ctx cancels, and returns the full message slice
 // produced this turn.
+//
+// Like Pi's prompt(), a failed model call is not returned as an error: Send
+// returns nil and the last assistant message has StopReason ai.StopReasonError
+// (ai.StopReasonAborted after Abort) with its ErrorMessage set.
+// Agent().ErrorMessage() reports the same text until the next run, and the
+// failure is also visible in the message_end and auto_retry_end events. Send
+// returns an error for preflight failures, and ctx.Err() when the caller
+// cancels ctx before the provider ends its stream.
 func (s *Session) Send(ctx context.Context, prompt string) ([]agent.AgentMessage, error) {
 	return s.SendContent(ctx, BuildUserContent(prompt, nil))
 }
 
-// SendContent dispatches extension commands before ordinary structured-content turns. Modes that already process commands and input use SendContentWithPreflight instead.
+// SendContent dispatches extension commands before ordinary structured-content turns. Modes that already process commands and input use SendContentWithPreflight instead. Model failures are reported as for Send.
 // 先过一遍"/命令"拦截：首块文本以 / 开头且扩展注册了该命令时，由
 // 扩展消费（不进模型），否则走普通 prompt 链路。
 func (s *Session) SendContent(ctx context.Context, content []ai.UserContentBlock) ([]agent.AgentMessage, error) {
@@ -1202,6 +1263,7 @@ func (s *Session) RunAgentPrompt(ctx context.Context, start func(context.Context
 	// 在返回前收尾。start 是"首轮底层运行"（prompt/续接等）。
 	ctx, cancelRun := s.beginAgentRun(ctx)
 	defer s.endAgentRun(cancelRun)
+	ctx = s.eventRegions.runContext(ctx)
 	messages, runErr := start(ctx)
 	s.mu.Lock()
 	// 跑后处理：可重试错误自动重试、上下文溢出/长度截断做压缩+重放、
@@ -1231,30 +1293,28 @@ func (s *Session) RunAgentPrompt(ctx context.Context, start func(context.Context
 	return messages, runErr
 }
 
-// Events returns the channel of streaming agent events (text deltas,
-// tool calls, tool results, etc.) emitted during Send. Buffered;
-// consumers that fall behind will see send blocking inside the agent
-// loop until they catch up. Unbuffered consumers should drain in a
-// dedicated goroutine.
+// Events returns the channel of streaming agent events (text deltas, tool calls, tool results, etc.) emitted during Send, and starts delivering to it.
 //
-// The channel is closed when the Session is Closed. A caller with no Events
-// consumer calls DiscardEvents instead of draining it.
-func (s *Session) Events() <-chan agent.AgentEvent { return s.events }
+// Delivery begins with the first call, as a Pi session notifies only the listeners it has when an event happens (agent-session.ts _emit, subscribe): an event emitted before the first call is not buffered or replayed, and a Session whose Events is never called never waits on it. Call Events before Send to see every event of a turn; Subscribe listeners are unaffected.
+//
+// Once called, the channel is buffered and a consumer that falls behind makes the agent loop block until it catches up, as a slow synchronous Pi listener does; drain it in a dedicated goroutine, passing each event to AcknowledgeEvent first so the end-of-turn FlushEvents inside Send is answered. It carries every event in order. Every call returns the same channel and keeps delivery on.
+//
+// The message of a message_end or turn_end event is the message as it was when the event was published (agent.AgentMessage.EventView), which Pi's listeners, running at the event, see: a handler of a later event that edits the message in place (turn_end's, agent_end's) changes the transcript, the saved entry and the events published after it, and not an event a consumer still holds. The view has the Identity of the message it stands for. Subscribe listeners run at the event and receive the message itself.
+//
+// The channel is closed when the Session is Closed. A consumer that stops reading calls DiscardEvents. A Session returned by Clone has its own channel, delivering nothing until its own Events call.
+func (s *Session) Events() <-chan agent.AgentEvent {
+	s.eventsSubscribed.Store(true)
+	return s.events
+}
 
-// DiscardEvents declares that nothing reads Events: Subscribe listeners are the
-// only sinks, as in print mode. The Session then sends nothing on Events, so a
-// publication never waits for or wakes a consumer, and FlushEvents returns once
-// every preceding event has executed, without a consumer acknowledgement. Call it
-// before the first run; markers already buffered on Events are acknowledged.
+// DiscardEvents stops delivery to Events for a consumer that no longer reads it: Subscribe listeners are then the only sinks. The Session sends nothing on Events, so a publication never waits for or wakes a consumer, and FlushEvents returns once every preceding event has executed, without a consumer acknowledgement. Call it from the goroutine that stops reading, before the next run; events and markers already buffered on Events are dropped and acknowledged. A later Events call resumes delivery.
 //
-// With or without it, a producer whose event has nothing queued ahead executes
-// that event on its own goroutine, listeners included, as Pi's synchronous _emit
-// does; the executor goroutine runs only events queued behind others.
+// With or without it, a producer whose event has nothing queued ahead executes that event on its own goroutine, listeners included, as Pi's synchronous _emit does; the executor goroutine runs only events queued behind others.
 // DiscardEvents 丢弃模式：置标志后把 events 通道里已积压的事件
 // 全部取出并 Acknowledge（不解阻塞生产者）——供"即将关闭、不再
 // 有消费者"的路径清空队列。
 func (s *Session) DiscardEvents() {
-	s.discardEvents.Store(true)
+	s.eventsSubscribed.Store(false)
 	for {
 		select {
 		case event, ok := <-s.events:
@@ -1295,13 +1355,13 @@ func providerID(m *ai.Model) string {
 
 // ID returns the session identifier (the part after the timestamp in
 // the JSONL filename).
-func (s *Session) ID() string { return s.inner.ID() }
+func (s *Session) ID() string { return s.inner.Load().ID() }
 
 // Path returns the absolute path to the session's JSONL file on disk.
-func (s *Session) Path() string { return s.inner.Path() }
+func (s *Session) Path() string { return s.inner.Load().Path() }
 
 // CWD returns the working directory the session was created with.
-func (s *Session) CWD() string { return s.inner.CWD() }
+func (s *Session) CWD() string { return s.inner.Load().CWD() }
 
 // Tools returns a defensive copy of the active loadout. Use GetAllTools for admitted definitions that are currently inactive.
 func (s *Session) Tools() []agent.AgentTool {
@@ -1328,11 +1388,11 @@ func (s *Session) refreshCurrentModelFromRegistry() {
 	if refreshed == nil {
 		return
 	}
-	if s.modelRuntime.sameBoundModelMetadata(current, refreshed) {
+	if s.modelRuntime.sameBoundModelMetadata(current, refreshed) || s.modelRuntime.keepsModelObject(current, refreshed) {
 		return
 	}
+	defer s.beginReplicatedChange()()
 	s.agent.SetModel(refreshed)
-	s.notifyReplicatedState()
 }
 
 // sameBoundModelMetadata retains an unchanged runtime-bound model instead of replacing it with another equivalent adapter. A changed catalog still replaces the model, and concrete caller providers are never treated as runtime adapters.
@@ -1349,9 +1409,7 @@ func (runtime *ModelRuntime) sameBoundModelMetadata(current, refreshed *ai.Model
 	default:
 		return false
 	}
-	left, right := *current, *refreshed
-	left.Provider, right.Provider = nil, nil
-	return reflect.DeepEqual(left, right)
+	return sameModelMetadata(current, refreshed)
 }
 
 // ModelRuntime returns this Session's mode-independent model execution path.
@@ -1403,7 +1461,7 @@ func (s *Session) CheckModelAuth(m *ai.Model) error {
 }
 
 func (s *Session) checkModelAuth(ctx context.Context, m *ai.Model) error {
-	if m != nil && m.ProviderMeta.ProviderID != "" && modelRuntimeRequiresAuth(providerID(m)) {
+	if m != nil && m.ProviderMeta.ProviderID != "" {
 		check, err := s.modelRuntime.CheckAuth(ctx, providerID(m))
 		if err != nil {
 			return err
@@ -1495,15 +1553,15 @@ func (s *Session) beginModelChangeState(ctx context.Context, m *ai.Model, source
 	if explicit != nil {
 		thinkingLevel = *explicit
 	}
+	// The change is reported once the whole synchronous mutation, including the thinking level the model implies, has run, and on the error paths after the agent holds the model.
+	defer s.beginReplicatedChange()()
 	s.modelChangeMu.Lock()
 	if s.agent != nil {
 		s.agent.SetModel(m)
 	}
 	s.modelChangeMu.Unlock()
-	// The change is reported once the whole synchronous mutation, including the thinking level the model implies, has run, and on the error paths after the agent holds the model.
-	defer s.notifyReplicatedState()
-	if s.inner != nil {
-		if _, err := s.inner.AppendModelChange(providerID(m), m.ID); err != nil {
+	if in := s.inner.Load(); in != nil {
+		if _, err := in.AppendModelChange(providerID(m), m.ID); err != nil {
 			return nil, fmt.Errorf("coding: SetModel: persist audit: %w", err)
 		}
 	}
@@ -1570,7 +1628,26 @@ func (s *Session) Agent() *agent.Agent { return s.agent }
 // though it is exported. Likely to be removed once F4–F5 finalise
 // the public API surface; SDK consumers should use the public
 // Session methods (Path, ID, CWD, Messages, Send, etc.) instead.
-func (s *Session) Inner() *icodingagent.Session { return s.inner }
+func (s *Session) Inner() *icodingagent.Session { return s.inner.Load() }
+
+// CompactionStreamedTokens is the size in tokens of the summary the compaction in flight has streamed so far, 0 when none runs.
+//
+// pig divergence (D652): the interactive compaction line shows how much of the summary has streamed.
+func (s *Session) CompactionStreamedTokens() int64 {
+	if progress := s.compactionProgress.Load(); progress != nil {
+		return int64(progress.Tokens())
+	}
+	return 0
+}
+
+// withCompactionProgress is ctx carrying a fresh Progress, which CompactionStreamedTokens reads until the compaction ends.
+//
+// pig divergence (D652): the summary requests count what they stream into it.
+func (s *Session) withCompactionProgress(ctx context.Context) context.Context {
+	progress := new(compactprogress.Progress)
+	s.compactionProgress.Store(progress)
+	return compactprogress.With(ctx, progress)
+}
 
 // ReplaceInner aborts work owned by the old Session, then installs the new
 // Session state, including whether its manager persists to a file.
@@ -1585,12 +1662,15 @@ func (s *Session) ReplaceInner(sess *icodingagent.Session) {
 	s.installCacheWarmer(sess, nil)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.inner = sess
+	defer s.beginReplicatedChange()()
+	s.inner.Store(sess)
+	// The messages of the session left are no message of the one installed: the numbering does not hold them.
+	s.messageSeqs.reset()
 	// upstream: runner.ts:889-891. Extensions see the log the Session now owns, and nothing keeps the replaced one alive.
 	if runner := s.currentRunner(); runner != nil {
 		runner.BindSessionManager(sess)
 	}
-	s.noSession = sess.Path() == ""
+	s.noSession.Store(sess.Path() == "")
 	s.agent.SetSessionID(sess.ID())
 	s.refreshReplacementContext()
 	model, thinking := restoreSessionRuntimeState(sess, s.services, s.Model(), s.agent.ThinkingLevel(), true)
@@ -1599,7 +1679,6 @@ func (s *Session) ReplaceInner(sess *icodingagent.Session) {
 		thinking = ai.ClampThinkingLevel(model, thinking)
 	}
 	s.agent.SetThinkingLevel(thinking)
-	s.notifyReplicatedState()
 }
 
 // EmitSessionStart dispatches a session_start event to extension handlers.
@@ -1733,6 +1812,8 @@ func (s *Session) Close() error {
 	// upstream: packages/coding-agent/src/core/agent-session.ts:dispose invalidates the runner the session built; a borrowed Runtime or Clone-source runner stays live for its owner.
 	if runner := s.currentRunner(); runner != nil && runner != s.sharedRunner {
 		runner.Invalidate("")
+		// The mcp_servers_change emissions the runner started end with its background context; Close joins them.
+		defer runner.DrainMcpServersChanges()
 	}
 	s.shutdownRuns()
 	if s.detachAgentEvents != nil {
@@ -1745,6 +1826,12 @@ func (s *Session) Close() error {
 	if !s.successorOwnsResources.Load() {
 		_ = ai.CleanupSessionResources(s.ID())
 	}
+	// Release this Session's reference to an owned DefaultResourceLoader last, after runner invalidation and run drain, so extensions stay reachable during shutdown and close once the last sharer closes (D19).
+	s.ownedLoaderOnce.Do(func() {
+		if ref := s.resourceLoader.Load(); ref != nil && ref.owned != nil {
+			ref.owned.release()
+		}
+	})
 	if s.ownedServices != nil {
 		s.ownedServices.Close()
 	}
@@ -1756,16 +1843,19 @@ func (s *Session) Close() error {
 // SessionName returns the current user-defined session name (set via /name
 // or SetSessionName), or "" if none has been set.
 // Mirrors upstream session.sessionName getter (agent-session.ts:849).
-func (s *Session) SessionName() string { return s.inner.GetSessionName() }
+func (s *Session) SessionName() string { return s.inner.Load().GetSessionName() }
 
-// SetSessionName persists the sanitized Session name, immediately notifies subscribers, and admits the extension handler's synchronous prefix before returning. Suspended extension work belongs to the Session lifetime. An empty name clears the current name; RPC and slash-command boundaries validate their own non-empty input.
+// SetSessionName persists the sanitized Session name, immediately notifies subscribers, and admits the extension handler's synchronous prefix before returning; a caller on the interactive owner loop starts the handler and returns without waiting for the prefix (dispatchUnawaitedEvent). Suspended extension work belongs to the Session lifetime. An empty name clears the current name; RPC and slash-command boundaries validate their own non-empty input.
 func (s *Session) SetSessionName(name string) error {
 	// Pi reads the name synchronously after its own append (agent-session.ts:3559-3560); a concurrent caller's later append cannot change the name this call publishes.
-	_, current, err := s.inner.AppendSessionInfoName(name)
+	s.replicatedBegin.Notify()
+	_, current, err := s.inner.Load().AppendSessionInfoName(name)
 	if err != nil {
+		s.replicatedEnd.Notify()
 		return fmt.Errorf("coding: SetSessionName: append: %w", err)
 	}
 	s.notifyReplicatedState()
+	s.replicatedEnd.Notify()
 	// upstream: packages/coding-agent/src/core/agent-session.ts:setSessionName
 	event := agent.SessionInfoChangedEvent{Name: current}
 	s.notifyAgentEventListeners(event)
@@ -1776,8 +1866,10 @@ func (s *Session) SetSessionName(name string) error {
 
 // ─── Message helpers ─────────────────────────────────────────────────────────
 
-// LastAssistantText returns the trimmed text of the most recent assistant message, or nil when there is none or its text is empty. An aborted
-// message without content is skipped; the text joins every text block, and trimming follows JavaScript's String.prototype.trim.
+// LastAssistantText returns the trimmed text of the last assistant reply, or nil when there is none or the last reply has no text. An
+// assistant message without text from a turn that did not end normally (a stop reason other than "stop": aborted, failed, only calling
+// tools, cut at the length limit, or none) is skipped (Pi #12119); a reply that ended normally stays the last reply even without text.
+// The text joins every text block, and trimming follows JavaScript's String.prototype.trim.
 // Ports packages/coding-agent/src/core/agent-session.ts getLastAssistantText.
 func (s *Session) LastAssistantText() *string {
 	msgs := s.Messages()
@@ -1786,7 +1878,10 @@ func (s *Session) LastAssistantText() *string {
 			continue
 		}
 		a := msg.Assistant
-		if a.StopReason == "aborted" && len(a.Content) == 0 {
+		if a.StopReason != ai.StopReasonStop && !slices.ContainsFunc(a.Content, func(b ai.AssistantContentBlock) bool {
+			tc, ok := b.(ai.TextContent)
+			return ok && jsstring.Trim(tc.Text) != ""
+		}) {
 			continue
 		}
 		var sb strings.Builder
@@ -1817,7 +1912,7 @@ type ForkMessage struct {
 // IDs, suitable for presenting fork targets to the user.
 // Mirrors upstream getUserMessagesForForking (agent-session.ts:2856).
 func (s *Session) UserMessagesForForking() []ForkMessage {
-	entries := s.inner.GetMessageEntriesWithRole("user")
+	entries := s.inner.Load().GetMessageEntriesWithRole("user")
 	out := make([]ForkMessage, 0, len(entries))
 	for _, e := range entries {
 		me, ok := icodingagent.AsMessage(e)
@@ -1883,7 +1978,7 @@ type SessionContextUsage struct {
 // GetSessionStats returns aggregate stats for this session.
 // Mirrors upstream getSessionStats (agent-session.ts:2887-2935).
 func (s *Session) GetSessionStats() SessionStats {
-	accounting := s.inner.Accounting()
+	accounting := s.inner.Load().Accounting()
 	return SessionStats{
 		SessionFile:       s.Path(),
 		SessionID:         s.ID(),
@@ -1916,7 +2011,7 @@ func (s *Session) ContextUsage() *SessionContextUsage {
 		return nil
 	}
 	contextWindow := model.Capabilities.ContextWindow
-	log := s.inner
+	log := s.inner.Load()
 	revision := log.Revision()
 	s.contextUsageMu.Lock()
 	memo := s.contextUsageMemo
@@ -1924,11 +2019,43 @@ func (s *Session) ContextUsage() *SessionContextUsage {
 	if memo.usage != nil && memo.log == log && memo.revision == revision && memo.window == contextWindow {
 		return memo.usage.clone()
 	}
-	usage := s.projectedContextUsage(log, contextWindow)
+	usage, promptTokens := s.projectedContextUsageDetail(log, contextWindow)
 	s.contextUsageMu.Lock()
-	s.contextUsageMemo = contextUsageMemo{log: log, revision: revision, window: contextWindow, usage: usage}
+	s.contextUsageMemo = contextUsageMemo{log: log, revision: revision, window: contextWindow, usage: usage, promptTokens: promptTokens}
 	s.contextUsageMu.Unlock()
 	return usage.clone()
+}
+
+// ContextUsageDetail returns Pi's projected context usage alongside the additive prompt-only token estimate
+// (input + cacheRead + cacheWrite + trailing) without changing [SessionContextUsage]'s exact 3-field Pi shape.
+// pig additive (D664).
+func (s *Session) ContextUsageDetail() (*SessionContextUsage, *int) {
+	model := s.limitsModel()
+	if model == nil || model.Capabilities.ContextWindow <= 0 {
+		return nil, nil
+	}
+	contextWindow := model.Capabilities.ContextWindow
+	log := s.inner.Load()
+	revision := log.Revision()
+	s.contextUsageMu.Lock()
+	memo := s.contextUsageMemo
+	s.contextUsageMu.Unlock()
+	if memo.usage != nil && memo.log == log && memo.revision == revision && memo.window == contextWindow {
+		var pt *int
+		if memo.promptTokens != nil {
+			pt = new(*memo.promptTokens)
+		}
+		return memo.usage.clone(), pt
+	}
+	usage, promptTokens := s.projectedContextUsageDetail(log, contextWindow)
+	s.contextUsageMu.Lock()
+	s.contextUsageMemo = contextUsageMemo{log: log, revision: revision, window: contextWindow, usage: usage, promptTokens: promptTokens}
+	s.contextUsageMu.Unlock()
+	var pt *int
+	if promptTokens != nil {
+		pt = new(*promptTokens)
+	}
+	return usage.clone(), pt
 }
 
 // contextUsageMemo is the last estimate ContextUsage computed and the Session log state and window it was computed for. The estimate was computed after the revision was read, so it is never older than the state the key names.
@@ -1937,10 +2064,11 @@ func (s *Session) ContextUsage() *SessionContextUsage {
 // 修订号与窗口——估算是在读 revision 之后算的，所以它描述的
 // 状态只会更新不会更旧。
 type contextUsageMemo struct {
-	log      *icodingagent.Session
-	revision uint64
-	window   int
-	usage    *SessionContextUsage
+	log          *icodingagent.Session
+	revision     uint64
+	window       int
+	usage        *SessionContextUsage
+	promptTokens *int
 }
 
 func (u *SessionContextUsage) clone() *SessionContextUsage {
@@ -1960,6 +2088,11 @@ func (u *SessionContextUsage) clone() *SessionContextUsage {
 // 存活 assistant 消息的 Usage（被 context_edit 删改的不算；压缩点
 // 之前的 usage 度量的是旧上下文也不算）。
 func (s *Session) projectedContextUsage(log *icodingagent.Session, contextWindow int) *SessionContextUsage {
+	usage, _ := s.projectedContextUsageDetail(log, contextWindow)
+	return usage
+}
+
+func (s *Session) projectedContextUsageDetail(log *icodingagent.Session, contextWindow int) (*SessionContextUsage, *int) {
 	projection := log.BuildSessionProjectionView()
 	branch := log.GetContextBranch()
 	latestCompaction := -1
@@ -1983,12 +2116,14 @@ func (s *Session) projectedContextUsage(log *icodingagent.Session, contextWindow
 			return projected
 		})
 		if !validUsage {
-			return &SessionContextUsage{ContextWindow: contextWindow}
+			return &SessionContextUsage{ContextWindow: contextWindow}, nil
 		}
 	}
-	tokens := compaction.EstimateProjectedContextTokens(projection, branch).Tokens
+	estimate := compaction.EstimateProjectedContextTokens(projection, branch)
+	tokens := estimate.Tokens
+	promptTokens := estimate.PromptTokens
 	percent := float64(tokens) / float64(contextWindow) * 100
-	return &SessionContextUsage{Tokens: &tokens, ContextWindow: contextWindow, Percent: &percent}
+	return &SessionContextUsage{Tokens: &tokens, ContextWindow: contextWindow, Percent: &percent}, &promptTokens
 }
 
 // ─── Auto-retry control ──────────────────────────────────────────────────────
@@ -2022,11 +2157,7 @@ func (s *Session) QueueSteer(text string, images []ai.ImageContent) {
 	s.queuedSteering = append(s.queuedSteering, text)
 	s.queueMu.Unlock()
 	s.emitQueueUpdate()
-	s.agent.Steer(agent.AgentMessage{User: &agent.UserMessage{
-		Role:      agent.RoleUser,
-		Content:   BuildUserContent(text, images),
-		Timestamp: time.Now().UnixMilli(),
-	}})
+	s.agent.Steer(s.QueuedUserMessage(text, images))
 }
 
 // QueueFollowUp admits already-processed input after the active turn. Modes that own input dispatch use this boundary to avoid running handlers twice.
@@ -2035,11 +2166,47 @@ func (s *Session) QueueFollowUp(text string, images []ai.ImageContent) {
 	s.queuedFollowUp = append(s.queuedFollowUp, text)
 	s.queueMu.Unlock()
 	s.emitQueueUpdate()
-	s.agent.FollowUp(agent.AgentMessage{User: &agent.UserMessage{
+	s.agent.FollowUp(s.QueuedUserMessage(text, images))
+}
+
+// QueuedUserMessage is the user message QueueSteer and QueueFollowUp admit. A message with images is marked, and its images are
+// normalized when it is delivered ([Session.normalizeDeliveredImages]). A mode that queues on the Agent itself (the interactive
+// mode, which shows the pending messages from the Agent's queues) builds its message here so its images are normalized too.
+func (s *Session) QueuedUserMessage(text string, images []ai.ImageContent) agent.AgentMessage {
+	message := &agent.UserMessage{
 		Role:      agent.RoleUser,
 		Content:   BuildUserContent(text, images),
 		Timestamp: time.Now().UnixMilli(),
-	}})
+	}
+	if len(images) > 0 {
+		s.queuedImageMessages.Store(&message.Content.(ai.UserContentBlocks)[0], message)
+	}
+	return agent.AgentMessage{User: message}
+}
+
+// normalizeDeliveredImages replaces the images of a delivered queued message with normalized ones in place, appending the resize hints
+// to its text (agent-session.ts _normalizeQueuedMessageImages). The Agent's message_start carries a copy of the message that shares its
+// content array, so the transcript's message and the event both change, before listeners and persistence see either. It runs after the
+// queue entry was matched by its original text. It does nothing for a message that was not queued with images.
+func (s *Session) normalizeDeliveredImages(event agent.MessageStartEvent) {
+	user := event.Message.User
+	if user == nil {
+		return
+	}
+	blocks, isBlocks := user.Content.(ai.UserContentBlocks)
+	if !isBlocks || len(blocks) == 0 {
+		return
+	}
+	stored, ok := s.queuedImageMessages.LoadAndDelete(&blocks[0])
+	if !ok {
+		return
+	}
+	if _, isText := blocks[0].(ai.TextContent); !isText {
+		return
+	}
+	content := ai.UserContentBlocks(icodingagent.NormalizePromptContent(blocks, s.SettingsManager().GetImageAutoResize(), s.limitsModel(), s.processImage))
+	user.Content = content
+	stored.(*agent.UserMessage).Content = content
 }
 
 // GetSteeringMessages returns queued steering text in admission order.
@@ -2060,6 +2227,7 @@ func (s *Session) GetFollowUpMessages() []string {
 // pig divergence (D135): upstream clearQueue also destroys custom messages queued by sendMessage(deliverAs) without returning them (Pi #9886).
 func (s *Session) ClearQueue() (steering, followUp []string) {
 	s.agent.ClearQueuedUserMessages()
+	s.queuedImageMessages.Clear()
 	s.queueMu.Lock()
 	steering = append([]string{}, s.queuedSteering...)
 	followUp = append([]string{}, s.queuedFollowUp...)
@@ -2081,12 +2249,14 @@ func (s *Session) PendingMessageCount() int {
 // SetSteeringMode updates the active queue and persists its drain mode.
 func (s *Session) SetSteeringMode(mode agent.QueueMode) error {
 	s.agent.SetSteeringMode(mode)
+	// pig divergence (D633): a failed save of the mode is returned; Pi's setSteeringMode (agent-session.ts:2859-2862) returns nothing.
 	return s.SettingsManager().SetSteeringMode(string(mode))
 }
 
 // SetFollowUpMode updates the active queue and persists its drain mode.
 func (s *Session) SetFollowUpMode(mode agent.QueueMode) error {
 	s.agent.SetFollowUpMode(mode)
+	// pig divergence (D633): a failed save of the mode is returned; Pi's setFollowUpMode (agent-session.ts:2868-2871) returns nothing.
 	return s.SettingsManager().SetFollowUpMode(string(mode))
 }
 
@@ -2108,10 +2278,8 @@ func (s *Session) consumeQueuedMessage(message agent.AgentMessage) (agent.QueueU
 	if message.User == nil {
 		return agent.QueueUpdateEvent{}, false
 	}
+	// An image-only message has empty text and still leaves the queue display (Pi main a63c4ec5c, #8612).
 	queuedText := extractUserMessageText(message.User.Content)
-	if queuedText == "" {
-		return agent.QueueUpdateEvent{}, false
-	}
 	s.queueMu.Lock()
 	defer s.queueMu.Unlock()
 	removed := removeQueuedText(&s.queuedSteering, queuedText)
@@ -2150,7 +2318,7 @@ func (s *Session) ThinkingLevel() ai.ModelThinkingLevel {
 
 // SetThinkingLevel records a changed, clamped level in the Session transcript.
 // With Persist, it saves the requested level as the global default even when the effective level is unchanged.
-// A change admits the thinking_level_select handlers' synchronous prefix before returning; Pi does not await them (agent-session.ts:2629).
+// A change admits the thinking_level_select handlers' synchronous prefix before returning; Pi does not await them (agent-session.ts:2629). A caller on the interactive owner loop starts them and returns without waiting for the prefix (dispatchUnawaitedEvent).
 // Suspended handler work belongs to the Session lifetime.
 func (s *Session) SetThinkingLevel(level ai.ModelThinkingLevel, options ...ModelMutationOptions) error {
 	notify, err := s.setThinkingLevelState(level, options...)
@@ -2203,7 +2371,7 @@ func (s *Session) setThinkingLevelState(level ai.ModelThinkingLevel, options ...
 	if effective == previous {
 		return nil, nil
 	}
-	if _, err := s.inner.AppendThinkingLevelChange(string(effective)); err != nil {
+	if _, err := s.inner.Load().AppendThinkingLevelChange(string(effective)); err != nil {
 		return nil, err
 	}
 	runner := s.currentRunner()
@@ -2225,10 +2393,11 @@ func (s *Session) setThinkingLevelState(level ai.ModelThinkingLevel, options ...
 type BashResult struct {
 	Output string `json:"output"`
 	// ExitCode is nil when the command has no exit status, including cancellation.
-	ExitCode       *int   `json:"exitCode,omitempty"`
-	Cancelled      bool   `json:"cancelled"`
-	Truncated      bool   `json:"truncated"`
-	FullOutputPath string `json:"fullOutputPath,omitempty"`
+	ExitCode        *int   `json:"exitCode,omitempty"`
+	Cancelled       bool   `json:"cancelled"`
+	Truncated       bool   `json:"truncated"`
+	FullOutputPath  string `json:"fullOutputPath,omitempty"`
+	FullOutputError string `json:"fullOutputError,omitempty"`
 }
 
 // ExecuteBashOptions is the options object of upstream executeBash. ExcludeFromContext persists the result as a `bashExecution` entry but drops it from LLM context (the `!!cmd` semantics, via bashExecutionToText); ID is the optional correlation identifier of the output events; a nil Operations runs the local shell.
@@ -2296,7 +2465,7 @@ func (s *Session) executeBash(ctx context.Context, command string, excludeFromCo
 	invocation.Acknowledge(ctx)
 	// upstream: packages/coding-agent/src/core/agent-session.ts:executeBash
 	// 每个输出块先回调调用方，再走有序事件通道发 bash_execution_update。
-	shared, err := tools.ExecuteBashWithOperations(bashCtx, resolvedCommand, s.inner.CWD(), operations, tools.BashExecOptions{OnChunk: func(delta string) {
+	shared, err := tools.ExecuteBashWithOperations(bashCtx, resolvedCommand, s.inner.Load().CWD(), operations, tools.BashExecOptions{OnChunk: func(delta string) {
 		if onChunk != nil {
 			onChunk(delta)
 		}
@@ -2307,11 +2476,12 @@ func (s *Session) executeBash(ctx context.Context, command string, excludeFromCo
 		s.emitOrderedEventSync(agent.BashExecutionUpdateEvent{ID: eventID, Delta: delta})
 	}})
 	result := BashResult{
-		Output:         shared.Output,
-		ExitCode:       shared.ExitCode,
-		Cancelled:      shared.Cancelled,
-		Truncated:      shared.Truncated,
-		FullOutputPath: shared.FullOutputPath,
+		Output:          shared.Output,
+		ExitCode:        shared.ExitCode,
+		Cancelled:       shared.Cancelled,
+		Truncated:       shared.Truncated,
+		FullOutputPath:  shared.FullOutputPath,
+		FullOutputError: shared.FullOutputError,
 	}
 	if err != nil && !shared.Cancelled {
 		return BashResult{}, err
@@ -2341,7 +2511,7 @@ func (s *Session) RecordUserBashResult(command string, result icodingagent.BashR
 	// Interactive mode always passes a boolean (interactive-mode.ts:7029,7058), so the recorded message carries the member.
 	return s.recordBashResult(command, BashResult{
 		Output: result.Output, ExitCode: result.ExitCode, Cancelled: result.Cancelled,
-		Truncated: result.Truncated, FullOutputPath: result.FullOutputPath,
+		Truncated: result.Truncated, FullOutputPath: result.FullOutputPath, FullOutputError: result.FullOutputError,
 	}, &excludeFromContext)
 }
 
@@ -2378,10 +2548,10 @@ func (s *Session) appendBashLocked(rec pendingBashRecord) error {
 }
 
 func (s *Session) appendBashEntry(rec pendingBashRecord) error {
-	_, err := s.inner.AppendBashExecution(icodingagent.BashExecutionMessage{
+	_, err := s.inner.Load().AppendBashExecution(icodingagent.BashExecutionMessage{
 		Role: "bashExecution", Command: rec.command, Output: rec.result.Output,
 		ExitCode: rec.result.ExitCode, Cancelled: rec.result.Cancelled,
-		Truncated: rec.result.Truncated, FullOutputPath: rec.result.FullOutputPath,
+		Truncated: rec.result.Truncated, FullOutputPath: rec.result.FullOutputPath, FullOutputError: rec.result.FullOutputError,
 		ExcludeFromContext: rec.excludeFromContext, Timestamp: rec.timestamp,
 	})
 	return err
@@ -2538,6 +2708,11 @@ func (s *Session) Subscribe(listener AgentSessionEventListener) func() {
 	}
 }
 
+// SubscribeFunc is Subscribe for a caller that cannot name AgentSessionEventListener: the interactive mode's Session handle.
+func (s *Session) SubscribeFunc(listener func(agent.AgentEvent)) func() {
+	return s.Subscribe(listener)
+}
+
 // notifyListeners walks the listener list as it is at each step, as agent-session.ts:1039-1043 _emit iterates the live _eventListeners array: a listener
 // subscribed during delivery is called in the same delivery, and an unsubscribe during delivery shifts the later listeners down one place, so the one
 // after the removed entry's position is skipped when that entry was at or before the current one.
@@ -2590,7 +2765,7 @@ func (s *Session) emitPublishedEvent(ev agent.AgentEvent) {
 	// TryLock: the producer may hold the stream turn the executor's current callback waits for, so it must not wait for execMu here.
 	if s.execMu.TryLock() {
 		// A publication sends at most two events (the event, then auto_retry_end).
-		if s.inlineReadyLocked() && (s.discardEvents.Load() || cap(s.events)-len(s.events) >= 2) {
+		if s.inlineReadyLocked() && (!s.eventsSubscribed.Load() || cap(s.events)-len(s.events) >= 2) {
 			s.forwardAgentEvent(published, ai.StreamOwner{})
 			s.execMu.Unlock()
 			return
@@ -2915,6 +3090,8 @@ func (s *Session) dispatchSessionNameEvent(event agent.SessionInfoChangedEvent) 
 
 // dispatchUnawaitedEvent is Pi's `void runner.emit(event)`: it admits the first handler's synchronous prefix on the initiating call, without awaiting suspended extension work. The Session cancels and joins the emissions on Close and reports a dispatch failure under eventType.
 //
+// A caller on the interactive owner loop starts the emission and does not wait for the prefix: the prefix of a subprocess handler ends with a report from the extension process, and the loop that takes input and renders waits for no extension. The handler then runs beside the caller's next step, as a handler in another process always does once it is suspended.
+//
 // 对应上游 `void runner.emit(event)` 的"发射不管"：发起调用只等
 // 第一个处理器同步前缀的确认（WithAcknowledgment），扩展后续异步
 // 工作不阻塞调用方；Session Close 时统一取消并 join；派发失败按
@@ -2928,6 +3105,9 @@ func (s *Session) dispatchUnawaitedEvent(runner *inproc.Runner, eventType string
 		s.reportRuntimeError(eventType, ignoreCancellation(err))
 	}); err != nil {
 		return // Session shutdown rejects new notifications.
+	}
+	if runner.CallerOnOwnerLoop() {
+		return
 	}
 	select {
 	case <-invoked:
@@ -2944,7 +3124,7 @@ func (s *Session) dispatchAgentEventToExtensions(ev agent.AgentEvent) {
 			s.reportAgentEventPanic(ev, recovered)
 		}
 	}()
-	icodingagent.DispatchAgentLoopEvent(s.currentRunner(), ev, &s.extCurrentMessage)
+	icodingagent.DispatchAgentLoopEvent(s.currentRunner(), ev, &s.extCurrentMessage, &s.messageSeqs)
 }
 
 // notifyAgentEventListeners delivers ev to the session's subscribers; a
@@ -3005,8 +3185,8 @@ func emitExtensionError(runner *inproc.Runner, err *extension.ExtensionError) (f
 // sendEvent forwards ev to the session's event channel, reporting false once
 // the event executor has ended.
 func (s *Session) sendEvent(ev agent.AgentEvent) bool {
-	if s.discardEvents.Load() {
-		// No consumer reads Events; a barrier is acknowledged once everything before it executed.
+	if !s.eventsSubscribed.Load() {
+		// No consumer called Events; a barrier is acknowledged once everything before it executed.
 		AcknowledgeEvent(ev)
 		select {
 		case <-s.eventsDone:
@@ -3032,8 +3212,21 @@ func (s *Session) willRetryAfterAgentEnd(message *agent.AssistantMessage) bool {
 		return false
 	}
 	retryCfg := s.SettingsManager().GetRetrySettings()
-	if !retryCfg.Enabled || int(s.retryAttempt.Load()) >= retryCfg.MaxRetries {
+	nextAttempt := int(s.retryAttempt.Load()) + 1
+	if !retryCfg.Enabled || nextAttempt > retryCfg.MaxRetries {
 		return false
+	}
+	// pig additive (D654): an installed decider replaces Pi's retry rule (agent-session.ts:3871 _isRetryableError) for this failed message.
+	if decider := icodingagent.DefaultRetryDecider(); decider != nil {
+		if message == nil || message.StopReason != ai.StopReasonError || icodingagent.IsContextOverflow(message, s.contextWindowFor(message)) {
+			return false
+		}
+		decision := decider(nextAttempt, retryCfg.MaxRetries, message.LLMMessage())
+		s.retryMu.Lock()
+		s.retryPendingMsg = message
+		s.retryPendingDecision = &decision
+		s.retryMu.Unlock()
+		return decision.Retry
 	}
 	return icodingagent.IsRetryableError(message, s.contextWindowFor(message))
 }
@@ -3081,7 +3274,7 @@ func (s *Session) compact(ctx context.Context, customInstructions string) (*Comp
 	entries := s.currentBranch()
 	s.mu.Unlock()
 
-	compactCtx, cancel := context.WithCancel(ctx)
+	compactCtx, cancel := context.WithCancel(s.withCompactionProgress(ctx))
 	s.compactMu.Lock()
 	s.compactCancel = cancel
 	abortRequested := s.compactAbortRequested
@@ -3093,6 +3286,7 @@ func (s *Session) compact(ctx context.Context, customInstructions string) (*Comp
 		cancel()
 		s.compactMu.Lock()
 		s.compactCancel = nil
+		s.compactionProgress.Store(nil)
 		s.compactMu.Unlock()
 		s.finishCompaction()
 	})
@@ -3159,14 +3353,16 @@ func (s *Session) compact(ctx context.Context, customInstructions string) (*Comp
 	s.mu.Lock()
 	// 压缩结果落盘成 compaction 条目（记首个保留条目 ID + 压缩前
 	// token 数），然后重建内存上下文——之后转录就是"摘要+保留尾部"。
-	entryID, err := s.inner.AppendCompaction(result.Summary, result.FirstKeptEntryID, result.TokensBefore, result.Details, fromExtension, result.Usage)
+	// AppendCompactionEntry 按成员结构体收（UsageNull/UsageRaw/
+	// FromHookAbsent 这类"写了 null/缺省"的区分不能丢）。
+	entryID, err := s.inner.Load().AppendCompactionEntry(icodingagent.CompactionEntry{Summary: result.Summary, FirstKeptEntryID: result.FirstKeptEntryID, TokensBefore: result.TokensBefore, Details: result.Details, Usage: result.Usage, UsageNull: result.UsageNull, UsageRaw: result.UsageRaw, FromHook: fromExtension})
 	if err != nil {
 		s.mu.Unlock()
 		return fail(fmt.Errorf("coding: Compact: persist: %w", err), false)
 	}
 	s.refreshContext()
 	estimatedTokensAfter := estimateMessagesTokens(s.agent.Messages())
-	entry, haveEntry := s.inner.GetEntry(entryID)
+	entry, haveEntry := s.inner.Load().GetEntry(entryID)
 	s.mu.Unlock()
 
 	if haveEntry {
@@ -3176,6 +3372,7 @@ func (s *Session) compact(ctx context.Context, customInstructions string) (*Comp
 	finish()
 	s.emitCompactionEvent(agent.CompactionEndEvent{
 		Reason:               "manual",
+		HasResult:            true,
 		Summary:              result.Summary,
 		FirstKeptEntryID:     result.FirstKeptEntryID,
 		TokensBefore:         result.TokensBefore,
@@ -3231,10 +3428,12 @@ func (s *Session) IsCompacting() bool {
 	return s.compacting.Load() || s.branchSumCancel != nil
 }
 
+// isManualCompacting reports a manual compaction or a branch summary in progress: a prompt submitted during either is rejected
+// (agent-session.ts: _compactionAbortController !== undefined || _branchSummaryAbortController !== undefined).
 func (s *Session) isManualCompacting() bool {
 	s.compactMu.Lock()
 	defer s.compactMu.Unlock()
-	return s.manualCompacting
+	return s.manualCompacting || s.branchSumCancel != nil
 }
 
 func (s *Session) beginCompaction() bool {
@@ -3312,7 +3511,8 @@ const treeNavigationInProgressError = "Wait for the current compaction or tree n
 // navigateTree is the internal implementation. NavigateTree (public SDK) and
 // NavigateTreeHandle (InteractiveSessionHandle bridge) both call this.
 func (s *Session) navigateTree(ctx context.Context, targetID string, opts NavigateTreeOptions) (NavigateTreeResult, error) {
-	if s.agent.IsStreaming() {
+	// A prompt that is still in its input hooks and auth checks owns the context (#9154).
+	if s.agent.IsStreaming() || s.runState.promptPreflight.Load() > 0 {
 		return NavigateTreeResult{}, errors.New("Wait for the current response to finish before navigating the session tree.")
 	}
 
@@ -3334,19 +3534,26 @@ func (s *Session) navigateTree(ctx context.Context, targetID string, opts Naviga
 	// callers may release their ordered initiation lane while this admitted
 	// operation continues asynchronously.
 	extension.CallInitiated(ctx)
-	defer func() {
-		cancel()
-		s.compactMu.Lock()
-		s.branchSumCancel = nil
-		s.branchSumDone = nil
-		close(done)
-		s.compactMu.Unlock()
-		s.notifyIdleWaiters()
-	}()
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() {
+			cancel()
+			s.compactMu.Lock()
+			s.branchSumCancel = nil
+			s.branchSumDone = nil
+			close(done)
+			s.compactMu.Unlock()
+			s.notifyIdleWaiters()
+		})
+	}
+	// A navigation that session_tree handlers start owns the Session operation by then, so the first one releases it before the event
+	// (the selected context is installed) and only once.
+	defer release()
 
 	// Snapshot current leaf under lock.
 	s.mu.Lock()
-	oldLeafID := s.inner.GetLeafID()
+	in := s.inner.Load()
+	oldLeafID := in.GetLeafID()
 	s.mu.Unlock()
 
 	// No-op if already at target.
@@ -3357,7 +3564,7 @@ func (s *Session) navigateTree(ctx context.Context, targetID string, opts Naviga
 	if opts.Summarize && s.Model() == nil {
 		return NavigateTreeResult{}, errors.New("No model available for summarization")
 	}
-	targetEntry, entryFound := s.inner.GetEntry(targetID)
+	targetEntry, entryFound := in.GetEntry(targetID)
 	if !entryFound {
 		return NavigateTreeResult{}, fmt.Errorf("Entry %s not found", targetID)
 	}
@@ -3365,7 +3572,7 @@ func (s *Session) navigateTree(ctx context.Context, targetID string, opts Naviga
 	// Collect entries to summarize (from old leaf to common ancestor).
 	// 摘要是给"将被离开的分支"做的：从旧叶子回溯到与目标分支的
 	// 公共祖先，这段区间的条目就是待摘要内容。
-	collected := compaction.CollectEntriesForBranchSummary(icodingagent.HandleReads{Session: s.inner}, derefLeafID(oldLeafID), targetID)
+	collected := compaction.CollectEntriesForBranchSummary(icodingagent.HandleReads{Session: in}, derefLeafID(oldLeafID), targetID)
 
 	// Extensions may override the instructions and label.
 	// session_before_tree 钩子可以改指令/标签，甚至直接给现成的摘要。
@@ -3424,6 +3631,7 @@ func (s *Session) navigateTree(ctx context.Context, targetID string, opts Naviga
 			Env:                 request.env,
 			Completer:           request.completer,
 			StreamFn:            request.streamFn,
+			ThinkingLevel:       request.thinkingLevel,
 			CustomInstructions:  customInstructions,
 			ReplaceInstructions: replaceInstructions,
 			ReserveTokens:       s.SettingsManager().GetBranchSummarySettings().ReserveTokens,
@@ -3461,9 +3669,11 @@ func (s *Session) navigateTree(ctx context.Context, targetID string, opts Naviga
 		s.mu.Unlock()
 		return NavigateTreeResult{}, err
 	}
-	currentLeafID := s.inner.GetLeafID()
+	currentLeafID := s.inner.Load().GetLeafID()
 	s.mu.Unlock()
 
+	// The selected context is installed; session_tree handlers may now prompt or navigate again.
+	release()
 	s.emitSessionTree(ctx, currentLeafID, oldLeafID, summaryID, summary != nil && summary.FromExtension)
 	return NavigateTreeResult{EditorText: editorText, SummaryEntry: s.branchSummaryEntry(summaryID)}, nil
 }
@@ -3488,11 +3698,13 @@ func (s *Session) AbortBranchSummary() {
 // applies to compaction. Mirrors upstream _summarizationRetryCallbacks.
 func (s *Session) summarizationRetryOptions(source, reason string) (*ai.RetryPolicy, ai.RetryCallbacks) {
 	cfg := s.SettingsManager().GetRetrySettings()
+	// pig additive (D654): the installed decider also decides a summarization request's retries.
 	policy := &ai.RetryPolicy{
 		Enabled:         cfg.Enabled,
 		MaxRetries:      cfg.MaxRetries,
 		BaseDelayMs:     cfg.BaseDelayMs,
 		MaxAgentDelayMs: &cfg.MaxAgentDelayMs,
+		Decide:          icodingagent.DefaultRetryDecider(),
 	}
 	return policy, ai.RetryCallbacks{
 		OnRetryScheduled: func(attempt, maxAttempts, delayMs int, errMsg string) error {
@@ -3560,7 +3772,7 @@ func (s *Session) checkCompactionDecision(ctx context.Context, assistantMsg *age
 
 	branch := s.currentBranch()
 	// The decision reads the projection (entry ids, estimates) and keeps none of its messages.
-	projection := s.inner.BuildSessionProjectionView()
+	projection := s.inner.Load().BuildSessionProjectionView()
 	// A message from before the latest compaction carries stale usage.
 	// 压缩点之前的消息其 usage 度量的是旧上下文，不算数。
 	latestCompTS, hasCompaction := projectionCompactionTimestamp(projection)
@@ -3626,6 +3838,10 @@ func (s *Session) checkCompactionDecision(ctx context.Context, assistantMsg *age
 		contextTokens = estimate.Tokens
 	default:
 		contextTokens = directContextTokens
+	}
+	// pig divergence (D660): a context window of 0 or below is unknown, so the threshold check is skipped; Pi's shouldCompact(tokens, 0, settings) is true after every reply that carries usage.
+	if contextWindow <= 0 {
+		return false, nil
 	}
 	if compaction.ShouldCompact(contextTokens, contextWindow, settings) {
 		return compact(ctx, "threshold", false)
@@ -3734,11 +3950,11 @@ func (s *Session) runAutoCompaction(ctx context.Context, reason string, willRetr
 		return false, nil
 	}
 
-	// 压缩的取消管线：给本次压缩建独立 compactCtx 并把 cancel
-	// 存到 s.compactCancel——Esc/abort 路径通过它取消压缩。
-	// 若在登记前就已有 abort 请求（abortRequested），立即取消
-	// 防漏掉一次跨边界的 abort。
-	compactCtx, cancel := context.WithCancel(ctx)
+	// 压缩的取消管线：给本次压缩建独立 compactCtx（withCompactionProgress
+	// 让压缩进度能感知取消/进度事件）并把 cancel 存到 s.compactCancel
+	// ——Esc/abort 路径通过它取消压缩。若在登记前就已有 abort 请求
+	//（abortRequested），立即取消防漏掉一次跨边界的 abort。
+	compactCtx, cancel := context.WithCancel(s.withCompactionProgress(ctx))
 	s.compactMu.Lock()
 	s.compactCancel = cancel
 	abortRequested := s.compactAbortRequested
@@ -3750,6 +3966,7 @@ func (s *Session) runAutoCompaction(ctx context.Context, reason string, willRetr
 		cancel()
 		s.compactMu.Lock()
 		s.compactCancel = nil
+		s.compactionProgress.Store(nil)
 		s.compactMu.Unlock()
 	}()
 
@@ -3780,9 +3997,10 @@ func (s *Session) runAutoCompaction(ctx context.Context, reason string, willRetr
 	if err == nil && compactCtx.Err() != nil {
 		err = errCompactionCancelled
 	}
+	in := s.inner.Load()
 	var entryID string
 	if err == nil {
-		entryID, err = s.inner.AppendCompaction(result.Summary, result.FirstKeptEntryID, result.TokensBefore, result.Details, fromExtension, result.Usage)
+		entryID, err = in.AppendCompactionEntry(icodingagent.CompactionEntry{Summary: result.Summary, FirstKeptEntryID: result.FirstKeptEntryID, TokensBefore: result.TokensBefore, Details: result.Details, Usage: result.Usage, UsageNull: result.UsageNull, UsageRaw: result.UsageRaw, FromHook: fromExtension})
 	}
 	if err != nil {
 		aborted := compactCtx.Err() != nil || cancelledByExtension
@@ -3800,11 +4018,12 @@ func (s *Session) runAutoCompaction(ctx context.Context, reason string, willRetr
 
 	s.refreshContext()
 	estimatedTokensAfter := estimateMessagesTokens(s.agent.Messages())
-	if entry, haveEntry := s.inner.GetEntry(entryID); haveEntry {
+	if entry, haveEntry := in.GetEntry(entryID); haveEntry {
 		s.emitSessionCompact(compactCtx, entry, fromExtension, reason, willRetry)
 	}
 	s.emitCompactionEvent(agent.CompactionEndEvent{
 		Reason:               reason,
+		HasResult:            true,
 		Summary:              result.Summary,
 		FirstKeptEntryID:     result.FirstKeptEntryID,
 		TokensBefore:         result.TokensBefore,

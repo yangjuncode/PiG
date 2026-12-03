@@ -55,7 +55,12 @@ func hotkeysMarkdown(shortcuts []extension.ExtensionShortcut) string {
 	row("Undo", "tui.editor.undo")
 	section("Other")
 	row("Path completion / accept autocomplete", "tui.input.tab")
-	row("Cancel autocomplete / abort streaming", "app.interrupt")
+	row("Cancel autocomplete", "tui.select.cancel")
+	if pigstrip.Has(pigstrip.ListTools, "bash") {
+		row("Abort streaming", "app.interrupt")
+	} else {
+		row("Abort streaming or running bash command", "app.interrupt")
+	}
 	row("Clear editor (first) / exit (second)", "app.clear")
 	row("Exit (when editor is empty)", "app.exit")
 	row("Suspend to background", "app.suspend")
@@ -103,10 +108,12 @@ func (m *InteractiveMode) extensionShortcutsForHotkeys() []extension.ExtensionSh
 
 func (m *InteractiveMode) handleHotkeysCommand() {
 	body := tui.NewPaddedBox(1, 1, nil)
-	body.AddChild(tui.NewMarkdownWithOptions(hotkeysMarkdown(m.extensionShortcutsForHotkeys()), 0, 0, m.markdownThemeWithSettings(), nil, nil))
+	hotkeys := tui.NewMarkdownWithOptions(hotkeysMarkdown(m.extensionShortcutsForHotkeys()), 0, 0, m.markdownThemeWithSettings(), nil, nil)
+	hotkeys.FinishStreaming()
+	body.AddChild(hotkeys)
 	m.appendChatBlock(tui.NewContainer(
 		tui.NewDynamicBorder(),
-		tui.NewPaddedText("\x1b[1m"+tui.ActiveTheme().Fg("accent", "Keyboard Shortcuts")+"\x1b[22m", 1, 0, nil),
+		tui.NewPaddedText(tui.ChalkBold(tui.ActiveTheme().Fg("accent", "Keyboard Shortcuts")), 1, 0, nil),
 		tui.NewSpacer(1),
 		body,
 		tui.NewDynamicBorder(),

@@ -1,6 +1,8 @@
 // 中文导读：终端 UI 库（tui 包：渲染器、组件、输入解析）——tui_alt_screen_selection；对应上游 upstream ClickTarget。
 package tui
 
+// Ports packages/tui/src/tui-alt-screen.ts (text selection)
+
 import (
 	"encoding/base64"
 	"fmt"
@@ -8,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/MichaelKinsy/PiG/internal/jsstring"
 	"github.com/MichaelKinsy/PiG/internal/wordsegmenter"
 	"github.com/MichaelKinsy/PiG/tui/widthx"
 )
@@ -72,7 +75,8 @@ func (t *TuiAltScreen) getScrollSelectionPoint(scrollView *ScrollView, x, y int)
 		return nil
 	}
 	visibleTop := max(0, box.Rect.Y, box.Clip.Y)
-	visibleBottom := min(t.height-1, box.Rect.Y+box.Rect.Height-1, box.Clip.Y+box.Clip.Height-1)
+	_, rows := t.size()
+	visibleBottom := min(rows-1, box.Rect.Y+box.Rect.Height-1, box.Clip.Y+box.Clip.Height-1)
 	if visibleBottom < visibleTop {
 		return nil
 	}
@@ -97,7 +101,8 @@ func (t *TuiAltScreen) getSelectionPoint(event sgrMouseEvent, scrollView *Scroll
 			return *p
 		}
 	}
-	return selectionPoint{row: max(0, min(t.height-1, event.y)), col: max(0, min(t.width-1, event.x))}
+	columns, rows := t.size()
+	return selectionPoint{row: max(0, min(rows-1, event.y)), col: max(0, min(columns-1, event.x))}
 }
 
 // getSelectionSourceLine returns the rendered line a point indexes. Caller
@@ -115,6 +120,16 @@ func (t *TuiAltScreen) getSelectionSourceLine(point selectionPoint) string {
 	return ""
 }
 
+// isTerminalWordSelectionJoiner reports whether segment is one of the characters iTerm2 considers part of a word by default (tui-alt-screen.ts
+// TERMINAL_WORD_SELECTION_JOINERS).
+func isTerminalWordSelectionJoiner(segment string) bool {
+	switch segment {
+	case "/", "-", "+", "\\", "~", "_", ".":
+		return true
+	}
+	return false
+}
+
 type wordSegment struct {
 	start, end int
 	selectable bool
@@ -128,9 +143,9 @@ func wordSegments(line string) []wordSegment {
 	for segment := range wordsegmenter.Segments(line) {
 		end := start + widthx.VisibleWidth(segment.Segment)
 		// Regular mode delegates double-click selection to the terminal
-		// emulator. Fullscreen owns mouse selection, so mirror common terminal
-		// word selection by keeping paths and kebab-case tokens whole.
-		joiner := segment.Segment == "/" || segment.Segment == "-"
+		// emulator. Fullscreen owns mouse selection, so it uses iTerm2's default
+		// "characters considered part of a word" set (Pi ff6896471, #10980).
+		joiner := isTerminalWordSelectionJoiner(segment.Segment)
 		segments = append(segments, wordSegment{start: start, end: end, selectable: segment.IsWordLike || joiner, joiner: joiner})
 		start = end
 	}
@@ -241,7 +256,8 @@ func (t *TuiAltScreen) updateSelectionAutoScroll(event sgrMouseEvent) {
 		return
 	}
 	visibleTop := max(0, box.Rect.Y, box.Clip.Y)
-	visibleBottom := min(t.height-1, box.Rect.Y+box.Rect.Height-1, box.Clip.Y+box.Clip.Height-1)
+	_, rows := t.size()
+	visibleBottom := min(rows-1, box.Rect.Y+box.Rect.Height-1, box.Clip.Y+box.Clip.Height-1)
 	t.selectionDragPointer = &pointerXY{x: event.x, y: event.y}
 	switch {
 	case event.y <= visibleTop:
@@ -288,7 +304,7 @@ func (t *TuiAltScreen) dispatchAutoScrollTick(fn func()) {
 // autoScrollSelection.
 func (t *TuiAltScreen) autoScrollSelection(gen uint64) {
 	t.mu.Lock()
-	if t.stopped || gen != t.selectionAutoScrollGen {
+	if t.stopped.Load() || gen != t.selectionAutoScrollGen {
 		t.mu.Unlock()
 		return
 	}
@@ -312,7 +328,7 @@ func (t *TuiAltScreen) autoScrollSelection(gen uint64) {
 	// have cancelled this generation while we were scrolling. Bailing instead
 	// of re-arming prevents resurrecting cleared selection state and leaking a
 	// zombie timer.
-	if t.stopped || gen != t.selectionAutoScrollGen {
+	if t.stopped.Load() || gen != t.selectionAutoScrollGen {
 		t.mu.Unlock()
 		return
 	}
@@ -326,7 +342,8 @@ func (t *TuiAltScreen) autoScrollSelection(gen uint64) {
 	}
 	t.selectionAutoScrollTimer = t.afterFunc(altSelectionAutoScrollInterval, func() { t.dispatchAutoScrollTick(func() { t.autoScrollSelection(gen) }) })
 	t.mu.Unlock()
-	t.RequestRender()
+	// Selection is painted onto the screen after layout, so it needs no new component output (tui-alt-screen.ts autoScrollSelection).
+	t.requestViewRender()
 }
 
 // stopSelectionAutoScrollLocked stops the auto-scroll timer and clears its
@@ -387,9 +404,10 @@ func (t *TuiAltScreen) handleSelectionRelease(event sgrMouseEvent, point selecti
 		if t.lastClick != nil {
 			clickCount = t.lastClick.count
 		}
+		columns, rows := t.size()
 		eff.clickEvent = &TuiMouseEvent{
 			Type: MouseClick, Button: decodeMouseButton(event.button), X: event.x, Y: event.y, ScreenX: event.x, ScreenY: event.y,
-			Width: max(1, t.width), Height: max(1, t.height),
+			Width: max(1, columns), Height: max(1, rows),
 			Shift: event.button&4 != 0, Alt: event.button&8 != 0, Ctrl: event.button&16 != 0, ClickCount: clickCount,
 		}
 	}
@@ -435,11 +453,12 @@ func (t *TuiAltScreen) handleSelectionPress(event sgrMouseEvent, eff *mouseEffec
 	t.pressedURL = ""
 	t.pressedURLSet = false
 	if snapped == nil {
+		columns, rows := t.size()
 		line := ""
-		if row := max(0, min(t.height-1, event.y)); row < len(t.previousScreen) {
+		if row := max(0, min(rows-1, event.y)); row < len(t.previousScreen) {
 			line = t.previousScreen[row]
 		}
-		t.pressedURL, t.pressedURLSet = widthx.GetOsc8LinkAtColumn(line, max(0, min(t.width-1, event.x)))
+		t.pressedURL, t.pressedURLSet = widthx.GetOsc8LinkAtColumn(line, max(0, min(columns-1, event.x)))
 	}
 	eff.render = true
 }
@@ -510,8 +529,9 @@ func (t *TuiAltScreen) activeSelectionTextLocked() (string, bool) {
 }
 
 // copyTextToClipboard copies through the injected clipboard, or OSC 52, and
-// flashes the outcome. It runs without t.mu. Mirrors upstream
-// copyTextToClipboard.
+// flashes the outcome. It runs without t.mu; the OSC 52 write takes outMu, so it
+// is before the bytes of a frame or after them (Pi writes it with terminal.write
+// on its one thread). Mirrors upstream copyTextToClipboard.
 func (t *TuiAltScreen) copyTextToClipboard(text string) bool {
 	if t.copySelection != nil {
 		if err := t.copySelection(text); err != nil {
@@ -523,7 +543,7 @@ func (t *TuiAltScreen) copyTextToClipboard(text string) bool {
 			return false
 		}
 	} else {
-		_, _ = fmt.Fprintf(t.out, "\x1b]52;c;%s\x07", base64.StdEncoding.EncodeToString([]byte(text)))
+		t.writeOwned(t.out, fmt.Sprintf("\x1b]52;c;%s\x07", base64.StdEncoding.EncodeToString([]byte(jsstring.StreamText(text)))))
 	}
 	t.flash("Copied!", altScreenFlashDefaultDurationMS)
 	return true
@@ -618,7 +638,8 @@ func (t *TuiAltScreen) applySelection(screen []string, layout *LayoutFrame) []st
 	}
 	screenStart, screenEnd := start, end
 	minRow, maxRow := 0, len(screen)-1
-	minColumn, maxColumn := 0, t.width
+	columns, _ := t.size()
+	minColumn, maxColumn := 0, columns
 	if start.scrollView != nil {
 		if layout == nil {
 			return screen
@@ -630,7 +651,7 @@ func (t *TuiAltScreen) applySelection(screen []string, layout *LayoutFrame) []st
 		minRow = max(0, box.Rect.Y, box.Clip.Y)
 		maxRow = min(len(screen)-1, box.Rect.Y+box.Rect.Height-1, box.Clip.Y+box.Clip.Height-1)
 		minColumn = max(0, box.Rect.X, box.Clip.X)
-		maxColumn = min(t.width, box.Rect.X+box.Rect.Width, box.Clip.X+box.Clip.Width)
+		maxColumn = min(columns, box.Rect.X+box.Rect.Width, box.Clip.X+box.Clip.Width)
 		scrollTop := start.scrollView.ScrollTop()
 		screenStart.row = box.Rect.Y + start.row - scrollTop
 		screenStart.col = box.Rect.X + start.col

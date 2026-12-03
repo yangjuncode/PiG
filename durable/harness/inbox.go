@@ -32,6 +32,9 @@ type InboxItem struct {
 	// Entry is the JSON representation of the entry draft of a write, or of the InputEntry of an input placed as an
 	// application entry; nil for an input placed as pi.user.
 	Entry durable.JsonObject `json:"entry,omitempty"`
+	// OnAbort is "keep" for an input submitted with onAbort keep, which a conversation abort leaves queued; absent
+	// otherwise, and for writes. Any other stored value withdraws like an absent one.
+	OnAbort durable.OnAbort `json:"onAbort,omitempty"`
 }
 
 // InboxState is the built-in queue of one conversation's submissions waiting for a boundary, in ID order.
@@ -41,17 +44,15 @@ type InboxState struct {
 
 // InboxDoc is the built-in pi.inbox document; a complete base is stored exactly while it is empty (inbox.ts:16-24).
 var InboxDoc = durable.DefineDoc(durable.DocDefinition[InboxState]{
-	CommonDocDefinition: durable.CommonDocDefinition[InboxState]{
-		Kind:    "pi.inbox",
-		Version: 1,
-		CheckpointWhenRaw: func(value durable.JsonObject, _ []durable.Op, _ durable.CheckpointInfo) bool {
-			items, _ := value.Get("items")
-			list, _ := items.([]any)
-			return len(list) == 0
-		},
-
-		Initial: func() InboxState { return InboxState{Items: []InboxItem{}} },
+	Kind:    "pi.inbox",
+	Version: 1,
+	CheckpointWhenRaw: func(value durable.JsonObject, _ []durable.Op, _ durable.CheckpointInfo) bool {
+		items, _ := value.Get("items")
+		list, _ := items.([]any)
+		return len(list) == 0
 	},
+
+	Initial:           func() InboxState { return InboxState{Items: []InboxItem{}} },
 	DocumentSemantics: durable.NewLatestConversationSemantics(durable.ForkInitial).DocumentSemantics,
 })
 
@@ -97,9 +98,11 @@ type Boundary struct {
 	Head *durable.EntryId
 }
 
-// BoundaryResult holds the selected user items, in ID order, and whether a head "self" write (a reset) was placed.
+// BoundaryResult holds the selected user items, in ID order, the first entry the boundary placed, a write's or a user
+// item's (a run it starts begins there, LiveRun.First), and whether a head "self" write (a reset) was placed.
 type BoundaryResult struct {
 	Users []durable.SubmissionId
+	First *durable.EntryId
 	Reset bool
 }
 
@@ -169,6 +172,7 @@ func ApplyBoundary(tx durable.Tx, boundary *Boundary, at BoundaryAt, now float64
 	slices.Sort(users)
 
 	// AppendEntry copies the drafts' values; the items are removed only afterwards.
+	var first *durable.EntryId
 	for _, index := range writes {
 		item := items[index]
 		var draft durable.EntryDraft
@@ -195,6 +199,10 @@ func ApplyBoundary(tx durable.Tx, boundary *Boundary, at BoundaryAt, now float64
 		if err := tx.PlaceSubmission(item.Id, entry.Id); err != nil {
 			return BoundaryResult{}, err
 		}
+		if first == nil {
+			id := entry.Id
+			first = &id
+		}
 	}
 	placed := []durable.SubmissionId{}
 	for _, index := range users {
@@ -218,6 +226,10 @@ func ApplyBoundary(tx durable.Tx, boundary *Boundary, at BoundaryAt, now float64
 			return BoundaryResult{}, err
 		}
 		placed = append(placed, item.Id)
+		if first == nil {
+			id := entry.Id
+			first = &id
+		}
 	}
 	removed := append(slices.Clone(writes), users...)
 	slices.SortFunc(removed, func(a, b int) int { return b - a })
@@ -227,7 +239,7 @@ func ApplyBoundary(tx durable.Tx, boundary *Boundary, at BoundaryAt, now float64
 			return BoundaryResult{}, err
 		}
 	}
-	return BoundaryResult{Users: placed, Reset: reset}, nil
+	return BoundaryResult{Users: placed, First: first, Reset: reset}, nil
 }
 
 // IsDisplayOnly reports whether a write is display-only: it has no model, head or edits (a present one counts, even if
@@ -265,17 +277,31 @@ func RemoveInboxItem(tx durable.Tx, conversationId durable.ConversationId, id du
 	return nil
 }
 
-// WithdrawQueuedInputs withdraws every queued input of a conversation, as Conversation.Abort and abort cascades do:
-// each settles unanswered with reason (Conversation.Abort uses aborted) and leaves the inbox; queued writes stay for later
-// placement (inbox.ts:127-136).
+// WithdrawAbortedInputs withdraws the queued inputs of a conversation as Conversation.Abort and abort cascades do: each
+// settles unanswered with reason aborted and leaves the inbox, except those submitted with onAbort keep (an item that
+// stores any other value withdraws); queued writes stay for later placement (inbox.ts withdrawAbortedInputs).
+func WithdrawAbortedInputs(tx durable.Tx, conversationId durable.ConversationId) error {
+	return withdrawInputs(tx, conversationId, "aborted", func(item *delta.Object) bool {
+		return item.Get("onAbort") != string(durable.OnAbortKeep)
+	})
+}
+
+// WithdrawQueuedInputsFor withdraws every queued input of a conversation, as a failed run does under afterFailedRun
+// withdraw: each settles unanswered with reason and leaves the inbox, kept ones too; queued writes stay for later
+// placement (inbox.ts withdrawQueuedInputs).
 func WithdrawQueuedInputsFor(tx durable.Tx, conversationId durable.ConversationId, reason string) error {
+	return withdrawInputs(tx, conversationId, reason, func(*delta.Object) bool { return true })
+}
+
+// withdrawInputs settles and removes the queued inputs withdraws selects, keeping the order of the items that stay.
+func withdrawInputs(tx durable.Tx, conversationId durable.ConversationId, reason string, withdraws func(item *delta.Object) bool) error {
 	items, err := inboxItems(tx, conversationId)
 	if err != nil {
 		return err
 	}
 	for index := items.Len() - 1; index >= 0; index-- {
 		item := items.Object(index)
-		if item.Get("mode") == string(InboxWrite) {
+		if item.Get("mode") == string(InboxWrite) || !withdraws(item) {
 			continue
 		}
 		id, _ := item.Get("id").(float64)
@@ -287,11 +313,6 @@ func WithdrawQueuedInputsFor(tx durable.Tx, conversationId durable.ConversationI
 		}
 	}
 	return nil
-}
-
-// WithdrawQueuedInputs is WithdrawQueuedInputsFor with reason aborted, as Conversation.Abort and abort cascades withdraw.
-func WithdrawQueuedInputs(tx durable.Tx, conversationId durable.ConversationId) error {
-	return WithdrawQueuedInputsFor(tx, conversationId, "aborted")
 }
 
 // inboxItems returns the items draft of a conversation's pi.inbox.

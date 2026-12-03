@@ -7,13 +7,16 @@ export function section(key: string, render: HostSection["render"], options?: { 
   return options?.tag === undefined ? { key, render } : { key, render, tag: options.tag }
 }
 export function hook(task: { definition: { name: string } }, handlers: HostHook["handlers"]): HostHook { return { task: task.definition.name, handlers } }
-export function wrapTool<T extends HostTool>(tool: T, wrapper: (tool: T) => T): HostWrap { return { tool: tool.name, wrap: wrapper } }
-export function wrapSection(key: string, wrapper: (section: HostSection) => HostSection): HostWrap { return { section: key, wrap: wrapper } }
+export function wrapTool<T extends HostTool>(tool: T, wrapper: (tool: T) => T): HostWrap { return { kind: "tool", tool: tool.name, wrap: wrapper } }
+export function wrapSection(key: string, wrapper: (section: HostSection) => HostSection): HostWrap { return { kind: "section", section: key, wrap: wrapper } }
 export function defineTask<T extends HostTask["definition"]>(definition: T): { definition: T } { return { definition } }
 
+/** A task a hook (`afterTools`, `onYield`, `afterRun`) asks for, its input typed by the task (define.ts hookTask). */
+export function hookTask(task: { definition: { name: string } }, input: unknown): { task: { definition: { name: string } }; input: unknown } { return { task, input } }
+
 /** The built-in tasks the core runs. Extensions name them in `hook()` and read their results; the phases live in the core. */
-const builtin = (name: string) => ({ definition: { name, version: 1 } })
-export const GenerationTask = builtin("pi.generation")
-/** tool.ts ToolTask, version 2: version 1 had only model-issued calls, so its input becomes `{ kind: "model", ...input }` and its checkpoint stays. */
-export const ToolTask = { definition: { name: "pi.tool", version: 2, initial: () => ({ phase: "call" }), migrate: (input: unknown, checkpoint: unknown) => ({ input: { kind: "model", ...(input as object) }, checkpoint }) } }
+const builtin = (name: string, version = 1) => ({ definition: { name, version } })
+export const GenerationTask = builtin("pi.generation", 3)
+/** tool.ts ToolTask, version 4: version 1 had only model-issued calls, so its input becomes `{ kind: "model", ...input }`; version 3 added `unoffered`; version 4 (Pi v1.6.0) added `parked`. The checkpoint stays. */
+export const ToolTask = { definition: { name: "pi.tool", version: 4, initial: () => ({ phase: "call" }), migrate: (input: unknown, checkpoint: unknown, fromVersion: number) => ({ input: fromVersion === 1 ? { kind: "model", ...(input as object) } : input, checkpoint }) } }
 export const CompactionTask = builtin("pi.compaction")

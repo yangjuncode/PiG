@@ -17,7 +17,7 @@ import (
 // Upstream's pi.events is one EventEmitter per session (packages/coding-agent/src/core/event-bus.ts:12-33): listeners run in registration order, each one's synchronous prefix finishes before emit returns, a listener's error is caught and printed as `Event handler error (<channel>):` (event-bus.ts:19-25), and the unsubscribe function removes only that listener (event-bus.ts:27). The native SDKs bridge that bus by value. The node realm is the control: it runs upstream's own semantics, and a native realm must produce the same observations wherever a payload by value can.
 
 // busNativeLanguages lists the SDKs that bridge pi.events.
-var busNativeLanguages = []string{"go", "python", "rust"}
+var busNativeLanguages = []string{"go", "python", "rust", "lisp"}
 
 var busIsolations = []string{"isolated", "shared-ok"}
 
@@ -80,10 +80,6 @@ func captureStderr(t *testing.T) func() string {
 	}
 	t.Cleanup(func() { stop() })
 	return stop
-}
-
-func countHandlerErrors(stderr, channel string) int {
-	return strings.Count(stderr, "Event handler error ("+channel+"): ")
 }
 
 func busSpec(language, isolation, name string, listeners ...busListenerAt) busFixture {
@@ -158,8 +154,11 @@ func TestNativeEventBusUnserializableNodePayloadReachesNoNativeListener(t *testi
 				rig.expect(`observer|c|"<unserializable>"`)
 				rig.must("emitter", "emit", "c json 5")
 				rig.expect(`observer|c|"<unserializable>"`, `native|c|5`, `observer|c|5`)
-				if got := countHandlerErrors(stop(), "c"); got != 1 {
-					t.Fatalf("Event handler error (c) reported %d times, want 1", got)
+				if got := stop(); got != "" {
+					t.Fatalf("the Host wrote %q to stderr, want nothing", got)
+				}
+				if got := busErrorsOn(rig.reported(), "c"); len(got) != 1 {
+					t.Fatalf("pi.events errors on c = %+v, want 1", rig.reported())
 				}
 			})
 		}
@@ -292,8 +291,12 @@ func TestNativeEventBusListenerFailureDoesNotReachEmitterOrLaterListeners(t *tes
 				rig.expect(`later|ch|{"ok":true}`)
 				rig.must("e", "emit", `ch json {"ok":2}`)
 				rig.expect(`later|ch|{"ok":true}`, `later|ch|{"ok":2}`)
-				if got := stop(); language != "node" && countHandlerErrors(got, "ch") != 4 {
-					t.Fatalf("Event handler error (ch) reported %d times, want 4 (two failures, two emits)\n%s", countHandlerErrors(got, "ch"), got)
+				// Each failure is an extension error of the listening extension (Pi 18e99051be24: loader.ts pi.events.on reports through runtime.reportError), and nothing is written to the terminal behind the TUI.
+				if got := stop(); got != "" {
+					t.Fatalf("the Host wrote %q to stderr, want nothing", got)
+				}
+				if got := busErrorsOn(rig.reported(), "ch"); len(got) != 4 {
+					t.Fatalf("pi.events handler errors on ch = %+v, want 4 (two failures, two emits)", rig.reported())
 				}
 			})
 		}

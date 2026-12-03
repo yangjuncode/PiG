@@ -28,6 +28,9 @@ type ReloadResourceSnapshot struct {
 	// resources [Context] section lists before ContextFiles.
 	SystemPromptSourcePaths []string
 	ResourceSourceInfo      map[string]ResourceSourceInfo
+	// ExtensionWarnings are the install failures and package warnings of the load, which Pi's resource loader keeps in getExtensions().warnings and
+	// the loaded-resources listing shows under [Extension issues].
+	ExtensionWarnings []ExtensionWarning
 	// Err is the error resource resolution threw (an invalid settings file:
 	// URL); /reload fails with it and applies nothing.
 	Err error
@@ -51,6 +54,7 @@ func (m *InteractiveMode) applyReloadResourceSnapshot(snapshot ReloadResourceSna
 	if snapshot.ResourceSourceInfo != nil {
 		m.resourceSourceInfo = cloneResourceSourceInfoMap(snapshot.ResourceSourceInfo)
 	}
+	m.extensionWarnings = slices.Clone(snapshot.ExtensionWarnings)
 	m.publishSlashCommandCatalog()
 }
 
@@ -164,6 +168,7 @@ func (m *InteractiveMode) replaceExtensionRunner(exts []extension.Extension) []e
 		hostRuntime = previousRunner.Runtime()
 	}
 	m.newRunner = inproc.NewRunner(allExts, m.opts.CWD, hostRuntime)
+	m.bindThinkingRuns()
 	m.opts.ExtensionRunner = m.newRunner
 	m.wireInprocContextActions()
 	if session, ok := m.opts.SessionHandle.(interface{ ReplaceRunner(*inproc.Runner) }); ok {
@@ -203,6 +208,7 @@ func (m *InteractiveMode) refreshToolsAfterReload() []error {
 	return append(errs, m.refreshAgentTools()...)
 }
 
+// Ports packages/coding-agent/src/core/resource-loader.ts (reload, updateSkillsFromPaths, extendResources).
 // reloadSkillsFromPaths loads the paths already selected by the resolver, including explicit paths when automatic discovery is disabled.
 func (m *InteractiveMode) reloadSkillsFromPaths() {
 	m.opts.SkillDiagnostics = nil

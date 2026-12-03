@@ -1,5 +1,5 @@
 {
-  "piVersion": "1.4.0+74f46864",
+  "piVersion": "1.7.0",
   "node": "v24.19.0",
   "cases": [
     {
@@ -312,7 +312,7 @@
         ]
       ],
       "stopReason": "error",
-      "errorMessage": "Provider stopped with: error (server error)"
+      "errorMessage": "Provider stopped with: error"
     },
     {
       "fixture": "malformed",

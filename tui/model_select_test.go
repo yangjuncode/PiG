@@ -222,10 +222,10 @@ func TestModelSelectorArrowNavigationWrapsAtBothEnds(t *testing.T) {
 	}
 }
 
-// Upstream handleInput passes every other key to the search input and then always calls filterModels, which selects the first row while a query is active, even when the key did not change the query.
-func TestModelSelectorUnchangedQueryKeyReselectsFirstMatch(t *testing.T) {
+// Pi 5bcf370a5 (#12334): handleInput passes every other key to the search input and calls filterModels only when the query changed, so a key that leaves the query unchanged keeps the selection.
+func TestModelSelectorUnchangedQueryKeyKeepsTheSelection(t *testing.T) {
 	items := mkItems("fixture/model-two", "fixture/model-one")
-	for _, key := range []string{"\x1b[D", "\x1b[5~", "\x1b[Z"} {
+	for _, key := range []string{"\x1b[D", "\x1b[Z"} {
 		selector := NewStaticModelSelectorComponent("x", nil, items, "fixture/model-two")
 		for _, r := range "model" {
 			selector.HandleInput(string(r))
@@ -235,8 +235,8 @@ func TestModelSelectorUnchangedQueryKeyReselectsFirstMatch(t *testing.T) {
 			t.Fatalf("down selected %d", selector.cursor)
 		}
 		selector.HandleInput(key)
-		if selector.cursor != 0 || selector.searchInput.Text() != "model" {
-			t.Errorf("%q left selection %d with query %q, want 0 with model", key, selector.cursor, selector.searchInput.Text())
+		if selector.cursor != 1 || selector.searchInput.Text() != "model" {
+			t.Errorf("%q left selection %d with query %q, want 1 with model", key, selector.cursor, selector.searchInput.Text())
 		}
 	}
 }
@@ -448,5 +448,24 @@ func TestModelSelectorGetSearchInputIsTheLiveInput(t *testing.T) {
 	ms.SetFocused(true)
 	if !input.Focused {
 		t.Errorf("SetFocused reaches the search input")
+	}
+}
+
+// #5916 (Pi 606af8662): packages/coding-agent/test/model-selector.test.ts "shows model names that differ from the ID".
+func TestModelSelector_ShowsModelNamesThatDifferFromTheID(t *testing.T) {
+	all := []ModelSelectorItem{
+		{Provider: "openrouter", ID: "minimax/minimax-m3", Name: "MiniMax M3 [parasail]"},
+		{Provider: "openrouter", ID: "claude-sonnet-4-5", Name: "Claude Sonnet 4.5"},
+	}
+	ms := NewStaticModelSelectorComponent("Select model", nil, all, "")
+	var rows []string
+	for _, line := range ms.Render(120) {
+		rows = append(rows, strings.TrimRight(stripANSI(line), " "))
+	}
+	joined := "\n" + strings.Join(rows, "\n") + "\n"
+	for _, want := range []string{"minimax/minimax-m3 (MiniMax M3 [parasail]) [openrouter]", "claude-sonnet-4-5 [openrouter]"} {
+		if !strings.Contains(joined, want+"\n") {
+			t.Errorf("rows lack %q:\n%s", want, joined)
+		}
 	}
 }

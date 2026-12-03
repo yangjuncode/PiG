@@ -26,13 +26,13 @@ func TestContextOverflowMatrixUpstream(t *testing.T) {
 		{"openai", "gpt-4o-mini", "completions", "maximum context length"}, {"openai", "gpt-4o", "responses", "exceeds the context window"},
 		{"azure", "gpt-4o-mini", "responses", "context|maximum"}, {"google", "gemini-2.5-flash", "google", "input token count.*exceeds the maximum"},
 		{"openai-codex", "gpt-5.6-sol", "responses", ""}, {"amazon-bedrock", "global.anthropic.claude-sonnet-4-5-20250929-v1:0", "bedrock", ""},
-		{"xai", "grok-4.3", "xai", `maximum prompt length is \d+`}, {"groq", "llama-3.3-70b-versatile", "groq", "reduce the length of the messages"},
+		{"xai", "grok-4.3", "xai", `maximum prompt length is \d+`}, {"groq", "openai/gpt-oss-120b", "groq", "reduce the length of the messages"},
 		{"cerebras", "gpt-oss-120b", "cerebras", `4(00|13|29).*\(no body\)`}, {"huggingface", "moonshotai/Kimi-K2.5", "generic", ""},
 		{"together", "moonshotai/Kimi-K3", "together", ""}, {"zai", "glm-5.2", "zai", ""},
-		{"mistral", "devstral-medium-latest", "mistral", `too large for model with \d+ maximum context length`}, {"minimax", "MiniMax-M2.7", "minimax", ""},
+		{"mistral", "mistral-medium-latest", "mistral", `too large for model with \d+ maximum context length`}, {"minimax", "MiniMax-M2.7", "minimax", ""},
 		{"xiaomi", "mimo-v2.6-pro", "length", ""}, {"xiaomi-token-plan-cn", "mimo-v2.6-pro", "length", ""},
 		{"xiaomi-token-plan-ams", "mimo-v2.6-pro", "length", ""}, {"xiaomi-token-plan-sgp", "mimo-v2.6-pro", "length", ""},
-		{"qwen-token-plan", "qwen3.7-max", "qwen", "input length"}, {"qwen-token-plan-individual", "qwen3.8-max", "qwen", "input length"},
+		{"qwen-token-plan", "qwen3.7-max", "qwen", "input length"}, {"qwen-token-plan-individual", "qwen3.8-max", "qwen", "input length"}, {"qwen-token-plan-individual-cn", "qwen3.8-max", "qwen", "input length"},
 		{"qwen-token-plan-cn", "qwen3.7-max", "qwen", "input length"}, {"kimi-coding", "kimi-for-coding", "kimi", ""},
 		{"vercel-ai-gateway", "google/gemini-2.5-flash", "generic", ""}, {"openrouter", "anthropic/claude-sonnet-4.5", "completions", `maximum context length is \d+ tokens`},
 		{"openrouter", "deepseek/deepseek-v3.2", "completions", `maximum context length is \d+ tokens`}, {"openrouter", "mistralai/mistral-large", "completions", `maximum context length is \d+ tokens`},
@@ -43,6 +43,10 @@ func TestContextOverflowMatrixUpstream(t *testing.T) {
 		t.Fatalf("unported matrix change: %d cases, %d specs", len(cases), len(specs))
 	}
 	for index, tc := range cases {
+		if spec := specs[index]; !ai.BuiltCatalogModel(spec.provider + "/" + spec.model) {
+			// A build with this API's pig_strip tag has no provider for the row.
+			continue
+		}
 		t.Run(tc.ID, func(t *testing.T) {
 			t.Logf(".upstream/current/packages/ai/test/context-overflow.test.ts:%d", tc.Line)
 			spec := specs[index]

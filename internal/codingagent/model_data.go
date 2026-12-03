@@ -4,8 +4,10 @@ package codingagent
 // Ports packages/coding-agent/src/core/provider-composer.ts.
 
 import (
+	"encoding/json"
 	"maps"
 	"slices"
+	"sync"
 
 	"github.com/MichaelKinsy/PiG/ai"
 )
@@ -19,7 +21,7 @@ func anyModelFromDefinition(providerID string, prov providerConfig, md modelDefi
 	}
 	var cost ai.ModelCost
 	if md.Cost != nil {
-		cost = ai.ModelCost{Input: md.Cost.Input, Output: md.Cost.Output, CacheRead: md.Cost.CacheRead, CacheWrite: md.Cost.CacheWrite, Tiers: slices.Clone(md.Cost.Tiers)}
+		cost = ai.ModelCost{Input: md.Cost.Input, Output: md.Cost.Output, CacheRead: md.Cost.CacheRead, CacheWrite: md.Cost.CacheWrite, ImageOutput: md.Cost.ImageOutput, Tiers: slices.Clone(md.Cost.Tiers)}
 	}
 	var headers map[string]string
 	if md.Headers != nil {
@@ -45,6 +47,30 @@ func anyModelFromDefinition(providerID string, prov providerConfig, md modelDefi
 		return model
 	}
 	return nativeModelFromEntry(modelDefinitionEntry(providerID, prov, md))
+}
+
+// registeredDefinition is the definition an extension registered and the catalog record built from it. Every copy of a modelDefinition shares one, so
+// a registry change that rebuilds the entry of each model (a namespace switch, a provider registration, a /model listing) encodes the record of a
+// definition once, not once per rebuild: the record is a function of the definition and the three members taken from the provider. The cache holds the
+// record of the last members it was asked for, one record per registered model, which the definition already costs.
+type registeredDefinition struct {
+	raw json.RawMessage
+
+	mu     sync.Mutex
+	api    ai.API
+	id     string
+	base   string
+	record string
+	cached bool
+}
+
+func (d *registeredDefinition) catalogRecord(api ai.API, providerID, baseURL string) string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !d.cached || d.api != api || d.id != providerID || d.base != baseURL {
+		d.record, d.api, d.id, d.base, d.cached = ai.ExtensionModelRecord(d.raw, api, providerID, baseURL), api, providerID, baseURL, true
+	}
+	return d.record
 }
 
 // modelDefinitionEntry resolves a provider's model definition. A registered definition (one an extension registered) is Pi's spread
@@ -92,7 +118,7 @@ func modelDefinitionEntry(providerID string, prov providerConfig, md modelDefini
 	}
 	var record string
 	if registered && (md.Type == "" || md.Type == ai.ModelTypeChat) {
-		record = ai.ExtensionModelRecord(md.registration, ai.API(api), providerID, baseURL)
+		record = md.registration.catalogRecord(ai.API(api), providerID, baseURL)
 	}
 	var inputCost, outputCost, cacheReadCost, cacheWriteCost float64
 	var costTiers []ai.CostTier
@@ -105,29 +131,30 @@ func modelDefinitionEntry(providerID string, prov providerConfig, md modelDefini
 	}
 
 	return ModelEntry{
-		Type:                          md.Type,
-		CatalogRecord:                 record,
-		ProviderID:                    providerID,
-		ModelID:                       md.ID,
-		BaseURL:                       baseURL,
-		DisplayName:                   name,
-		API:                           api,
-		Compat:                        compat,
-		Reasoning:                     reasoning,
-		ThinkingLevelMap:              cloneThinkingLevelMap(md.ThinkingLevelMap),
-		SamplingParams:                maps.Clone(md.SamplingParams),
-		SamplingParamsByThinkingLevel: cloneSamplingParamsByThinkingLevel(md.SamplingParamsByThinkingLevel),
-		Input:                         input,
-		InputLimits:                   md.InputLimits.Clone(),
-		ContextWindow:                 ctxWindow,
-		MaxTokens:                     maxTokens,
-		InputCost:                     inputCost,
-		OutputCost:                    outputCost,
-		CacheReadCost:                 cacheReadCost,
-		CacheWriteCost:                cacheWriteCost,
-		CostTiers:                     costTiers,
-		PromptCache:                   maps.Clone(md.PromptCache),
-		Insecure:                      prov.Insecure,
+		Type:                               md.Type,
+		CatalogRecord:                      record,
+		ProviderID:                         providerID,
+		ModelID:                            md.ID,
+		BaseURL:                            baseURL,
+		DisplayName:                        name,
+		API:                                api,
+		Compat:                             compat,
+		Reasoning:                          reasoning,
+		ThinkingLevelMap:                   cloneThinkingLevelMap(md.ThinkingLevelMap),
+		SamplingParams:                     maps.Clone(md.SamplingParams),
+		SamplingParamsByThinkingLevel:      cloneSamplingParamsByThinkingLevel(md.SamplingParamsByThinkingLevel),
+		SamplingParamsOrder:                md.samplingOrder,
+		SamplingParamsByThinkingLevelOrder: md.samplingLevelOrder,
+		Input:                              input,
+		InputLimits:                        md.InputLimits.Clone(),
+		ContextWindow:                      ctxWindow,
+		MaxTokens:                          maxTokens,
+		InputCost:                          inputCost,
+		OutputCost:                         outputCost,
+		CacheReadCost:                      cacheReadCost,
+		CacheWriteCost:                     cacheWriteCost,
+		CostTiers:                          costTiers,
+		PromptCache:                        maps.Clone(md.PromptCache),
 	}
 }
 
@@ -142,12 +169,9 @@ func applyModelOverride(e *ModelEntry, ovr modelOverrideJSON) {
 		e.ThinkingLevelMap = mergeThinkingLevelMaps(e.ThinkingLevelMap, ovr.ThinkingLevelMap)
 	}
 	if ovr.SamplingParams != nil {
-		if e.SamplingParams == nil {
-			e.SamplingParams = make(map[string]any, len(ovr.SamplingParams))
-		}
-		maps.Copy(e.SamplingParams, ovr.SamplingParams)
+		e.SamplingParams, e.SamplingParamsOrder = mergeSamplingParams(e.SamplingParams, e.SamplingParamsOrder, ovr.SamplingParams, ovr.samplingOrder)
 	}
-	e.SamplingParamsByThinkingLevel = mergeSamplingParamsByThinkingLevel(e.SamplingParamsByThinkingLevel, ovr.SamplingParamsByThinkingLevel)
+	e.SamplingParamsByThinkingLevel, e.SamplingParamsByThinkingLevelOrder = mergeSamplingParamsByThinkingLevel(e.SamplingParamsByThinkingLevel, e.SamplingParamsByThinkingLevelOrder, ovr.SamplingParamsByThinkingLevel, ovr.samplingLevelOrder)
 	e.InputLimits = mergeModelInputLimits(e.InputLimits, ovr.InputLimits)
 	if ovr.Input != nil {
 		e.Input = slices.Clone(*ovr.Input)
@@ -170,6 +194,10 @@ func applyModelOverride(e *ModelEntry, ovr modelOverrideJSON) {
 		}
 		if ovr.Cost.CacheWrite != nil {
 			e.CacheWriteCost = *ovr.Cost.CacheWrite
+		}
+		if ovr.Cost.ImageOutput != nil {
+			v := *ovr.Cost.ImageOutput
+			e.ImageOutputCost = &v
 		}
 		if ovr.Cost.Tiers != nil {
 			e.CostTiers = slices.Clone(*ovr.Cost.Tiers)

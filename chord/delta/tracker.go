@@ -5,8 +5,11 @@ import (
 	"errors"
 	"maps"
 	"slices"
+	"strings"
 	"sync"
 	"weak"
+
+	"github.com/MichaelKinsy/PiG/internal/sortx"
 )
 
 // maxDeltaOperations is tracker.ts MAX_DELTA_OPERATIONS: a larger batch folds
@@ -40,22 +43,26 @@ const (
 
 // Tracker owns one sequence of immutable revisions of an object or array root, as tracker.ts's track(initial: T extends object).
 //
-// As in tracker.ts, a Change, a Prepared or a draft handle never keeps its Tracker alive, and the Tracker holds its open changes weakly: an open change the caller drops is reclaimed, and a settled one releases its draft at once.
+// As in tracker.ts, a Change, a Prepared or a draft handle never keeps its Tracker alive. Open changes are tracked so that adopting one makes its open competitors stale at once; prepared ones need no tracking, because Change.Prepare releases their draft and Adopt rejects them by revision. The most recent open change is held strongly in open: with one transaction at a time per tracker, the common case, that is the only one and it costs no weak registration. A second BeginChange while one is open moves the older change into the owner's weak registry, so a draft the caller drops can be reclaimed. A dropped draft that was never settled stays held by open until the tracker's next BeginChange or Adopt: at most one per tracker.
 type Tracker struct {
 	mu       sync.Mutex
 	value    any // *JsonObject or []any
 	revision int
-	owner    *owner // made by the first change; tracker.ts #owner
+	owner    *owner   // made by the first change; tracker.ts #owner
+	open     *overlay // the most recent open change; tracker.ts #open. Guarded by owner.mu
 }
 
-// owner is tracker.ts's #owner token together with its #contexts registry. A context reaches its tracker's registry through it without keeping the tracker or a revision alive, as tracker.ts reaches the tracker through a WeakRef.
+// owner is tracker.ts's #owner token together with its #competitors registry. A context reaches its tracker's registry through it without keeping the tracker, its open change or a revision alive, as tracker.ts reaches the tracker through a WeakRef.
 type owner struct {
 	mu          sync.Mutex
-	contexts    map[weak.Pointer[overlay]]struct{}
+	tracker     weak.Pointer[Tracker]
+	competitors map[weak.Pointer[overlay]]struct{} // open changes other than the most recent; made by the first demotion
 	pruneBudget int
+	// texts joins the strings that AppendText and the preparation of an append op extend, so a text that grows one append per change costs the appended bytes.
+	texts syncTextTails
 }
 
-// pruneBudget is tracker.ts's #pruneBudget: registrations between sweeps of reclaimed changes.
+// pruneBudget is tracker.ts's #pruneBudget: demotions between sweeps of reclaimed changes.
 const pruneBudget = 256
 
 // Track takes immutable ownership of an alias-free strict-JSON root in O(1).
@@ -72,33 +79,51 @@ func TrackArray(initial []any) *Tracker {
 // ownerHeld returns the tracker's owner token, making it on first use. The caller holds tracker.mu.
 func (tracker *Tracker) ownerHeld() *owner {
 	if tracker.owner == nil {
-		tracker.owner = &owner{contexts: map[weak.Pointer[overlay]]struct{}{}, pruneBudget: pruneBudget}
+		tracker.owner = &owner{tracker: weak.Make(tracker), pruneBudget: pruneBudget}
 	}
 	return tracker.owner
 }
 
-// register is tracker.ts #register: it holds context weakly and sweeps reclaimed registrations once per budget.
-func (owner *owner) register(context *overlay) {
-	context.registration = weak.Make(context)
+// beginOpen makes context the tracker's open change, demoting the previous one into the weak registry (tracker.ts beginChange).
+func (tracker *Tracker) beginOpen(context *overlay) {
+	owner := tracker.owner
 	owner.mu.Lock()
 	defer owner.mu.Unlock()
-	owner.contexts[context.registration] = struct{}{}
+	if tracker.open != nil {
+		owner.demote(tracker.open)
+	}
+	tracker.open = context
+}
+
+// demote is tracker.ts #demote: it holds context weakly and sweeps reclaimed registrations once per budget. The caller holds owner.mu.
+func (owner *owner) demote(context *overlay) {
+	context.registration = weak.Make(context)
+	if owner.competitors == nil {
+		owner.competitors = map[weak.Pointer[overlay]]struct{}{}
+	}
+	owner.competitors[context.registration] = struct{}{}
 	owner.pruneBudget--
 	if owner.pruneBudget == 0 {
-		for registration := range owner.contexts {
+		for registration := range owner.competitors {
 			if registration.Value() == nil {
-				delete(owner.contexts, registration)
+				delete(owner.competitors, registration)
 			}
 		}
-		owner.pruneBudget = max(pruneBudget, len(owner.contexts))
+		owner.pruneBudget = max(pruneBudget, len(owner.competitors))
 	}
 }
 
 // release is tracker.ts releaseContext. The caller must not hold the context's lock, which Adopt takes after owner.mu.
-func (owner *owner) release(registration weak.Pointer[overlay]) {
+func (owner *owner) release(context *overlay) {
+	tracker := owner.tracker.Value()
 	owner.mu.Lock()
-	delete(owner.contexts, registration)
-	owner.mu.Unlock()
+	defer owner.mu.Unlock()
+	if tracker != nil && tracker.open == context {
+		tracker.open = nil
+	} else {
+		delete(owner.competitors, context.registration)
+	}
+	context.registration = weak.Pointer[overlay]{}
 }
 
 // Value returns the latest adopted revision of an object root, and nil for an array root; Root returns either.
@@ -128,7 +153,7 @@ func (tracker *Tracker) BeginChange() *Change {
 	defer tracker.mu.Unlock()
 	context := &overlay{owner: tracker.ownerHeld(), baseRevision: tracker.revision, base: tracker.value}
 	context.root = &node{ctx: context, base: tracker.value}
-	context.owner.register(context)
+	tracker.beginOpen(context)
 	return &Change{ctx: context}
 }
 
@@ -175,23 +200,35 @@ func (tracker *Tracker) Adopt(prepared *Prepared) error {
 	tracker.value = prepared.value
 	tracker.revision++
 	// The winner's lock is released before the other drafts are locked: a draft that is placing one of the winner's handles holds its own lock while it waits for the winner's.
-	tracker.owner.mu.Lock()
-	defer tracker.owner.mu.Unlock()
-	for registration := range tracker.owner.contexts {
-		other := registration.Value()
-		if other == nil || other == context {
-			continue
-		}
-		other.mu.Lock()
-		if other.status == statusOpen || other.status == statusPrepared {
-			other.status = statusStale
-		}
-		other.release()
-		other.mu.Unlock()
+	owner := tracker.owner
+	owner.mu.Lock()
+	defer owner.mu.Unlock()
+	open, competitors := tracker.open, owner.competitors
+	tracker.open, owner.competitors = nil, nil
+	owner.pruneBudget = pruneBudget
+	if open != nil {
+		staleCompetitor(open, context)
 	}
-	clear(tracker.owner.contexts)
-	tracker.owner.pruneBudget = pruneBudget
+	for registration := range competitors {
+		if other := registration.Value(); other != nil {
+			staleCompetitor(other, context)
+		}
+	}
 	return nil
+}
+
+// staleCompetitor is tracker.ts staleCompetitor: it makes an open or prepared competitor of the adopted change stale and drops its draft in O(1). The caller holds the owner's lock, which orders before the context's.
+func staleCompetitor(context, winner *overlay) {
+	if context == winner {
+		return
+	}
+	context.mu.Lock()
+	if context.status == statusOpen || context.status == statusPrepared {
+		context.status = statusStale
+	}
+	context.registration = weak.Pointer[overlay]{}
+	context.release()
+	context.mu.Unlock()
 }
 
 // consume marks the prepared context consumed, or reports why it cannot be adopted. The caller holds tracker.mu.
@@ -283,7 +320,7 @@ func (change *Change) Prepare() (*Prepared, error) {
 	}
 	change.ctx = nil
 	change.settled = true
-	defer context.owner.release(context.registration)
+	defer context.owner.release(context)
 	defer context.mu.Unlock()
 	context.status = statusPrepared
 	root, base := context.root, context.base
@@ -295,7 +332,7 @@ func (change *Change) Prepare() (*Prepared, error) {
 	}
 	value := base
 	if len(ops) > 0 {
-		applied, err := ApplyImmutable(base, ops)
+		applied, err := applyImmutableBatches(base, slices.Values([][]Op{ops}), context.owner.texts.concat)
 		if err != nil {
 			context.status = statusAborted
 			return nil, err
@@ -320,7 +357,7 @@ func (change *Change) Abort() {
 	change.settled = true
 	context := change.ctx
 	change.ctx = nil
-	defer context.owner.release(context.registration)
+	defer context.owner.release(context)
 	context.mu.Lock()
 	defer context.mu.Unlock()
 	if context.status == statusOpen {
@@ -427,7 +464,9 @@ type node struct {
 	deletes     map[string]bool
 	deleteOrder []string        // deleted base keys in deletion order (tracker.ts deletes Set)
 	readded     map[string]bool // base keys deleted and then written again
-	kids        map[string]*node
+	// appends holds, for the keys whose only changes are AppendText calls, the text appended so far: emission records each as one append op without comparing the old and new strings (tracker.ts appends).
+	appends map[string]string
+	kids    map[string]*node
 
 	// Array overlay (pieces.go); nil until the array is first accessed.
 	array *arrayOverlay
@@ -555,6 +594,12 @@ func (n *node) objectSet(key string, stored any) {
 	if current, present := n.objectLookup(key); present && !n.deletes[key] && !isContainer(stored) && !isContainer(current) && current == stored {
 		return
 	}
+	delete(n.appends, key)
+	n.objectWrite(key, stored)
+}
+
+// objectWrite records stored as the value of key, as setObjectWrite and the rest of setProperty do.
+func (n *node) objectWrite(key string, stored any) {
 	if n.writes == nil {
 		n.writes = map[string]any{}
 	}
@@ -596,6 +641,7 @@ func (n *node) objectDelete(key string) {
 	}
 	delete(n.writes, key)
 	delete(n.readded, key)
+	delete(n.appends, key)
 	if n.base.(*JsonObject).Has(key) {
 		if n.deletes == nil {
 			n.deletes = map[string]bool{}
@@ -686,7 +732,7 @@ func emitOperations(root *node) ([]Op, error) {
 	// 排序双键：先按路径长（浅层 op 先落——父容器
 	// splice/替换必须早于深子孙的写入被应用），桶内按
 	// 首次变脏序稳定排。
-	slices.SortStableFunc(emissions, func(a, b emission) int {
+	sortx.Stable(emissions, func(a, b emission) int {
 		if len(a.path) != len(b.path) {
 			return len(a.path) - len(b.path)
 		}
@@ -795,6 +841,10 @@ func emitObject(n *node, path []any, ops *[]Op) {
 		}
 	}
 	for _, key := range n.writtenKeys() {
+		if appended, ok := n.appends[key]; ok {
+			*ops = append(*ops, Op{"a", childPath(path, key), appended})
+			continue
+		}
 		stored := n.writes[key]
 		before, present := base.Get(key)
 		if n.readded[key] {
@@ -897,7 +947,7 @@ func emitArray(n *node, path []any, ops *[]Op) {
 			overrides = append(overrides, override{position, e})
 		}
 	}
-	slices.SortFunc(overrides, func(a, b override) int { return a.e.setSeq - b.e.setSeq })
+	sortx.Func(overrides, func(a, b override) int { return a.e.setSeq - b.e.setSeq })
 	for _, o := range overrides {
 		if len(*ops) > maxDeltaOperations {
 			return
@@ -988,7 +1038,7 @@ func editsNearestArray(n *node) bool {
 	return false
 }
 
-// emitChangedValue is tracker.ts emitChangedValue: equal values emit nothing,
+// emitChangedValue is tracker.ts emitChangedValue (Pi f715a15c: the op text is its own copy, as ownedSlice makes it): equal values emit nothing,
 // a string extension emits an append, and anything else a set.
 func emitChangedValue(ops *[]Op, path []any, before any, present bool, after any) {
 	if present {
@@ -1002,13 +1052,13 @@ func emitChangedValue(ops *[]Op, path []any, before any, present bool, after any
 		next, isString := after.(string)
 		if wasString && isString {
 			if len(next) > len(previous) && next[:len(previous)] == previous {
-				*ops = append(*ops, Op{"a", path, next[len(previous):]})
+				*ops = append(*ops, Op{"a", path, strings.Clone(next[len(previous):])})
 				return
 			}
 			if shared := Overlap(previous, next, 65_536); shared > 0 {
 				*ops = append(*ops, Op{"t", path, utf16Len(previous) - shared})
 				if rest := utf16Suffix(next, shared); rest != "" {
-					*ops = append(*ops, Op{"a", slices.Clone(path), rest})
+					*ops = append(*ops, Op{"a", slices.Clone(path), strings.Clone(rest)})
 				}
 				return
 			}

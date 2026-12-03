@@ -8,10 +8,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/MichaelKinsy/PiG/coding"
+	"github.com/MichaelKinsy/PiG/internal/pioracle"
 )
 
 // BinaryRef describes one binary to run a scenario against.
@@ -227,6 +229,7 @@ func ResolveUpstreamPiBin(t *testing.T) BinaryRef {
 		if _, err := os.Stat(bin); err != nil {
 			failOrSkipMissingBinary(t, fmt.Sprintf("PIG_PARITY_PI_BIN not found at %s", bin))
 		}
+		//nolint:gosec // G204 (class c): program is PIG_PARITY_PI_BIN, a developer-set oracle path, run with the fixed "--version".
 		out, err := exec.Command(bin, "--version").Output()
 		if err != nil {
 			failOrSkipVersionMismatch(t, fmt.Sprintf("PIG_PARITY_PI_BIN version check failed at %s: %v", bin, err))
@@ -264,7 +267,8 @@ func ResolveUpstreamPiBin(t *testing.T) BinaryRef {
 			// minimal baseline matching pig's startup. Scenarios that need
 			// extensions can override via Args in the scenario file.
 			Args: []string{"--no-extensions"},
-			Env:  piEnv,
+			// A scenario's helper script finds its oracle through PIG_PARITY_PI_BIN; the variable is unset here, so the child gets the path resolved above.
+			Env: append(slices.Clone(piEnv), "PIG_PARITY_PI_BIN="+bin),
 		}
 	}
 
@@ -335,7 +339,8 @@ func oracleCommitMismatch(bin string) string {
 		if json.Unmarshal(data, &stamp) != nil || stamp.Commit != coding.UpstreamCommit {
 			return fmt.Sprintf("the Pi at %s is the build of Pi commit %q, want %s", bin, stamp.Commit, coding.UpstreamCommit)
 		}
-		return ""
+		// The backports patch compiled output and pi runs a bundle of it: the oracle must run the bundle its build made from the patched output.
+		return pioracle.BundleProblem(real, data)
 	}
 	if !publishedOracleAllowed() {
 		return fmt.Sprintf("the Pi at %s is a published package, not the source build of pinned commit %s (make parity-deps builds it; PIG_PARITY_PI_PUBLISHED=1 opts into the published release of a tag pin)", bin, coding.UpstreamCommit)

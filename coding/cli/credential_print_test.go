@@ -1,6 +1,7 @@
 package cli
 
 // pi: packages/coding-agent/src/cli/credential-print.ts
+// pi: packages/coding-agent/src/main.ts
 
 // Ports upstream packages/coding-agent/test/credential-print.test.ts and adds
 // command-level coverage for output form, exit codes, and secret exposure.
@@ -69,12 +70,35 @@ func TestCredentialPrintRefreshesExpiredOAuthTokenBeforePrinting(t *testing.T) {
 	}
 }
 
+// resolveCredentialForPrint passes its AbortSignal to listCredentials and getAuth (credential-print.ts:26,67-70), so an
+// aborted signal ends the call with an error before any OAuth refresh runs or a credential is printed.
+func TestCredentialPrintCancellationEndsTheCallBeforeRefreshing(t *testing.T) {
+	isolateAuthEnv(t)
+	storage := ai.NewInMemoryAuthStorage(map[string]ai.Credential{"openai-codex": {Type: ai.CredentialOAuth, Access: "old-test-token", Refresh: "test-refresh-token", Expires: 0}})
+	runtime := createAuthTestRuntime(t, storage, true)
+	var refreshes atomic.Int32
+	replaceOAuthRefresh(t, runtime, "openai-codex", func(context.Context, ai.Credential) (ai.Credential, error) {
+		refreshes.Add(1)
+		return ai.Credential{Type: ai.CredentialOAuth, Access: "fresh-test-token", Refresh: "test-refresh-token", Expires: time.Now().Add(time.Hour).UnixMilli()}, nil
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	args := []string{"--provider", "openai-codex"}
+	value, err := ResolveCredentialForPrint(ctx, parseArgs(args), args, runtime, AuthCommandBearerToken, nil)
+	if !errors.Is(err, context.Canceled) || value != "" {
+		t.Fatalf("got %q, %v, want the cancellation error and no value", value, err)
+	}
+	if refreshes.Load() != 0 {
+		t.Fatalf("refresh called %d times after cancellation, want none", refreshes.Load())
+	}
+}
+
 // misspelledCredentialsFlag is the upstream test's deliberately misspelled option.
 const misspelledCredentialsFlag = "credentails" //nolint:misspell // the typo is the input under test
 
 func TestCredentialPrintReportsUnknownAuthOptionsLikePackageCommands(t *testing.T) {
 	var stdout, stderr bytes.Buffer
-	code := runAuthCommandWith([]string{"auth", "check", "--provider", "openai-codex", "--" + misspelledCredentialsFlag}, authRunEnv{stdout: &stdout, stderr: &stderr, agentDir: t.TempDir()})
+	code := runAuthCommandWith([]string{"auth", "check", "--provider", "openai-codex", "--" + misspelledCredentialsFlag}, authRunEnv{ctx: t.Context(), stdout: &stdout, stderr: &stderr, agentDir: t.TempDir()})
 	if !strings.Contains(stderr.String(), `Unknown option --`+misspelledCredentialsFlag+` for "auth check".`) {
 		t.Fatalf("stderr = %q", stderr.String())
 	}
@@ -149,7 +173,7 @@ func TestParseAuthCommandMinExpiryUnits(t *testing.T) {
 		t.Fatalf("--json on print-api-key = %v", err)
 	}
 	if _, err := ParseAuthCommand([]string{"auth"}); err == nil ||
-		err.Error() != `Unknown auth command "". Use "pig auth print-api-key", "pig auth print-bearer-token", or "pig auth check".` {
+		err.Error() != `Unknown auth command "". Use "pig auth login", "pig auth logout", "pig auth print-api-key", "pig auth print-bearer-token", or "pig auth check".` {
 		t.Fatalf("bare auth parse = %v", err)
 	}
 }
@@ -189,7 +213,7 @@ func writeAuthJSON(t *testing.T, agentDir string, content map[string]ai.Credenti
 func runAuthForTest(t *testing.T, agentDir string, args ...string) (int, string, string) {
 	t.Helper()
 	var stdout, stderr bytes.Buffer
-	code := runAuthCommandWith(append([]string{"auth"}, args...), authRunEnv{stdout: &stdout, stderr: &stderr, agentDir: agentDir})
+	code := runAuthCommandWith(append([]string{"auth"}, args...), authRunEnv{ctx: t.Context(), stdout: &stdout, stderr: &stderr, agentDir: agentDir})
 	return code, stdout.String(), stderr.String()
 }
 
@@ -268,7 +292,7 @@ func TestAuthCommandExitCodesAndErrors(t *testing.T) {
 		stdout, stderr string
 	}{
 		{"help", []string{}, 0, authCommandHelp + "\n", ""},
-		{"unknown subcommand", []string{"nope"}, 1, "", `Error: Unknown auth command "nope". Use "pig auth print-api-key", "pig auth print-bearer-token", or "pig auth check".` + "\n"},
+		{"unknown subcommand", []string{"nope"}, 1, "", `Error: Unknown auth command "nope". Use "pig auth login", "pig auth logout", "pig auth print-api-key", "pig auth print-bearer-token", or "pig auth check".` + "\n"},
 		{"check without target", []string{"check"}, 2, "", "Error: Auth checks require --provider <provider> or --model <model>\n"},
 		{"print without target", []string{"print-api-key"}, 1, "", "Error: Credential printing requires --provider <provider> or --model <model>\n"},
 		{"check with message", []string{"check", "--provider", "openai", "hello"}, 2, "", "Error: Auth commands only accept --provider and --model\n"},
@@ -290,7 +314,7 @@ func TestAuthCommandExitCodesAndErrors(t *testing.T) {
 			}
 		})
 	}
-	if code := runAuthCommandWith([]string{"login"}, authRunEnv{agentDir: agentDir}); code != -1 {
+	if code := runAuthCommandWith([]string{"login"}, authRunEnv{ctx: t.Context(), agentDir: agentDir}); code != -1 {
 		t.Fatalf("non-auth command = %d, want -1", code)
 	}
 }

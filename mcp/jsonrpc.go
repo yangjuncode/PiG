@@ -42,6 +42,29 @@ func (id JSONRPCID) String() string {
 	return jsnumber.String(id.num)
 }
 
+// normalizeOwnRequestID maps a canonical decimal string ("0", "1", "42") to its
+// numeric ID and leaves every other ID unchanged. The client creates only
+// integer request IDs and progress tokens; some servers echo them back as
+// strings.
+func normalizeOwnRequestID(id JSONRPCID) JSONRPCID {
+	if !id.isString || len(id.str) == 0 {
+		return id
+	}
+	if len(id.str) > 1 && id.str[0] == '0' {
+		return id
+	}
+	for i := 0; i < len(id.str); i++ {
+		if id.str[i] < '0' || id.str[i] > '9' {
+			return id
+		}
+	}
+	n, err := strconv.ParseFloat(id.str, 64) //portlint:allow numbers id.str is validated as canonical unsigned ASCII digits above, matching JS Number(str) exactly
+	if err != nil || math.IsInf(n, 0) || math.IsNaN(n) {
+		return id
+	}
+	return NumberID(n)
+}
+
 // key is the id as a JavaScript Map key: a string never equals a number, and -0 is 0 (SameValueZero).
 func (id JSONRPCID) key() string {
 	if id.isString {
@@ -248,7 +271,7 @@ func (m JSONRPCMessage) MarshalJSON() ([]byte, error) {
 func ParseJSONRPCMessage(data []byte) (JSONRPCMessage, error) {
 	invalid := func() error { return NewMcpError(JSONRPCInvalidRequest, "Invalid JSON-RPC message", nil) }
 	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(data, &fields); err != nil || fields == nil {
+	if err := deepFallback(json.Unmarshal(data, &fields), data, &fields, func(shallow []byte) error { return json.Unmarshal(shallow, &fields) }); err != nil || fields == nil {
 		return JSONRPCMessage{}, invalid()
 	}
 	var m JSONRPCMessage
@@ -281,7 +304,7 @@ func ParseJSONRPCMessage(data []byte) (JSONRPCMessage, error) {
 		m.hasError = true
 		var e JSONRPCErrorObject
 		var obj map[string]json.RawMessage
-		if json.Unmarshal(raw, &obj) == nil && obj != nil {
+		if deepFallback(json.Unmarshal(raw, &obj), raw, &obj, func(shallow []byte) error { return json.Unmarshal(shallow, &obj) }) == nil && obj != nil {
 			var message string
 			code, isNumber := jsonNumber(obj["code"])
 			if isNumber && isJSONString(obj["message"]) && json.Unmarshal(obj["message"], &message) == nil {

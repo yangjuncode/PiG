@@ -20,11 +20,15 @@
 #   ./automation/gen/mirror-upstream.sh
 #   ./automation/gen/mirror-upstream.sh --force
 #   ./automation/gen/mirror-upstream.sh --version v0.70.5
+#   ./automation/gen/mirror-upstream.sh --version v1.4.0+b556cfe5 --sources-only
 #   ./automation/gen/mirror-upstream.sh --prune
 #   ./automation/gen/mirror-upstream.sh --help
 #
 # --version materializes an additional release for comparison. It does not
-# change the pin.
+# change the pin. A version with a +<commit> suffix is the commit build an
+# earlier commit pin named in the ledgers. --sources-only skips the generated
+# provider data the comparison does not read (`make upstream-delta` mirrors the
+# exact earlier pin this way).
 #
 # Requires: curl, tar, git
 # Optional: GH_PUBLIC_TOKEN
@@ -88,37 +92,31 @@ verify_mirror_tree() {
   local directory="$1"
   local source_count
   [[ -f "$directory/packages/coding-agent/src/core/extensions/types.ts" ]] || return 1
-  [[ -f "$directory/packages/ai/src/providers/data/amazon-bedrock.json" ]] || return 1
+  [[ "$SOURCES_ONLY" -eq 1 || -f "$directory/packages/ai/src/providers/data/amazon-bedrock.json" ]] || return 1
   source_count=$(find "$directory/packages" -path '*/src/*' -name '*.ts' 2>/dev/null | wc -l | tr -d ' ')
   (( source_count >= 200 ))
 }
 
-# The published pi-ai data is matched by package version: a commit pin's build
-# of pi-ai (extensions/sdk-ts/node_modules) carries the data of its own source.
+# The upstream source omits the generated provider data its provider sources import. The mirror holds the pinned
+# release's bytes, so the data is the snapshot the pin froze for the commit (automation/pin/frozen/<commit>.provider-data.tgz,
+# checked against its recorded digest), never an installed pi-ai package: the installed package is the parity oracle and
+# carries the post-release backports, which the readers of the mirror apply themselves (pi-post-release-backports.mjs
+# --read-mirror). Data that is already there and is not the snapshot's is replaced; a commit without a snapshot fails.
 hydrate_provider_data() {
-  local directory="$1" version="$2" candidate package_version matches
-  local target="$directory/packages/ai/src/providers/data"
-  [[ -f "$target/amazon-bedrock.json" ]] && return 0
-  for candidate in \
-    "${PIG_PUBLISHED_AI_DATA:-}" \
-    "${PI_PACKAGE_ROOT:-}/node_modules/@earendil-works/pi-ai/dist/providers/data" \
-    "$REPO_ROOT/extensions/sdk-ts/node_modules/@earendil-works/pi-coding-agent/node_modules/@earendil-works/pi-ai/dist/providers/data" \
-    "$(dirname "${PI_PACKAGE_ROOT:-/missing/pi-coding-agent}")/pi-ai/dist/providers/data" \
-    "$HOME/.local/share/mise/installs/npm-earendil-works-pi-coding-agent/$version/lib/node_modules/@earendil-works/pi-coding-agent/node_modules/@earendil-works/pi-ai/dist/providers/data"; do
-    [[ -n "$candidate" && -f "$candidate/amazon-bedrock.json" ]] || continue
-    matches=$(sed -nE 's/^[[:space:]]*"version":[[:space:]]*"([^"]+)".*/\1/p' "$(dirname "$(dirname "$(dirname "$candidate")")")/package.json")
-    package_version=${matches%%$'\n'*}
-    [[ "$package_version" == "$version" ]] || {
-      echo "error: published pi-ai data version ${package_version:-unknown} does not match $version" >&2
-      return 1
-    }
-    mkdir -p "$target"
-    cp "$candidate"/*.json "$target/"
-    return 0
-  done
-  echo "error: upstream source tag omits generated provider data and no matching published pi-ai package was found" >&2
-  echo "       set PI_PACKAGE_ROOT or PIG_PUBLISHED_AI_DATA for pi-ai $version" >&2
-  return 1
+  local directory="$1" commit="$2"
+  [[ "$SOURCES_ONLY" -eq 1 ]] && return 0
+  python3 "$REPO_ROOT/automation/pin/pin.py" mirror-data --commit "$commit" --target "$directory/packages/ai/src/providers/data"
+}
+
+# The pin's mirror must be the text every recorded backport applies to exactly once: a mirror file that already holds
+# the result of a backport makes the mirror's readers fail (or, worse, read a fix twice). Checked whenever the pin's
+# mirror is made or found; a comparison mirror (--version) and a sources-only mirror have no backports to apply.
+verify_mirror_backports() {
+  [[ -z "$OVERRIDE_TAG" && "$SOURCES_ONLY" -eq 0 ]] || return 0
+  node "$REPO_ROOT/automation/gen/pi-post-release-backports.mjs" --verify-mirror "$1" || {
+    echo "error: the upstream mirror ${1} is not the pinned release where a recorded backport applies" >&2
+    return 1
+  }
 }
 
 # The mirrored source imports third-party packages (chord's schema.ts imports typebox) and its workspace packages. Point
@@ -132,14 +130,18 @@ link_build_modules() {
 
 FORCE=0
 PRUNE=0
+SOURCES_ONLY=0
 OVERRIDE_TAG=""
+COMMIT_BUILD=0
+BUILD_TARBALL=""
 while (( $# )); do
   case "$1" in
     --force) FORCE=1 ;;
     --prune) PRUNE=1 ;;
+    --sources-only) SOURCES_ONLY=1 ;;
     --version)
       shift
-      [[ $# -gt 0 ]] || { echo "--version requires a tag (e.g. v0.70.5)" >&2; exit 2; }
+      [[ $# -gt 0 ]] || { echo "--version requires a tag (e.g. v0.70.5) or a commit build (e.g. v1.4.0+b556cfe5)" >&2; exit 2; }
       OVERRIDE_TAG="$1"
       ;;
     -h|--help) sed -n '2,42p' "$0"; exit 0 ;;
@@ -155,19 +157,36 @@ done
 
 # ── resolve the target ───────────────────────────────────────────────────────
 # TARGET_TAG names the tag (or commit) to fetch, TARGET_NAME the .upstream
-# directory, TARGET_VERSION the display version recorded in the provenance
-# marker, and PACKAGE_VERSION the version Pi's package.json files report.
+# directory, and TARGET_VERSION the display version recorded in the provenance
+# marker.
 if [[ -n "$OVERRIDE_TAG" ]]; then
   TARGET_TAG="$OVERRIDE_TAG"
   TARGET_NAME="$TARGET_TAG"
   TARGET_VERSION="${TARGET_TAG#v}"
-  PACKAGE_VERSION="$TARGET_VERSION"
-  RESOLVED_COMMIT=$(resolve_tag_commit "$TARGET_TAG") || exit 1
+  if [[ "$TARGET_VERSION" == *+* ]]; then
+    # A commit build, as the ledgers name an earlier commit pin (1.4.0+b556cfe5): the mirror of exactly that commit, as
+    # the pin's own mirror is, under the ledger version's directory.
+    COMMIT_BUILD=1
+    # An extracted mirror names its commit in its provenance marker: use that, so a run with the mirror in place makes no
+    # request. Only a missing mirror (or --force) resolves the commit and fetches the tarball.
+    RESOLVED_COMMIT=""
+    marker="${MIRROR_ROOT}/${TARGET_TAG}/.pig-upstream-source.json"
+    if [[ "$FORCE" -eq 0 && -f "$marker" ]]; then
+      RESOLVED_COMMIT=$(sed -n 's/^ *"commit": *"\([0-9a-f]\{40\}\)".*$/\1/p' "$marker")
+      [[ "$RESOLVED_COMMIT" == "${TARGET_VERSION#*+}"* ]] || RESOLVED_COMMIT=""
+    fi
+    if [[ -z "$RESOLVED_COMMIT" ]]; then
+      read -r RESOLVED_COMMIT _ BUILD_TARBALL < <(python3 "$REPO_ROOT/automation/pin/pin.py" mirror-spec "$TARGET_VERSION") || exit 1
+    fi
+    valid_commit "$RESOLVED_COMMIT" || { echo "error: ${TARGET_VERSION} did not resolve to a commit" >&2; exit 1; }
+    TARGET_TAG="$RESOLVED_COMMIT"
+  else
+    RESOLVED_COMMIT=$(resolve_tag_commit "$TARGET_TAG") || exit 1
+  fi
 else
   TARGET_TAG=$(pin_get tag)
   TARGET_NAME=$(pin_get mirror_dir)
   TARGET_VERSION=$(pin_get version)
-  PACKAGE_VERSION=$(pin_get package_version)
   RESOLVED_COMMIT=$(pin_get commit)
   if ! valid_commit "$RESOLVED_COMMIT"; then
     echo "error: the upstream pin has no exact commit" >&2
@@ -200,13 +219,14 @@ fi
 if [[ -d "$TARGET_DIR" && "$FORCE" -eq 0 ]]; then
   if verify_provenance "$TARGET_DIR" "$TARGET_VERSION" "$TARGET_TAG" "$RESOLVED_COMMIT"; then
     chmod -R u+w "$TARGET_DIR/packages/ai/src" 2>/dev/null || true
-    hydrate_provider_data "$TARGET_DIR" "$PACKAGE_VERSION"
+    hydrate_provider_data "$TARGET_DIR" "$RESOLVED_COMMIT" || exit 1
   fi
   if ! verify_provenance "$TARGET_DIR" "$TARGET_VERSION" "$TARGET_TAG" "$RESOLVED_COMMIT" || ! verify_mirror_tree "$TARGET_DIR"; then
     echo "error: upstream mirror provenance is missing or stale: ${TARGET_DIR}" >&2
     echo "       re-run with --force" >&2
     exit 1
   fi
+  verify_mirror_backports "$TARGET_DIR" || exit 1
   echo "✓ already mirrored: ${TARGET_DIR}"
   if [[ -z "${CI:-}${GITHUB_ACTIONS:-}" ]]; then
     chmod -R u-w "$TARGET_DIR" 2>/dev/null || true
@@ -221,7 +241,9 @@ if [[ -d "$TARGET_DIR" && "$FORCE" -eq 0 ]]; then
 fi
 
 # Reuse or download the exact public tarball of the tag or commit.
-if [[ -n "$OVERRIDE_TAG" ]]; then
+if [[ "$COMMIT_BUILD" -eq 1 ]]; then
+  TARBALL="$BUILD_TARBALL"
+elif [[ -n "$OVERRIDE_TAG" ]]; then
   TARBALL="${TARBALL_DIR}/${TARGET_TAG}.tar.gz"
   if [[ ! -f "$TARBALL" ]]; then
     echo "→ fetching tarball for ${TARGET_TAG}"
@@ -294,9 +316,9 @@ done
 find "$TARGET_DIR" -mindepth 2 -name package-lock.json -type f -delete 2>/dev/null || true
 
 # The upstream source tag omits generated provider JSON files that the checked-in
-# provider sources import. Recover the exact-version files from the published
-# pi-ai package before validating and locking the mirror.
-hydrate_provider_data "$TARGET_DIR" "$PACKAGE_VERSION"
+# provider sources import. Unpack the pin's frozen snapshot of them before
+# validating and locking the mirror.
+hydrate_provider_data "$TARGET_DIR" "$RESOLVED_COMMIT" || exit 1
 
 # Verify complete extraction because an interrupted per-entry extraction can
 # otherwise leave a plausible but incomplete mirror.
@@ -307,6 +329,7 @@ if ! verify_mirror_tree "$TARGET_DIR"; then
   echo "       EDR likely killed the extraction. Re-run with --force, or seed from the MSR cache (oras pull)." >&2
   exit 1
 fi
+verify_mirror_backports "$TARGET_DIR" || exit 1
 
 write_provenance "$TARGET_DIR/.pig-upstream-source.json" "$TARGET_VERSION" "$TARGET_TAG" "$RESOLVED_COMMIT"
 

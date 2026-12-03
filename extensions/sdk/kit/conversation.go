@@ -14,6 +14,10 @@ package kit
 // UserMessage is upstream UserMessageComponent(text, getMarkdownTheme(),
 // outputPad): the user's Markdown on the user message background.
 type UserMessage struct {
+	// ID names the node, so that an a11y, focus or drawing record of a
+	// mounted view can refer to it; "" sends none.
+	ID string
+
 	Text string
 	// OutputPad is 0 or 1, the values of Pi's outputPad setting.
 	OutputPad int
@@ -198,10 +202,11 @@ func (t *ToolExecution) SetOutputPad(padding int) { t.OutputPad = padding }
 // unknown), whether the command was cancelled, whether its output was
 // truncated, and where the full output is ("" for nowhere).
 type BashComplete struct {
-	ExitCode       *int
-	Cancelled      bool
-	Truncated      bool
-	FullOutputPath string
+	ExitCode        *int
+	Cancelled       bool
+	Truncated       bool
+	FullOutputPath  string
+	FullOutputError string
 }
 
 // BashExecution is upstream BashExecutionComponent(command, ui,
@@ -237,6 +242,12 @@ func (b *BashExecution) SetComplete(exitCode *int, cancelled, truncated bool, fu
 	b.Complete = &BashComplete{ExitCode: exitCode, Cancelled: cancelled, Truncated: truncated, FullOutputPath: fullOutputPath}
 }
 
+// SetCompleteWithError is upstream setComplete(exitCode, cancelled, truncated ?
+// {truncated} : undefined, fullOutputPath, fullOutputError).
+func (b *BashExecution) SetCompleteWithError(exitCode *int, cancelled, truncated bool, fullOutputPath, fullOutputError string) {
+	b.Complete = &BashComplete{ExitCode: exitCode, Cancelled: cancelled, Truncated: truncated, FullOutputPath: fullOutputPath, FullOutputError: fullOutputError}
+}
+
 // SetExpanded is upstream setExpanded.
 func (b *BashExecution) SetExpanded(expanded bool) { b.Expanded = expanded }
 
@@ -247,6 +258,10 @@ func (b *BashExecution) SetOutputPad(padding int) { b.OutputPad = padding }
 // Text(…, paddingX, paddingY), as Pi's edit renderer draws it: context,
 // removed and added lines in the diff colors, with a changed word inverted.
 type Diff struct {
+	// ID names the node, so that an a11y, focus or drawing record of a
+	// mounted view can refer to it; "" sends none.
+	ID string
+
 	Diff               string
 	FilePath           string
 	PaddingX, PaddingY int

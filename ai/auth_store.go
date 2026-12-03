@@ -6,6 +6,8 @@
 // （auth_resolve.go）只依赖这里的接口。
 package ai
 
+// Ports packages/coding-agent/src/core/auth-storage.ts
+
 // Credential-store contract for request-auth resolution. Mirrors upstream
 // packages/ai/src/auth/types.ts (CredentialStore, CredentialInfo) and the
 // coding-agent implementations in packages/coding-agent/src/core/auth-storage.ts
@@ -70,6 +72,7 @@ func cloneCredential(credential Credential) Credential {
 	credential.Extra = cloneCredentialExtra(credential.Extra)
 	credential.Env = maps.Clone(credential.Env)
 	credential.AvailableModelIDs = slices.Clone(credential.AvailableModelIDs)
+	credential.AvailableClassifierModelIDs = slices.Clone(credential.AvailableClassifierModelIDs)
 	credential.GatewayConfig = slices.Clone(credential.GatewayConfig)
 	credential.opaque = slices.Clone(credential.opaque)
 	return credential
@@ -263,7 +266,7 @@ func (a *AuthStorage) Modify(ctx context.Context, providerID string, fn func(cur
 		return nil, err
 	}
 	defer a.mu.Unlock()
-	var result *Credential
+	var result, held, written *Credential
 	err := a.withFileLock(ctx, true, func(lock *pilock.Lock) error {
 		// The lock's context carries a heartbeat compromise as its cause, which withLockAsync's throwIfCompromised throws before the caller's abort (auth-storage.ts:168-172,180-184).
 		ctx := lock.Context()
@@ -285,6 +288,17 @@ func (a *AuthStorage) Modify(ctx context.Context, providerID string, fn func(cur
 		if err != nil {
 			return err
 		}
+		// A compromise the heartbeat already reported is thrown as withLockAsync's throwIfCompromised throws it (auth-storage.ts:180-184): nothing is written.
+		if err := heartbeatCompromise(ctx); err != nil {
+			return err
+		}
+		if next != nil && lockCompromised(lock) {
+			// The lock was taken over while fn ran and the heartbeat has not reported it yet (a refresh outlasting the sync lock's 10 s staleness window, which Pi
+			// writes through): fn's credential may be the only copy of a single-use refresh token, so it is not dropped. It is written below under a lock of its
+			// own, without the stale read it was computed from.
+			held = new(cloneCredential(*next))
+			return nil
+		}
 		if ctx.Err() != nil {
 			return context.Cause(ctx)
 		}
@@ -301,9 +315,52 @@ func (a *AuthStorage) Modify(ctx context.Context, providerID string, fn func(cur
 			return err
 		}
 		result = new(cloneCredential(*next))
+		written = result
 		return nil
 	})
-	return result, err
+	if err != nil || held == nil {
+		if err == nil && written != nil && written.Type == CredentialAPIKey && written.Key != "" {
+			configvalue.ClearCacheEntry(written.Key)
+		}
+		return result, err
+	}
+	// Persist that provider's entry alone into whatever auth.json holds now, so what the other holder wrote in the meantime stays.
+	err = a.withFileLock(context.WithoutCancel(ctx), true, func(lock *pilock.Lock) error {
+		credentials, err := a.loadLocked()
+		if err != nil {
+			return err
+		}
+		if credentials.root == authRootNull {
+			return errAuthNullRead(providerID)
+		}
+		credentials.set(providerID, cloneCredential(*held))
+		return a.writeLocked(credentials, lock)
+	})
+	if err != nil {
+		return nil, err
+	}
+	if held.Type == CredentialAPIKey && held.Key != "" {
+		configvalue.ClearCacheEntry(held.Key)
+	}
+	return held, nil
+}
+
+// heartbeatCompromise is the compromise the lock's heartbeat reported through ctx, the context of the lock, or nil when it has reported none.
+func heartbeatCompromise(ctx context.Context) error {
+	if ctx.Err() == nil {
+		return nil
+	}
+	cause := context.Cause(ctx)
+	if _, ok := errors.AsType[*pilock.CompromisedError](cause); ok {
+		return cause
+	}
+	return nil
+}
+
+// lockCompromised reports whether lock was removed or replaced by another process, as opposed to ended by its caller's cancellation.
+func lockCompromised(lock *pilock.Lock) bool {
+	var compromised *pilock.CompromisedError
+	return errors.As(lock.Compromised(), &compromised)
 }
 
 // InMemoryAuthStorage is a process-local CredentialStore. Mirrors upstream
@@ -401,7 +458,7 @@ func (s *InMemoryAuthStorage) List(ctx context.Context) ([]CredentialInfo, error
 
 // Modify serializes callbacks across providers with isolated input and result snapshots. Cancellation releases the caller immediately, but an active callback keeps its queue position until settlement and cannot commit a canceled write.
 func (s *InMemoryAuthStorage) Modify(ctx context.Context, providerID string, fn func(current *Credential) (*Credential, error)) (*Credential, error) {
-	var result *Credential
+	var result, written *Credential
 	if err := s.withLockAsync(ctx, func() error {
 		var current *Credential
 		if credential, ok := s.credentials.values[providerID]; ok {
@@ -420,9 +477,13 @@ func (s *InMemoryAuthStorage) Modify(ctx context.Context, providerID string, fn 
 		}
 		s.credentials.set(providerID, cloneCredential(*next))
 		result = new(cloneCredential(*next))
+		written = result
 		return nil
 	}); err != nil {
 		return nil, err
+	}
+	if written != nil && written.Type == CredentialAPIKey && written.Key != "" {
+		configvalue.ClearCacheEntry(written.Key)
 	}
 	return result, nil
 }
@@ -563,6 +624,10 @@ func retainReadOnlyCredentialFields(raw json.RawMessage, credential Credential) 
 		credential.AvailableModelIDs = bytes.Clone(value)
 		delete(credential.Extra, "availableModelIds")
 	}
+	if value, ok := credential.Extra["availableClassifierModelIds"]; ok {
+		credential.AvailableClassifierModelIDs = bytes.Clone(value)
+		delete(credential.Extra, "availableClassifierModelIds")
+	}
 	if credential.Env == nil {
 		var values map[string]any
 		if value, ok := credential.Extra["env"]; ok && json.Unmarshal(value, &values) == nil && len(values) > 0 {
@@ -585,6 +650,8 @@ func retainReadOnlyCredentialFields(raw json.RawMessage, credential Credential) 
 	if len(credential.Extra) == 0 {
 		credential.Extra = nil
 	}
+	// Pi returns the JSON.parse'd entry (auth-storage.ts:260-269 ReadOnlyAuthStorage.read), so the credential keeps the file's member order, as a credential the writable store decodes does (decodeStoredCredential).
+	credential.order = decodedCredentialOrder(raw).retainedFor(credential.marshalFields)
 	return credential, true
 }
 
@@ -636,8 +703,11 @@ func (s *ReadOnlyAuthStorage) Delete(context.Context, string) error {
 	return errors.New("Read-only credential storage cannot modify auth.json")
 }
 
-// ReadRawCredential uses GetRaw when the store exposes it. Otherwise it calls Read, which may resolve configuration values according to the supplied store's contract.
+// ReadRawCredential uses GetRaw when the store exposes it; an AuthStorage reads in ctx's operation. Otherwise it calls Read, which may resolve configuration values according to the supplied store's contract.
 func ReadRawCredential(ctx context.Context, store CredentialStore, providerID string) (Credential, bool, error) {
+	if auth, ok := store.(*AuthStorage); ok {
+		return auth.credentialIn(ctx, providerID)
+	}
 	if raw, ok := store.(interface {
 		GetRaw(string) (Credential, bool, error)
 	}); ok {

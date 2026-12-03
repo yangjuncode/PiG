@@ -25,6 +25,8 @@ type WriteDetails struct {
 }
 
 // ReadDetails carries the optional upstream truncation object. The renderer derives display-only fields from the retained read call.
+//
+// Ports packages/coding-agent/src/core/tools/read.ts: ReadToolDetails (truncation, imageUnsupportedByModel).
 type ReadDetails struct {
 	Path       string `json:"-"`
 	StartLine  int    `json:"-"`
@@ -33,6 +35,10 @@ type ReadDetails struct {
 	// Truncation is the upstream-shaped truncation object for the extension SDK
 	// contract and the TUI warning. It is nil unless truncation occurred.
 	Truncation *TruncationResult `json:"truncation,omitempty"`
+	// ImageUnsupportedByModel is read.ts ReadToolDetails.imageUnsupportedByModel: the id of the model that was selected when the image
+	// was read, if it has no image input. Shown to the user only: the model gets pi-ai's placeholder per request, so the stored result
+	// stays right after a model switch. A pointer, because Pi writes the member for every such model, also one whose id is "".
+	ImageUnsupportedByModel *string `json:"imageUnsupportedByModel,omitempty"`
 }
 
 // BashDetails is attached to a BashTool result. The renderer reads
@@ -44,8 +50,9 @@ type ReadDetails struct {
 // Either field may be zero/nil; both nil means the bash output fit
 // fully in the rolling buffer.
 type BashDetails struct {
-	Truncation     *TruncationResult `json:"truncation,omitempty"`
-	FullOutputPath string            `json:"fullOutputPath,omitempty"`
+	Truncation      *TruncationResult `json:"truncation,omitempty"`
+	FullOutputPath  string            `json:"fullOutputPath,omitempty"`
+	FullOutputError string            `json:"fullOutputError,omitempty"`
 }
 
 // LsDetails carries the sparse upstream ls result metadata. Limits retain the requested number rather than an integer-rounded rendering count.

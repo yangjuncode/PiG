@@ -1,6 +1,6 @@
 {
-  "piVersion": "1.4.0+74f46864",
-  "genaiVersion": "2.21.0",
+  "piVersion": "1.7.0",
+  "genaiVersion": "3.6.1",
   "axes": {
     "api": "google-generative-ai",
     "shapes": [

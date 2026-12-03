@@ -1,15 +1,16 @@
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync, } from "node:fs";
-import { join, resolve } from "node:path";
+import { delimiter, dirname, join, resolve } from "node:path";
+import { ModelsError } from "../pi-ai/sdk-bundle/index.js";
 import { Markdown } from "../../pi-tui.mjs";
 import chalk from "../../chalk/source/index.js";
 import lockfile from "../../proper-lockfile.mjs";
 import { selectConfig } from "./cli/config-selector.js";
 import { createProjectTrustContext } from "./cli/project-trust.js";
-import { APP_NAME, CONFIG_DIR_NAME, detectInstallMethod, getAgentDir, getPackageDir, getSelfUpdateCommand, getSelfUpdateUnavailableInstruction, PACKAGE_NAME, VERSION, } from "./config.js";
+import { APP_NAME, CONFIG_DIR_NAME, detectInstallChange, detectInstallMethod, getAgentDir, getConfiguredSelfUpdateArgv, getPackageDir, getSelfUpdateCommand, getSelfUpdateUnavailableInstruction, makeConfiguredSelfUpdateCommand, PACKAGE_NAME, VERSION, } from "./config.js";
 import { ModelRuntime } from "./core/model-runtime.js";
-import { DefaultPackageManager } from "./core/package-manager.js";
+import { DefaultPackageManager, isOfflineModeEnabled } from "./core/package-manager.js";
 import { resolveProjectTrusted } from "./core/project-trust.js";
-import { DefaultResourceLoader, isBuiltinExtension } from "./core/resource-loader.js";
+import { DefaultResourceLoader, formatPackageInstallWarning, isBuiltinExtension } from "./core/resource-loader.js";
 import { SettingsManager } from "./core/settings-manager.js";
 import { hasTrustRequiringProjectResources, ProjectTrustStore } from "./core/trust-manager.js";
 import { spawnProcess, spawnProcessSync, waitForChildProcess } from "./utils/child-process.js";
@@ -32,14 +33,23 @@ function getActiveManagedInstallRoot() {
     if (getCwdRelativePath(canonicalizePath(getPackageDir()), releasesDir) === undefined)
         return undefined;
     const markerPath = join(managedRoot, MANAGED_INSTALL_MARKER);
+    let marker;
     try {
-        const marker = JSON.parse(stripBom(readFileSync(markerPath, "utf8")));
+        marker = JSON.parse(stripBom(readFileSync(markerPath, "utf8")));
         if (marker.kind !== "pi-managed-install" || marker.schemaVersion !== 1 || marker.layout !== "releases-v1") {
             throw new Error();
         }
     }
     catch {
         throw new Error(`Managed install marker is missing or invalid: ${markerPath}`);
+    }
+    // install.ps1 records a Windows entrypoint (C:\...\pi.cmd). WSL can run that install
+    // through its sh launcher on Linux Node, where an update would rebuild it with Linux npm.
+    const entrypointPath = marker.entrypoint?.path;
+    if (process.platform !== "win32" &&
+        typeof entrypointPath === "string" &&
+        /^(?:[A-Za-z]:\\|\\\\)/.test(entrypointPath)) {
+        throw new Error(`This is the Windows installation of ${APP_NAME}, run from WSL. Running the Windows installation from WSL is unsupported, so it cannot update itself here. Update it from Windows, or install ${APP_NAME} in WSL.`);
     }
     return managedRoot;
 }
@@ -67,11 +77,24 @@ async function runManagedNpmCi(stageDir) {
     if (code !== 0)
         throw new Error(`npm ${args.join(" ")} exited with code ${code ?? "unknown"}`);
 }
+/**
+ * Environment for the managed release smoke test, with the Node.js running this update
+ * first on PATH. On Windows the managed launcher runs Pi on the installer's standalone
+ * Node without changing PATH, so the release's `node_modules/.bin` shim may otherwise
+ * run an older system Node that cannot load the new release.
+ */
+function getManagedReleaseVerifyEnv() {
+    const nodeDir = dirname(process.execPath);
+    const pathKey = Object.keys(process.env).find((key) => key.toLowerCase() === "path") ?? "PATH";
+    const currentPath = process.env[pathKey] ?? "";
+    return { ...process.env, [pathKey]: [nodeDir, currentPath].filter(Boolean).join(delimiter) };
+}
 function verifyManagedRelease(releaseDir, expectedVersion) {
     const binPath = join(releaseDir, "node_modules", ".bin", process.platform === "win32" ? `${APP_NAME}.cmd` : APP_NAME);
     const result = spawnProcessSync(binPath, ["--version"], {
         encoding: "utf8",
         stdio: ["ignore", "pipe", "pipe"],
+        env: getManagedReleaseVerifyEnv(),
     });
     if (result.error || result.status !== 0) {
         const reason = result.error?.message || result.stderr.trim() || `exit code ${result.status ?? "unknown"}`;
@@ -552,9 +575,18 @@ async function refreshModelCatalogs(agentDir) {
         if (result.aborted) {
             throw new Error("Model catalog refresh timed out.");
         }
-        if (result.errors.size > 0) {
-            const details = Array.from(result.errors, ([provider, error]) => `${provider}: ${error.message}`).join("; ");
-            throw new Error(`Could not refresh model catalogs: ${details}`);
+        const failures = [];
+        for (const [provider, error] of result.errors) {
+            // A stale login only affects that provider's catalog; the others are still worth refreshing.
+            if (error instanceof ModelsError && error.code === "oauth") {
+                console.warn(chalk.yellow(`Warning: skipped model catalog for ${provider}: ${error.message}\nLog in again with \`${APP_NAME} auth login ${provider}\` to refresh it.`));
+            }
+            else {
+                failures.push(`${provider}: ${error.message}`);
+            }
+        }
+        if (failures.length > 0) {
+            throw new Error(`Could not refresh model catalogs: ${failures.join("; ")}`);
         }
     }
     finally {
@@ -565,6 +597,7 @@ async function refreshModelCatalogs(agentDir) {
 function printSelfUpdateUnavailable(npmCommand, updatePackageTarget = PACKAGE_NAME) {
     console.error(`error: ${APP_NAME} cannot self-update this installation.`);
     console.error(getSelfUpdateUnavailableInstruction(PACKAGE_NAME, npmCommand, updatePackageTarget));
+    console.error(`To make \`${APP_NAME} update\` run your own update command, set PI_SELF_UPDATE_COMMAND or the selfUpdateCommand setting.`);
     const entrypoint = process.argv[1];
     if (entrypoint) {
         console.error("");
@@ -647,6 +680,42 @@ async function runSelfUpdate(command) {
             });
         });
     }
+}
+/** Run the user-configured self-update command, then report the version installed on disk. */
+async function runConfiguredSelfUpdate(argv, plan) {
+    const command = makeConfiguredSelfUpdateCommand(argv, plan);
+    if (plan.note) {
+        printSelfUpdateNote(plan.note);
+    }
+    try {
+        await runSelfUpdate(command);
+    }
+    catch (error) {
+        const message = error instanceof Error ? error.message : "Unknown self-update command error";
+        console.error(chalk.red(`Error: ${message}`));
+        process.exitCode = 1;
+        return;
+    }
+    // Exit code 0 does not prove an update. Wrappers such as mise or Nix install each version into a
+    // new directory and leave this installation untouched, so fall back to the pi on PATH.
+    const change = detectInstallChange();
+    const installedVersion = change?.kind === "updated" && change.version === plan.version ? change.version : readVersionOnPath();
+    if (installedVersion === plan.version) {
+        console.log(chalk.green(`Updated ${APP_NAME} from ${VERSION} to ${plan.version}`));
+        return;
+    }
+    console.log(chalk.yellow(`Ran ${command.display}, but \`${APP_NAME} --version\` reports ${installedVersion ?? "no version"}, not ${plan.version}.`));
+}
+/** Version printed by `pi --version` as resolved from PATH, the pi the user runs next. */
+function readVersionOnPath() {
+    // PI_PACKAGE_DIR points at this installation and would make the new pi report the old version.
+    const { PI_PACKAGE_DIR: _, ...env } = process.env;
+    const result = spawnProcessSync(APP_NAME, ["--version"], {
+        encoding: "utf-8",
+        stdio: ["ignore", "pipe", "pipe"],
+        env,
+    });
+    return result.status === 0 ? result.stdout.trim() || undefined : undefined;
 }
 function prepareWindowsNpmSelfUpdate() {
     if (process.platform !== "win32") {
@@ -764,6 +833,10 @@ export async function handleConfigCommand(args, runtimeOptions = {}) {
     const projectResolvedPaths = settingsManager.isProjectTrusted()
         ? await new DefaultPackageManager({ cwd, agentDir, settingsManager, builtinExtensions }).resolve()
         : globalResolvedPaths;
+    const installWarnings = new Set([...(globalResolvedPaths.installFailures ?? []), ...(projectResolvedPaths.installFailures ?? [])].map(formatPackageInstallWarning));
+    for (const warning of installWarnings) {
+        console.error(chalk.yellow(`Warning: ${warning}`));
+    }
     await selectConfig({
         resolvedPaths: { global: globalResolvedPaths, project: projectResolvedPaths },
         settingsManager,
@@ -844,9 +917,20 @@ export async function handlePackageCommand(args, runtimeOptions = {}) {
     reportSettingsErrors(settingsManager, "package command");
     const selfUpdateNpmCommand = settingsManager.getGlobalSettings().npmCommand;
     const packageManager = new DefaultPackageManager({ cwd, agentDir, settingsManager });
+    // Update result events describe a changed package, e.g. "npm:foo 1.2.0 -> 1.3.0".
+    const updatedPackages = [];
+    // Progress messages are warnings, e.g. npm reinstalled the old version from stale registry metadata.
+    let warningCount = 0;
     packageManager.setProgressCallback((event) => {
-        if (event.type === "start") {
+        if (event.type === "result" && event.action === "update" && event.message) {
+            updatedPackages.push(event.message);
+        }
+        else if (event.type === "start") {
             process.stdout.write(chalk.dim(`${event.message}\n`));
+        }
+        else if (event.type === "progress" && event.message) {
+            warningCount++;
+            process.stdout.write(chalk.yellow(`${event.message}\n`));
         }
     });
     try {
@@ -904,15 +988,30 @@ export async function handlePackageCommand(args, runtimeOptions = {}) {
                 if (updateTargetIncludesExtensions(target)) {
                     const updateSource = target.type === "extensions" ? target.source : undefined;
                     await packageManager.update(updateSource);
-                    if (updateSource) {
-                        console.log(chalk.green(`Updated ${updateSource}`));
+                    // Only claim "up to date" when the update actually checked and nothing warned.
+                    if (isOfflineModeEnabled()) {
+                        console.log(chalk.yellow("Skipped package updates (offline mode)"));
+                    }
+                    else if (updatedPackages.length === 0 && warningCount > 0) {
+                        console.log(chalk.yellow(updateSource
+                            ? `${updateSource} was not updated, see the warnings above`
+                            : "No packages were updated, see the warnings above"));
+                    }
+                    else if (updatedPackages.length === 0) {
+                        console.log(chalk.green(updateSource ? `${updateSource} is already up to date` : "Packages are already up to date"));
                     }
                     else {
-                        console.log(chalk.green("Updated packages"));
+                        const count = updatedPackages.length;
+                        console.log(chalk.green(`Updated ${count} package${count === 1 ? "" : "s"}:`));
+                        for (const message of updatedPackages) {
+                            console.log(`  ${message}`);
+                        }
                     }
                 }
                 if (updateTargetIncludesSelf(target)) {
-                    const managedInstallRoot = getActiveManagedInstallRoot();
+                    const configuredSelfUpdateArgv = getConfiguredSelfUpdateArgv(settingsManager.getGlobalSettings().selfUpdateCommand);
+                    // A configured command is explicit user intent, so it replaces the managed install path too.
+                    const managedInstallRoot = configuredSelfUpdateArgv ? undefined : getActiveManagedInstallRoot();
                     if (managedInstallRoot && options.force) {
                         console.error(chalk.red(`Managed ${APP_NAME} installations do not support --force; rerun the installer to repair this installation.`));
                         process.exitCode = 1;
@@ -920,6 +1019,10 @@ export async function handlePackageCommand(args, runtimeOptions = {}) {
                     }
                     const selfUpdatePlan = await getSelfUpdatePlan(options.force);
                     if (!selfUpdatePlan.shouldRun) {
+                        return true;
+                    }
+                    if (configuredSelfUpdateArgv) {
+                        await runConfiguredSelfUpdate(configuredSelfUpdateArgv, selfUpdatePlan);
                         return true;
                     }
                     if (managedInstallRoot) {

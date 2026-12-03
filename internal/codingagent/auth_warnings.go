@@ -1,6 +1,8 @@
 // 中文导读：认证警告。
 package codingagent
 
+// Ports packages/coding-agent/src/modes/interactive/interactive-mode.ts (maybeWarnAboutAnthropicSubscriptionAuth).
+
 import (
 	"context"
 	"strings"

@@ -31,7 +31,7 @@ func suiteCompactionSeed(t *testing.T, s *Session) {
 func suiteCompactions(t *testing.T, s *Session) []icodingagent.CompactionEntry {
 	t.Helper()
 	var result []icodingagent.CompactionEntry
-	for _, entry := range s.inner.GetEntries() {
+	for _, entry := range s.inner.Load().GetEntries() {
 		if entry.Base().Type == "compaction" {
 			var value icodingagent.CompactionEntry
 			if err := json.Unmarshal(entry.Raw(), &value); err != nil {
@@ -173,7 +173,7 @@ func TestAgentSessionCompactionSuiteUpstream(t *testing.T) {
 		t.Setenv("FAUX_API_KEY", "")
 		h := newRecoveryHarness(t, harnessOptions{withConfiguredAuth: new(false)})
 		suiteCompactionSeed(t, h.session)
-		model, err := BuildModel("faux/faux-1", h.session.services)
+		model, err := fauxFallbackModel(h.session.services)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -211,9 +211,11 @@ func TestAgentSessionCompactionSuiteUpstream(t *testing.T) {
 		}}}}
 		installCompactionModel(h.session, provider, 200000, 8192)
 		suiteCompactionSeed(t, h.session)
-		// Two resolutions: _getSummarizationRequestAuth, then the Agent's stream function (modelRuntime.streamSimple) for the request itself.
+		h.session.runtimeStream = true // createAgentSessionOver sets this on the session it builds, as sdk.ts marks its stream function.
+		// Pi's scenario runs this on createAgentSession's session (createSdkHarness): its stream marks itself with markRuntimeStreamFunction, so
+		// _getSummarizationRequestAuth skips pre-resolution (Pi 6fed3cfb, #11520) and the request resolves once, in modelRuntime.streamSimple.
 		result, err := h.session.Compact(t.Context(), "")
-		if err != nil || !strings.Contains(result.Summary, "summary with bearer auth") || provider.calls != 1 || resolved != 2 {
+		if err != nil || !strings.Contains(result.Summary, "summary with bearer auth") || provider.calls != 1 || resolved != 1 {
 			t.Fatalf("result=%+v error=%v calls=%d auth=%d", result, err, provider.calls, resolved)
 		}
 		fmt.Printf("COMPACTION_BOUNDARY bearer requests=%d resolved=%d\n", provider.calls, resolved)
@@ -323,7 +325,7 @@ func TestManualCompactionResolvesAuthOnlyWhenPiSummarizesItself(t *testing.T) {
 	t.Run("an empty session reports there is nothing to compact instead of missing auth", func(t *testing.T) {
 		t.Setenv("FAUX_API_KEY", "")
 		h := newRecoveryHarness(t, harnessOptions{withConfiguredAuth: new(false)})
-		model, err := BuildModel("faux/faux-1", h.session.services)
+		model, err := fauxFallbackModel(h.session.services)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -337,7 +339,7 @@ func TestManualCompactionResolvesAuthOnlyWhenPiSummarizesItself(t *testing.T) {
 	t.Run("an extension-supplied summary needs no auth", func(t *testing.T) {
 		t.Setenv("FAUX_API_KEY", "")
 		h := newRecoveryHarness(t, harnessOptions{withConfiguredAuth: new(false), extension: summaryFromPreparation("extension summary")})
-		model, err := BuildModel("faux/faux-1", h.session.services)
+		model, err := fauxFallbackModel(h.session.services)
 		if err != nil {
 			t.Fatal(err)
 		}

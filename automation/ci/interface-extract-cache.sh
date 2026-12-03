@@ -61,9 +61,21 @@ EXTRACT_INVOCATION="LC_ALL=C; extract.mjs --max-old-space-size=3072 source+publi
 hash_tree() {
   # Deterministic content hash of a directory: relative path + file content,
   # sorted by path, following symlinks (the upstream mirror and the published
-  # package are both reached through symlinks from a worktree).
-  local root=$1
-  ( cd "$root" && find -L . -type f -print0 | sort -z | xargs -0 shasum -a 256 ) | shasum -a 256 | awk '{print $1}'
+  # package are both reached through symlinks from a worktree). The walk is
+  # checked: a symlink loop (a link that points back at one of its own parents)
+  # or an unreadable entry stops the run with the walker's message, which names
+  # the link, instead of hashing a partial tree.
+  local root=$1 list err
+  list=$(mktemp "$PIG_TMP/pig-hash-list.XXXXXXXX")
+  err=$(mktemp "$PIG_TMP/pig-hash-err.XXXXXXXX")
+  if ! ( cd "$root" && find -L . -type f -print0 ) >"$list" 2>"$err"; then
+    echo "interface-extract-cache: cannot walk $root (a symlink loop, e.g. an \`ln -s\` run twice into a linked directory, or an unreadable entry):" >&2
+    cat "$err" >&2
+    rm -f "$list" "$err"
+    return 1
+  fi
+  ( cd "$root" && sort -z <"$list" | xargs -0 shasum -a 256 ) | shasum -a 256 | awk '{print $1}'
+  rm -f "$list" "$err"
 }
 
 hash_file() {
@@ -104,9 +116,11 @@ if [ -f "$EXTRACTOR_DIR/package-lock.json" ]; then
 fi
 SOURCE_HASH=$(hash_tree "$SOURCE_ROOT")
 PUBLISHED_HASH=$(hash_tree "$PUBLISHED_ROOT")
+# The extractor reads the tracked package list at run time (inventory.mjs PACKAGE_LIST); a package added to it changes the output.
+PACKAGES_HASH=$(hash_file "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)/test/parity/upstreampackages/packages.json")
 
-KEY=$(printf 'node=%s\nupstream-version=%s\ninvocation=%s\nextractor-src=%s\npackage-lock=%s\nsource=%s\npublished=%s\n' \
-  "$NODE_VERSION" "$UPSTREAM_VERSION" "$EXTRACT_INVOCATION" "$EXTRACTOR_SRC_HASH" "$LOCK_HASH" "$SOURCE_HASH" "$PUBLISHED_HASH" \
+KEY=$(printf 'node=%s\nupstream-version=%s\ninvocation=%s\nextractor-src=%s\npackage-lock=%s\nsource=%s\npublished=%s\npackages=%s\n' \
+  "$NODE_VERSION" "$UPSTREAM_VERSION" "$EXTRACT_INVOCATION" "$EXTRACTOR_SRC_HASH" "$LOCK_HASH" "$SOURCE_HASH" "$PUBLISHED_HASH" "$PACKAGES_HASH" \
   | shasum -a 256 | awk '{print $1}')
 
 CACHE_ENTRY="$CACHE_ROOT/$KEY"

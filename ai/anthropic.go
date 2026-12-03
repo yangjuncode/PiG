@@ -1,7 +1,7 @@
 // 中文导读：Anthropic provider：providers/anthropic.ts 的移植，注册 anthropic-messages 流与模型目录。
 package ai
 
-// Mirrors upstream .upstream/current/packages/ai/src/providers/anthropic.ts.
+// Ports packages/ai/src/api/anthropic-messages.ts (stream, buildParams, convertMessages, convertTools, mapStopReason and the strict-tool fallback).
 
 import (
 	"bytes"
@@ -20,8 +20,10 @@ import (
 	"unicode/utf16"
 
 	"github.com/MichaelKinsy/PiG/internal/jsjson"
+	"github.com/MichaelKinsy/PiG/internal/jsstring"
 
 	"github.com/MichaelKinsy/PiG/internal/jsonstringify"
+	"github.com/MichaelKinsy/PiG/internal/jsonwire"
 	"github.com/MichaelKinsy/PiG/internal/orderedjson"
 )
 
@@ -108,19 +110,26 @@ type anthRequest struct {
 	Stream    bool          `json:"stream"`
 	// Betas is visible to OnPayload as upstream params.betas. The wire body
 	// omits it and sends it as the anthropic-beta header instead.
-	Betas      []string          `json:"betas,omitempty" requestsplice:"read"`
-	System     []anthSystemBlock `json:"system,omitempty"`
-	Tools      []anthTool        `json:"tools,omitempty"`
-	ToolChoice any               `json:"tool_choice,omitempty"`
-	Metadata   *anthMetadata     `json:"metadata,omitempty"`
-	Thinking   *anthThinking     `json:"thinking,omitempty"`
+	//portlint:allow emptydrop buildParams adds betas only when there is a beta feature (anthropic-messages.ts:1487): Pi sends no empty array
+	Betas []string `json:"betas,omitempty" requestsplice:"read"`
+	// The members below follow in the order buildParams assigns them to the literal of the members above (anthropic-messages.ts:1487-1597):
+	// JSON.stringify writes an object's members in the order they were created.
+	//portlint:allow emptydrop buildParams sets system only to a non-empty array, the OAuth identity block or a non-empty prompt (anthropic-messages.ts:1491-1508)
+	System []anthSystemBlock `json:"system,omitempty"`
+	// Temperature is incompatible with extended thinking.
+	Temperature *float64 `json:"temperature,omitempty"`
+	//portlint:allow emptydrop buildParams sets tools to the definitions and the placeholder, or only when there is a tool (anthropic-messages.ts:1533-1537)
+	Tools    []anthTool    `json:"tools,omitempty"`
+	Thinking *anthThinking `json:"thinking,omitempty"`
 	// OutputConfig controls output quality knobs like thinking effort.
 	// Used with adaptive thinking (Opus 4.6+, Sonnet 4.6) to set effort level.
 	// Mirrors upstream anthropic.ts output_config.
 	OutputConfig *anthOutputConfig `json:"output_config,omitempty"`
-	// Temperature is incompatible with extended thinking.
-	Temperature *float64       `json:"temperature,omitempty"`
-	Fallbacks   []anthFallback `json:"fallbacks,omitempty"`
+	Metadata     *anthMetadata     `json:"metadata,omitempty"`
+	// ToolChoice is { type } for a named choice, or the caller's object as the caller wrote it.
+	ToolChoice any `json:"tool_choice,omitempty"`
+	//portlint:allow emptydrop buildParams sets fallbacks only when the model allows a fallback model (anthropic-messages.ts:1593-1594)
+	Fallbacks []anthFallback `json:"fallbacks,omitempty"`
 }
 
 type anthFallback struct {
@@ -152,6 +161,13 @@ type anthMessage struct {
 	OutputConfig *anthOutputConfig `json:"output_config,omitempty"`
 }
 
+// anthImageSource is the source of an image block, with its members in the order convertImageBlock writes them (anthropic-messages.ts:150-154).
+type anthImageSource struct {
+	Type      string `json:"type"` // "base64"
+	MediaType string `json:"media_type"`
+	Data      string `json:"data"`
+}
+
 // anthContentBlock is the union type for Anthropic content blocks.
 // Fields are selectively present depending on Type.
 type anthContentBlock struct {
@@ -166,8 +182,8 @@ type anthContentBlock struct {
 	ToolUseID string `json:"tool_use_id,omitempty"`
 	Content   any    `json:"content,omitempty"` // string | []block for tool_result
 	IsError   *bool  `json:"is_error,omitempty"`
-	// image (base64 source: {type, media_type, data})
-	Source any `json:"source,omitempty"`
+	// image
+	Source *anthImageSource `json:"source,omitempty"`
 	// thinking
 	Thinking  string `json:"thinking,omitempty"`
 	Signature string `json:"signature,omitempty"`
@@ -186,17 +202,21 @@ func (anthRequest) encodesRequestStrings() {}
 
 // Text and thinking blocks retain their required string fields, including explicit empty values.
 func (block anthContentBlock) MarshalJSON() ([]byte, error) {
-	return json.Marshal(block.wire())
+	// A block can name a tool, and a name can hold a lone UTF-16 surrogate that Pi does not sanitize (anthropic-messages.ts convertMessages
+	// sanitizes text and thinking only): the block is written as JSON.stringify writes it.
+	return jsstring.MarshalKeepingSurrogates(block.wire())
 }
 
 // wire is the value MarshalJSON writes.
 func (block anthContentBlock) wire() any {
 	type payload anthContentBlock
 	if block.Type == "text" {
+		// A text block is the literal { type, text }, and the conversation's cache breakpoint is assigned to the built block, so cache_control follows text (anthropic-messages.ts:1811, :1815-1819).
 		return struct {
-			payload
-			Text string `json:"text"`
-		}{payload: payload(block), Text: block.Text}
+			Type         string            `json:"type"`
+			Text         string            `json:"text"`
+			CacheControl *anthCacheControl `json:"cache_control,omitempty"`
+		}{block.Type, block.Text, block.CacheControl}
 	}
 	if block.Type != "thinking" {
 		return payload(block)
@@ -240,7 +260,8 @@ func (t anthTool) MarshalJSON() ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return json.Marshal(wire)
+	// The name and the description are written as JSON.stringify writes them: a lone UTF-16 surrogate as its escape (anthropic-messages.ts:1925-1936).
+	return jsstring.MarshalKeepingSurrogates(wire)
 }
 
 // anthToolWire is the value anthTool's MarshalJSON writes.
@@ -264,6 +285,9 @@ func (t anthTool) wire() (anthToolWire, error) {
 
 // anthLegacyInputSchemaOrder is the member order of the literal { type, properties, required } (anthropic-messages.ts:1589-1593, :207).
 var anthLegacyInputSchemaOrder = []string{"type", "properties", "required"}
+
+// anthLegacyOptionalRootKeys are the root members the legacy literal appends after required, in order, when present: additionalProperties, $schema, $defs and definitions (anthropic-messages.ts convertTools).
+var anthLegacyOptionalRootKeys = []string{"additionalProperties", "$schema", "$defs", "definitions"}
 
 // deferredToolPlaceholder mirrors upstream DEFERRED_TOOL_PLACEHOLDER: a stable
 // deferred tool declared whenever native tool changes are in use. Anthropic adds
@@ -304,14 +328,14 @@ type anthEventMessageStart struct {
 type anthEventContentBlockStart struct {
 	Index        int `json:"index"`
 	ContentBlock struct {
-		Type      string `json:"type"` // "text" | "thinking" | "redacted_thinking" | "tool_use"
-		ID        string `json:"id,omitempty"`
-		Name      string `json:"name,omitempty"`
-		Text      string `json:"text,omitempty"`
-		Thinking  string `json:"thinking,omitempty"`
-		Signature string `json:"signature,omitempty"`
-		Input     any    `json:"input,omitempty"`
-		Data      string `json:"data,omitempty"` // redacted_thinking
+		Type      string         `json:"type"` // "text" | "thinking" | "redacted_thinking" | "tool_use"
+		ID        string         `json:"id,omitempty"`
+		Name      string         `json:"name,omitempty"`
+		Text      string         `json:"text,omitempty"`
+		Thinking  string         `json:"thinking,omitempty"`
+		Signature string         `json:"signature,omitempty"`
+		Input     anthStartInput `json:"input"`
+		Data      string         `json:"data,omitempty"` // redacted_thinking
 	} `json:"content_block"`
 }
 
@@ -322,13 +346,16 @@ type anthBlockIndex struct {
 }
 
 func (index *anthBlockIndex) UnmarshalJSON(raw []byte) error {
+	//portlint:allow numbers `b.index === event.index` (anthropic-messages.ts content_block_delta): a content block index is a small integer; Atoi reads the plain spelling and the fallback below reads 1e0 and 1.0 as JS numbers, and a string, null, or fractional index matches no block
 	value, err := strconv.Atoi(string(raw))
 	if err != nil {
 		// A spelling such as 1e0 is the number 1 in JS; a non-integer or a non-number matches no block.
+		//portlint:allow numbers raw is valid JSON: ParseFloat reads a number token as JSON.parse does and rejects strings, null, booleans, objects and arrays, none of which equals a block's numeric index
 		number, floatErr := strconv.ParseFloat(string(raw), 64)
 		if floatErr != nil || number != math.Trunc(number) || math.Abs(number) > 1<<53 {
 			return nil
 		}
+		//portlint:allow numbers number is finite, integral and within 2^53 by the check above
 		value = int(number)
 	}
 	*index = anthBlockIndex{value: value, present: true}
@@ -344,6 +371,9 @@ type anthEventContentBlockDelta struct {
 		Thinking    string `json:"thinking,omitempty"`
 		PartialJSON string `json:"partial_json,omitempty"`
 		Signature   string `json:"signature,omitempty"`
+		// NoPartialJSON is "null" or "undefined" for an input_json_delta whose partial_json is null or absent: ToolCallArgumentsStream.append reads
+		// its length, which throws, where `+=` would have appended the word.
+		NoPartialJSON string `json:"-"`
 	} `json:"delta"`
 }
 
@@ -413,10 +443,8 @@ func normalizeAnthropicToolCallID(id string) string {
 // anthImageBlock is convertImageBlock: a base64 image block.
 func anthImageBlock(image ImageContent) anthContentBlock {
 	return anthContentBlock{
-		Type: "image",
-		Source: map[string]any{
-			"type": "base64", "media_type": image.MimeType, "data": image.Data,
-		},
+		Type:   "image",
+		Source: &anthImageSource{Type: "base64", MediaType: image.MimeType, Data: image.Data},
 	}
 }
 
@@ -575,9 +603,7 @@ func anthConvertMessagesDetailed(messages []Message, isOAuthToken, allowEmptySig
 							blocks = append(blocks, anthContentBlock{Type: "text", Text: text})
 						}
 					case ImageContent:
-						blocks = append(blocks, anthContentBlock{Type: "image", Source: map[string]any{
-							"type": "base64", "media_type": content.MimeType, "data": content.Data,
-						}})
+						blocks = append(blocks, anthImageBlock(content))
 					}
 				}
 				if len(blocks) > 0 {
@@ -796,17 +822,10 @@ var anthropicStrictUnsupportedKeywords = []string{
 // anthropicStrictStringFormats are the string formats strict mode accepts (ANTHROPIC_STRICT_STRING_FORMATS).
 var anthropicStrictStringFormats = []string{"date-time", "time", "date", "duration", "email", "hostname", "uri", "ipv4", "ipv6", "uuid"}
 
-// anthropicStrictToolLimitMessages are the texts of Anthropic's 400s for a strict tool set over its limits: grammar size, tool count and union parameters.
+// anthropicStrictToolLimitsExceeded reports whether a rejected request is the APIError Pi downgrades: status 400, error type
+// invalid_request_error, and an SDK message that carries one of the strict tool limit texts (isStrictToolLimitErrorMessage). It returns that message.
 //
 // upstream: packages/ai/src/api/anthropic-messages.ts:stream (the strict tool fallback's error test, :664-677)
-var anthropicStrictToolLimitMessages = []string{
-	"The compiled grammar is too large",
-	"Too many strict tools (",
-	"Schemas contains too many parameters with union types (",
-}
-
-// anthropicStrictToolLimitsExceeded reports whether a rejected request is the APIError Pi downgrades: status 400, error type
-// invalid_request_error, and an SDK message that contains one of the strict tool limit texts. It returns that message.
 func anthropicStrictToolLimitsExceeded(status int, body []byte) (string, bool) {
 	if status != http.StatusBadRequest {
 		return "", false
@@ -816,20 +835,14 @@ func anthropicStrictToolLimitsExceeded(status int, body []byte) (string, bool) {
 		return "", false
 	}
 	message := anthHTTPErrorMessage(status, body)
-	for _, limit := range anthropicStrictToolLimitMessages {
-		if strings.Contains(message, limit) {
-			return message, true
-		}
-	}
-	return "", false
+	return message, isStrictToolLimitErrorMessage(message)
 }
 
 // anthropicMarksPreferredStrict reports whether a converted tool is strict because its constrainedSampling prefers strict: the
 // definitions that make hasPreferredStrictTools true (anthropic-messages.ts:1184-1191).
 func anthropicMarksPreferredStrict(tools []ToolSchema, definitions []anthTool) bool {
 	for i, definition := range definitions {
-		config := tools[i].ConstrainedSampling
-		if definition.Strict != nil && *definition.Strict && config != nil && config.Type == ConstrainedSamplingJSONSchema && config.Strict == ConstrainedSamplingStrictPrefer {
+		if definition.Strict != nil && *definition.Strict && prefersJSONSchemaStrictSampling(tools[i]) {
 			return true
 		}
 	}
@@ -860,7 +873,7 @@ func anthConvertTools(tools []ToolSchema, isOAuthToken, supportsEagerToolInputSt
 	out := make([]anthTool, len(tools))
 	for i, tool := range tools {
 		var strict *bool
-		if config := tool.ConstrainedSampling; !disablePreferredStrictTools || config == nil || config.Type != ConstrainedSamplingJSONSchema || config.Strict != ConstrainedSamplingStrictPrefer {
+		if !disablePreferredStrictTools || !prefersJSONSchemaStrictSampling(tool) {
 			var err error
 			if strict, err = resolveJSONSchemaStrictSampling(tool, supportsStrictTools, anthropicStrictUnsupportedKeyword); err != nil {
 				return nil, err
@@ -893,9 +906,33 @@ func anthConvertTools(tools []ToolSchema, isOAuthToken, supportsEagerToolInputSt
 	return out, nil
 }
 
+// anthKeepsLegacySchemaOrder reports whether the object at path survives into the legacy input_schema: properties, additionalProperties and the root definitions.
+func anthKeepsLegacySchemaOrder(path string) bool {
+	if anthIsOrIsUnder(path, "properties") {
+		return true
+	}
+	for _, key := range anthLegacyOptionalRootKeys {
+		if anthIsOrIsUnder(path, key) {
+			return true
+		}
+	}
+	return false
+}
+
+// anthIsOrIsUnder reports whether path is the root member key or a path below it.
+func anthIsOrIsUnder(path, key string) bool {
+	rest, ok := strings.CutPrefix(path, "/")
+	if !ok {
+		return false
+	}
+	rest, ok = strings.CutPrefix(rest, key)
+	return ok && (rest == "" || rest[0] == '/')
+}
+
 // anthInputSchema builds a tool's input_schema and its member order as convertTools does (anthropic-messages.ts:1588-1600): the legacy
-// literal { type: "object", properties: schema.properties ?? {}, required: schema.required ?? [] }, which a strict schema follows
-// in a spread, so the literal's members overwrite the parameters' in place and append the ones the parameters lack.
+// literal { type: "object", properties: schema.properties ?? {}, required: schema.required ?? [], ...$defs, ...definitions }, where
+// $defs and definitions are present only when the parameters have them. A strict schema follows the literal in a spread, so the
+// literal's members overwrite the parameters' in place and append the ones the parameters lack.
 func anthInputSchema(parameters map[string]any, parameterOrder schemaObjectOrder, strict bool) (map[string]any, schemaObjectOrder) {
 	properties, required := parameters["properties"], parameters["required"]
 	if properties == nil {
@@ -916,12 +953,22 @@ func anthInputSchema(parameters map[string]any, parameterOrder schemaObjectOrder
 		}
 		order[""] = root
 	} else {
-		schema = make(map[string]any, len(anthLegacyInputSchemaOrder))
-		order[""] = anthLegacyInputSchemaOrder
+		// Shared definitions stay so property $refs resolve, and additionalProperties stays so the model knows whether extra arguments are allowed.
+		// Other root keywords stay out because Anthropic rejects root
+		// anyOf/oneOf/allOf with a 400 (Pi 4a6a58eb5, #9557; aa47cedce, #12100). A key the schema lacks is omitted, not written as null.
+		schema = make(map[string]any, len(anthLegacyInputSchemaOrder)+len(anthLegacyOptionalRootKeys))
+		root := slices.Clone(anthLegacyInputSchemaOrder)
+		for _, key := range anthLegacyOptionalRootKeys {
+			if definitions, ok := parameters[key]; ok {
+				schema[key] = definitions
+				root = append(root, key)
+			}
+		}
+		order[""] = root
 	}
 	schema["type"], schema["properties"], schema["required"] = "object", properties, required
 	for path, members := range parameterOrder {
-		if path == "" || !strict && path != "/properties" && !strings.HasPrefix(path, "/properties/") {
+		if path == "" || !strict && !anthKeepsLegacySchemaOrder(path) {
 			continue
 		}
 		order[path] = members
@@ -1069,6 +1116,8 @@ type anthropicParams struct {
 	cacheControl        *anthCacheControl
 	allowEmptySignature bool
 	nativeToolChanges   bool
+	// threadSession is the session whose requests use message threads; empty when threads don't apply.
+	threadSession string
 	// toolDefinitions converts tools for native tool_addition blocks; nil
 	// unless nativeToolChanges.
 	toolDefinitions anthToolDefinitions
@@ -1123,6 +1172,7 @@ func (p *anthropicProvider) Stream(ctx context.Context, transcript TranscriptCon
 	model := p.resolveModel()
 	// upstream: packages/ai/src/api/anthropic-messages.ts:stream
 	builder := newObservedProviderBuilder(ctx, outputAPI(p.cfg.ModelMetadata, APIAnthropicMessages), p.cfg.ProviderID, p.cfg.Model)
+	builder.causeDetail = true
 	builder.modelCost = opts.ModelCost
 	builder.setProviderEventObserver(opts, model)
 	// buildParams records the effort of the final effort marker on the reply once it has built the request (anthropic-messages.ts:647), so a failure
@@ -1139,6 +1189,7 @@ func (p *anthropicProvider) Stream(ctx context.Context, transcript TranscriptCon
 	}
 	requestContext, abort := context.WithCancel(ctx)
 	builder.abort = abort
+	//portlint:allow asyncorder Pi's stream() starts a detached async IIFE and returns the stream (anthropic-messages.ts:820, :1178); the stream owns this goroutine, which sends the request and runs the body pipeline as a turn of the stream's continuation executor (responseTurn in streamResponse), the ordering point with the consumer; TestAnthropicMicrotaskTrace holds each delivery's macrotask and microtask position to Pi's
 	go builder.runResponse(func() error { return p.streamResponse(ctx, requestContext, request, opts, model, builder) })
 	return builder.stream, nil
 }
@@ -1160,6 +1211,8 @@ type anthropicOutgoing struct {
 	body   *requestBody
 	betas  *string
 	params anthropicParamHeaders
+	// thread is the message-threads request this request is, nil when it is sent without a thread.
+	thread *anthThreadRequest
 }
 
 func (p *anthropicProvider) prepareStream(ctx context.Context, transcript TranscriptContext, opts StreamOptions, model *Model, recordLevel func(AnthropicEffort)) (*anthropicStreamRequest, error) {
@@ -1201,14 +1254,14 @@ func (p *anthropicProvider) prepareStream(ctx context.Context, transcript Transc
 		lease.release()
 		return nil, AbortReason(ctx)
 	}
-	params, err := p.buildParams(model, transcript, client.isOAuthToken, modelHeaders, optionsHeaders, opts, requestEnv, false)
+	params, err := p.buildParams(model, transcript, client.isOAuthToken, modelHeaders, optionsHeaders, opts, requestEnv, hasExceededStrictToolLimits(opts.SessionID))
 	if err != nil {
 		lease.release()
 		return nil, fmt.Errorf("anthropic: build params: %w", err)
 	}
 	recordLevel(params.providerThinkingLevel)
 	prepared := &anthropicStreamRequest{baseURL: baseURL, client: client, params: params}
-	prepared.first, err = p.prepareRequest(ctx, baseURL, client, params.request, model, opts)
+	prepared.first, err = p.prepareParams(ctx, baseURL, client, params, model, opts)
 	if err != nil {
 		lease.release()
 		return nil, err
@@ -1222,7 +1275,7 @@ func (p *anthropicProvider) prepareStream(ctx context.Context, transcript Transc
 			}
 			recordLevel(retryParams.providerThinkingLevel)
 			prepared.params = retryParams
-			return p.prepareRequest(ctx, baseURL, client, retryParams.request, model, opts)
+			return p.prepareParams(ctx, baseURL, client, retryParams, model, opts)
 		}
 	}
 	return prepared, nil
@@ -1233,14 +1286,25 @@ func (p *anthropicProvider) send(ctx, requestContext context.Context, client ant
 	httpRequest := outgoing.http.WithContext(requestContext)
 	if client.injected != nil {
 		// upstream: anthropic-messages.ts:650-658 retryProviderRequest around client.beta.messages.create(params, requestOptions).asResponse()
+		var onErrResp func(ProviderResponse) error
+		if onResp := opts.OnResponse; onResp != nil {
+			responseModel := providerEventModel(p.cfg.ModelMetadata, APIAnthropicMessages, p.cfg.ProviderID, p.cfg.Model)
+			onErrResp = func(r ProviderResponse) error { return onResp(ctx, r, responseModel) }
+		}
 		return RetryProviderRequest(requestContext, func() (*http.Response, error) {
 			return client.injected.CreateMessage(requestContext, AnthropicCreateParams{Body: outgoing.body.Bytes(), Betas: outgoing.betas, UserProfileID: outgoing.params.userProfileID, WorkspaceID: outgoing.params.workspaceID}, AnthropicRequestOptions{TimeoutMs: opts.TimeoutMs})
-		}, ProviderRetryOptions{MaxRetries: opts.MaxRetries, MaxRetryDelayMs: opts.MaxRetryDelayMs})
+		}, ProviderRetryOptions{MaxRetries: opts.MaxRetries, MaxRetryDelayMs: opts.MaxRetryDelayMs, OnErrorResponse: onErrResp})
 	}
 	if client.federation != nil {
 		if err := client.federation.authorize(requestContext, httpRequest); err != nil {
 			return nil, err
 		}
+	}
+	if onResp := opts.OnResponse; onResp != nil {
+		responseModel := providerEventModel(p.cfg.ModelMetadata, APIAnthropicMessages, p.cfg.ProviderID, p.cfg.Model)
+		httpRequest = httpRequest.WithContext(withRetryErrorResponse(httpRequest.Context(), func(r *http.Response) error {
+			return onResp(ctx, ProviderResponse{Status: r.StatusCode, Headers: headersToRecord(r.Header)}, responseModel)
+		}))
 	}
 	resp, err := p.do(ctx, httpRequest, opts)
 	if err == nil {
@@ -1252,11 +1316,15 @@ func (p *anthropicProvider) send(ctx, requestContext context.Context, client ant
 // streamResponse sends the request, handles a non-success status, and runs the body pipeline on the provider's executor turn. The request context is canceled with the caller's and when the pipeline ends.
 func (p *anthropicProvider) streamResponse(ctx, requestContext context.Context, request *anthropicStreamRequest, opts StreamOptions, model *Model, builder *assistantStreamBuilder) error {
 	defer request.client.federation.release()
-	resp, err := p.send(ctx, requestContext, request.client, request.first, opts)
+	resp, thread, err := p.sendThreaded(ctx, requestContext, request, request.first, opts, builder.partial)
 	if err != nil {
 		return err
 	}
 	if resp.StatusCode != http.StatusOK {
+		if obsErr := observeProviderResponse(ctx, opts, resp, model); obsErr != nil {
+			_ = resp.Body.Close()
+			return obsErr
+		}
 		b, _ := readWebText(resp.Body)
 		_ = resp.Body.Close()
 		// pig divergence (D37): retry once without rejected thinking signatures.
@@ -1271,26 +1339,33 @@ func (p *anthropicProvider) streamResponse(ctx, requestContext context.Context, 
 				Error:     &DiagnosticErrorInfo{Message: strictLimitMessage},
 				Details:   map[string]any{"reason": "strict_tool_limits_exceeded"},
 			})
+			markStrictToolLimitsExceeded(opts.SessionID)
 			retry, err = request.withoutStrict()
 		case resp.StatusCode == http.StatusBadRequest && isThinkingSignatureError(b):
 			request.params.request.Messages, err = request.params.convertMessages(stripThinkingSignatures(request.params.conversation), request.client.isOAuthToken)
 			if err != nil {
 				return err
 			}
-			retry, err = p.prepareRequest(ctx, request.baseURL, request.client, request.params.request, model, opts)
+			retry, err = p.prepareParams(ctx, request.baseURL, request.client, request.params, model, opts)
 		default:
+			noteFailureResponse(ctx, resp)
 			return anthHTTPError(resp.StatusCode, b)
 		}
 		if err != nil {
 			return err
 		}
-		resp, err = p.send(ctx, requestContext, request.client, retry, opts)
+		resp, thread, err = p.sendThreaded(ctx, requestContext, request, retry, opts, builder.partial)
 		if err != nil {
 			return err
 		}
 		if resp.StatusCode != http.StatusOK {
+			if obsErr := observeProviderResponse(ctx, opts, resp, model); obsErr != nil {
+				_ = resp.Body.Close()
+				return obsErr
+			}
 			b2, _ := readWebText(resp.Body)
 			_ = resp.Body.Close()
+			noteFailureResponse(ctx, resp)
 			return anthHTTPError(resp.StatusCode, b2)
 		}
 	}
@@ -1307,7 +1382,11 @@ func (p *anthropicProvider) streamResponse(ctx, requestContext context.Context, 
 			defer func() { _ = native.Close() }()
 			body = native
 		}
-		p.parseAnthropicSSE(ctx, body, builder, anthropicStreamNames{isOAuthToken: request.client.isOAuthToken, currentTools: request.params.tools})
+		p.parseAnthropicSSE(ctx, body, builder, anthropicStreamNames{isOAuthToken: request.client.isOAuthToken, currentTools: request.params.tools, replied: func(output *AssistantMessage) {
+			if thread != nil {
+				p.recordThreadReply(model, thread, request.params, request.client.isOAuthToken, output)
+			}
+		}})
 		return nil
 	})
 }
@@ -1474,6 +1553,16 @@ func anthSystemBlocks(systemPrompt string, isOAuthToken bool, cc *anthCacheContr
 	return blocks
 }
 
+// supportsMessageThreads reports whether the endpoint supports message threads. Gateways that drop unknown request fields would silently turn a
+// continue into a request without the earlier conversation, so the default is limited to Anthropic's own endpoint, whatever the provider id (anthropic-messages.ts
+// getAnthropicCompat). Widen or remove this restriction once proxies generally forward the thread field.
+func (p *anthropicProvider) supportsMessageThreads(model *Model) bool {
+	if compat := model.ProviderMeta.Compat; compat != nil && compat.SupportsMessageThreads != nil {
+		return *compat.SupportsMessageThreads
+	}
+	return strings.Contains(p.cfg.BaseURL, "api.anthropic.com")
+}
+
 // anthropicCompatFlag reads an opt-in model compat flag (default false).
 func anthropicCompatFlag(model *Model, flag func(*ModelCompat) *bool) bool {
 	if compat := model.ProviderMeta.Compat; compat != nil {
@@ -1538,6 +1627,9 @@ func (p *anthropicProvider) buildParams(model *Model, transcript TranscriptConte
 			len(initialTools) > 0,
 	}
 	params.disablePreferredStrictTools, params.preferredStrict = disablePreferredStrictTools, new(bool)
+	if opts.SessionID != "" && resolveAnthropicCacheRetention(opts.CacheRetention, env) != CacheRetentionNone && p.supportsMessageThreads(model) {
+		params.threadSession = opts.SessionID
+	}
 	params.activeEffort = anthropicProviderEffort(model, opts)
 	maxTokens := opts.MaxTokens
 	if maxTokens <= 0 {
@@ -1582,6 +1674,7 @@ func (p *anthropicProvider) buildParams(model *Model, transcript TranscriptConte
 		hasFallbacks:                    len(allowedFallbackModels) > 0,
 		supportsMidConvoEffort:          params.activeEffort != "",
 		nativeToolChanges:               params.nativeToolChanges,
+		messageThreads:                  params.threadSession != "",
 	})
 	// pig divergence (D130): Pi #10759. An explicit anthropic-beta header can drop the managed-effort betas, so each managed body field is sent only with its beta: the mid-conversation output_config markers with mid-conversation-output-config-2026-07-01 and block_binding with thinking-binding-controls-2026-08-01 (applySampling). Pi sends both regardless and the API rejects the request with 400.
 	params.effortMarkers = effortMessages && slices.Contains(betas, midConversationEffortBeta)
@@ -1659,7 +1752,8 @@ func (p *anthropicProvider) applySampling(req *anthRequest, model *Model, transc
 			if slices.Contains(req.Betas, thinkingBindingControlsBeta) {
 				req.Thinking.BlockBinding = &anthBlockBinding{PrefixMismatchBehavior: "drop_block"}
 			}
-			req.OutputConfig = &anthOutputConfig{Effort: "high"}
+			// upstream: anthropic-messages.ts buildParams (Pi e3bc05e87). Effort markers set the level for every reply, and the top-level effort is part of the cached prompt, so it stays fixed. It is "low" because organizations can cap effort and reject requests containing any level above the cap.
+			req.OutputConfig = &anthOutputConfig{Effort: "low"}
 			if !effortMarkers {
 				req.OutputConfig.Effort = managedEffort
 			}
@@ -1708,16 +1802,58 @@ func (p *anthropicProvider) applySampling(req *anthRequest, model *Model, transc
 
 // prepareRequest runs OnPayload with the selected model and current request, then builds the streaming POST. Upstream calls the payload hook synchronously, before its first await.
 func (p *anthropicProvider) prepareRequest(ctx context.Context, baseURL string, client anthropicClient, req anthRequest, model *Model, opts StreamOptions) (*anthropicOutgoing, error) {
-	payload := any(req)
-	if opts.OnPayload != nil {
-		next, err := opts.OnPayload(req, model)
-		if err != nil {
-			return nil, err
-		}
-		if next != nil {
-			payload = next
-		}
+	payload, err := runAnthropicPayloadHook(req, model, opts)
+	if err != nil {
+		return nil, err
 	}
+	return p.outgoing(ctx, baseURL, client, payload, opts, false)
+}
+
+// prepareParams prepares the built request like prepareRequest, as a message-threads request when the session uses threads: the hook runs once
+// on the full request, and the thread request is derived from what it left.
+func (p *anthropicProvider) prepareParams(ctx context.Context, baseURL string, client anthropicClient, params anthropicParams, model *Model, opts StreamOptions) (*anthropicOutgoing, error) {
+	payload, err := runAnthropicPayloadHook(params.request, model, opts)
+	if err != nil {
+		return nil, err
+	}
+	if params.threadSession == "" || opts.DisableContinuation {
+		return p.outgoing(ctx, baseURL, client, payload, opts, false)
+	}
+	thread, err := p.prepareThread(params.threadSession, payload)
+	if err != nil {
+		return nil, err
+	}
+	if thread == nil {
+		return p.outgoing(ctx, baseURL, client, payload, opts, false)
+	}
+	if thread.continues {
+		checkAnthropicPayload(ctx, APIAnthropicMessages, payload)
+	}
+	outgoing, err := p.outgoing(ctx, baseURL, client, thread.body, opts, thread.continues)
+	if err != nil {
+		return nil, err
+	}
+	outgoing.thread = thread
+	return outgoing, nil
+}
+
+// runAnthropicPayloadHook runs OnPayload with the selected model and current request; the request it returns replaces it unless nil.
+func runAnthropicPayloadHook(req anthRequest, model *Model, opts StreamOptions) (any, error) {
+	if opts.OnPayload == nil {
+		return req, nil
+	}
+	next, err := opts.OnPayload(req, model)
+	if err != nil {
+		return nil, err
+	}
+	if next != nil {
+		return next, nil
+	}
+	return req, nil
+}
+
+// outgoing builds the streaming POST of a payload. checked reports that the caller validated the full request this body continues: a continue sends only the new messages, which do not stand alone.
+func (p *anthropicProvider) outgoing(ctx context.Context, baseURL string, client anthropicClient, payload any, opts StreamOptions, checked bool) (*anthropicOutgoing, error) {
 	var betas *string
 	var params anthropicParamHeaders
 	var body *requestBody
@@ -1744,7 +1880,9 @@ func (p *anthropicProvider) prepareRequest(ctx context.Context, baseURL string, 
 	if err != nil {
 		return nil, fmt.Errorf(p.cfg.ProviderID+": marshal request: %w", err)
 	}
-	checkRequestSegments(ctx, APIAnthropicMessages, body)
+	if !checked {
+		checkRequestSegments(ctx, APIAnthropicMessages, body)
+	}
 	// Upstream calls client.beta.messages.create (anthropic-messages.ts:1065,
 	// 588), which the Anthropic SDK's beta namespace routes to
 	// /v1/messages?beta=true rather than /v1/messages. This is the single
@@ -1784,6 +1922,9 @@ func (p *anthropicProvider) do(ctx context.Context, httpReq *http.Request, opts 
 		case errors.Is(err, context.DeadlineExceeded):
 			return nil, errors.New("Request timed out.")
 		default:
+			if cbErr, ok := errors.AsType[*retryCallbackError](err); ok {
+				return nil, cbErr.err
+			}
 			// retryProviderRequest throws validateServerRetryDelayMs's error with the SDK status error's own message appended.
 			if exceeded, ok := errors.AsType[*providerRetryDelayError](err); ok && exceeded.status != 0 {
 				if sdkErr, ok := errors.AsType[*providerError](anthHTTPError(exceeded.status, exceeded.body)); ok {
@@ -1791,7 +1932,7 @@ func (p *anthropicProvider) do(ctx context.Context, httpReq *http.Request, opts 
 				}
 			}
 			if _, ok := errors.AsType[*nodeTransportError](err); ok {
-				return nil, errors.New("Connection error.")
+				return nil, &nodeTransportError{message: "Connection error.", cause: err}
 			}
 		}
 	}
@@ -1808,6 +1949,8 @@ var anthropicBodyReadHops = bodyReadHops{buffered: 2, data: 3, end: 1, endAfterD
 type anthropicStreamNames struct {
 	isOAuthToken bool
 	currentTools []ToolSchema
+	// replied runs once the stream ended with a clean reply, before the diagnostics are attached (anthropic-messages.ts recordThreadReply); nil records nothing.
+	replied func(output *AssistantMessage)
 }
 
 func (names anthropicStreamNames) toolName(name string) string {
@@ -1837,10 +1980,11 @@ func decodeAnthropicDeltaEvent(sse anthropicStreamEvent, ev *anthEventContentBlo
 	return decodeAnthropicDeltaEventReflect(sse, ev)
 }
 
-// decodeAnthropicDeltaEventReflect is the decode with json.Unmarshal and the second look, for every record the fast decode leaves.
+// decodeAnthropicDeltaEventReflect is the decode by reflection and the second look, for every record the fast decode leaves. JSON.parse keeps a lone
+// UTF-16 surrogate of a string (the half of a character a server split over two deltas), so the decode does.
 func decodeAnthropicDeltaEventReflect(sse anthropicStreamEvent, ev *anthEventContentBlockDelta) error {
 	text := sse.JSON
-	err := json.Unmarshal([]byte(text), ev)
+	err := jsstring.UnmarshalKeepingSurrogates(jsonwire.Bytes(text), ev)
 	if _, ok := errors.AsType[*json.UnmarshalTypeError](err); ok {
 		if coerced, ok := coerceAnthropicDelta([]byte(text)); ok {
 			*ev, err = coerced, nil
@@ -1903,6 +2047,11 @@ func coerceAnthropicDelta(data []byte) (anthEventContentBlockDelta, bool) {
 		case value == nil:
 			*member = "null"
 		}
+		if ev.Delta.Type == "input_json_delta" && (ev.Delta.PartialJSON == "undefined" || ev.Delta.PartialJSON == "null") {
+			if _, present := fields["partial_json"]; !present || fields["partial_json"] == nil {
+				ev.Delta.NoPartialJSON = ev.Delta.PartialJSON
+			}
+		}
 	}
 	return ev, true
 }
@@ -1925,26 +2074,11 @@ func anthropicDeltaMember(ev *anthEventContentBlockDelta) *string {
 	return nil
 }
 
-// findAnthropicBlock is `blocks.findIndex((b) => b.index === event.index)`; it returns -1 when no open block carries the index.
-func findAnthropicBlock(content []AssistantContentBlock, index int) int {
-	want := scratchIndexFor(index)
-	for i, block := range content {
-		switch block := block.(type) {
-		case TextContent:
-			if block.scratch == want {
-				return i
-			}
-		case ThinkingContent:
-			if block.scratch == want {
-				return i
-			}
-		case ToolCall:
-			if block.scratch.hasIndex && block.scratch.index == index {
-				return i
-			}
-		}
-	}
-	return -1
+// anthropicOpenBlock is the stream state of an open Anthropic content block, kept off the content block: where it sits in the
+// output and, for a tool call, the reader of its argument deltas.
+type anthropicOpenBlock struct {
+	contentIndex int
+	args         *ToolCallArgumentsStream
 }
 
 // parseAnthropicSSE is the body of stream()'s try block from the start event on (packages/ai/src/api/anthropic-messages.ts:596-826): it pushes start, consumes the SSE iterator until it completes, and publishes exactly one terminal event. Error-event data is surfaced verbatim.
@@ -1967,6 +2101,8 @@ func (p *anthropicProvider) parseAnthropicSSE(ctx context.Context, r io.Reader, 
 	usage := &output.Usage
 	usageCost := builder.modelCost
 	var inputTransformations []any
+	// openBlocks is the stream state per Anthropic block index.
+	openBlocks := map[int]*anthropicOpenBlock{}
 
 	// fail is the catch block (anthropic-messages.ts:817-826).
 	fail := func(err error) {
@@ -2074,32 +2210,34 @@ func (p *anthropicProvider) parseAnthropicSSE(ctx context.Context, r io.Reader, 
 				}
 				continue
 			}
-			index := scratchIndexFor(ev.Index)
 			switch ev.ContentBlock.Type {
 			case "text":
-				output.Content = append(output.Content, TextContent{Text: ev.ContentBlock.Text, scratch: index})
+				output.Content = append(output.Content, TextContent{Text: ev.ContentBlock.Text})
+				openBlocks[ev.Index] = &anthropicOpenBlock{contentIndex: len(output.Content) - 1}
 				builder.push(TextStartEvent{ContentIndex: len(output.Content) - 1, Partial: output})
 			case "thinking":
 				output.Content = append(output.Content, ThinkingContent{
 					Thinking: ev.ContentBlock.Thinking, ThinkingSignature: ev.ContentBlock.Signature,
-					thinkingSignatureEmpty: ev.ContentBlock.Signature == "", scratch: index,
+					thinkingSignatureEmpty: ev.ContentBlock.Signature == "",
 				})
+				openBlocks[ev.Index] = &anthropicOpenBlock{contentIndex: len(output.Content) - 1}
 				builder.push(ThinkingStartEvent{ContentIndex: len(output.Content) - 1, Partial: output})
 			case "redacted_thinking":
 				output.Content = append(output.Content, ThinkingContent{
 					Thinking: "[Reasoning redacted]", ThinkingSignature: ev.ContentBlock.Data, Redacted: true,
-					thinkingSignatureEmpty: ev.ContentBlock.Data == "", scratch: index,
+					thinkingSignatureEmpty: ev.ContentBlock.Data == "",
 				})
+				openBlocks[ev.Index] = &anthropicOpenBlock{contentIndex: len(output.Content) - 1}
 				builder.push(ThinkingStartEvent{ContentIndex: len(output.Content) - 1, Partial: output})
 			case "tool_use":
-				arguments, _ := ev.ContentBlock.Input.(map[string]any)
+				arguments, _ := ev.ContentBlock.Input.value.(map[string]any)
 				if arguments == nil {
 					arguments = JsonObject{}
 				}
 				output.Content = append(output.Content, ToolCall{
 					ID: ev.ContentBlock.ID, Name: names.toolName(ev.ContentBlock.Name), Arguments: arguments,
-					scratch: toolCallScratch{hasPartialJson: true, hasIndex: true, index: ev.Index},
 				})
+				openBlocks[ev.Index] = &anthropicOpenBlock{contentIndex: len(output.Content) - 1, args: NewToolCallArgumentsStream()}
 				builder.push(ToolCallStartEvent{ContentIndex: len(output.Content) - 1, Partial: output})
 			}
 
@@ -2116,32 +2254,37 @@ func (p *anthropicProvider) parseAnthropicSSE(ctx context.Context, r io.Reader, 
 					return
 				}
 			}
-			index := -1
+			var open *anthropicOpenBlock
 			if ev.Index.present {
-				index = findAnthropicBlock(output.Content, ev.Index.value)
+				open = openBlocks[ev.Index.value]
 			}
-			if index < 0 {
+			if open == nil {
 				continue
 			}
+			index := open.contentIndex
 			switch ev.Delta.Type {
 			case "text_delta":
 				if block, ok := output.Content[index].(TextContent); ok {
 					block.Text = builder.appendContent(index, block.Text, ev.Delta.Text)
 					output.Content[index] = block
-					builder.push(TextDeltaEvent{ContentIndex: index, Delta: ev.Delta.Text, Partial: output})
+					builder.pushView(TextDeltaEvent{ContentIndex: index, Delta: ev.Delta.Text, Partial: builder.publishedView()})
 				}
 			case "thinking_delta":
 				if block, ok := output.Content[index].(ThinkingContent); ok {
 					block.Thinking = builder.appendContent(index, block.Thinking, ev.Delta.Thinking)
 					output.Content[index] = block
-					builder.push(ThinkingDeltaEvent{ContentIndex: index, Delta: ev.Delta.Thinking, Partial: output})
+					builder.pushView(ThinkingDeltaEvent{ContentIndex: index, Delta: ev.Delta.Thinking, Partial: builder.publishedView()})
 				}
 			case "input_json_delta":
-				if block, ok := output.Content[index].(ToolCall); ok {
-					block.scratch.partialJson = builder.appendArguments(index, block.scratch.partialJson, ev.Delta.PartialJSON)
-					block.setParsedArguments(builder.streamingArguments(index, block.scratch.partialJson))
+				if block, ok := output.Content[index].(ToolCall); ok && open.args != nil {
+					if ev.Delta.NoPartialJSON != "" {
+						throw(fmt.Errorf("Cannot read properties of %s (reading 'length')", ev.Delta.NoPartialJSON))
+						return
+					}
+					arguments, order := open.args.Append(ev.Delta.PartialJSON)
+					builder.showStreamedArguments(index, &block, open.args, arguments, order)
 					output.Content[index] = block
-					builder.push(ToolCallDeltaEvent{ContentIndex: index, Delta: ev.Delta.PartialJSON, Partial: output})
+					builder.pushView(ToolCallDeltaEvent{ContentIndex: index, Delta: ev.Delta.PartialJSON, Partial: builder.publishedView()})
 				}
 			case "signature_delta":
 				if block, ok := output.Content[index].(ThinkingContent); ok {
@@ -2158,25 +2301,25 @@ func (p *anthropicProvider) parseAnthropicSSE(ctx context.Context, r io.Reader, 
 				throw(err)
 				return
 			}
-			index := findAnthropicBlock(output.Content, ev.Index)
-			if index < 0 {
+			open := openBlocks[ev.Index]
+			delete(openBlocks, ev.Index)
+			if open == nil {
 				continue
 			}
+			index := open.contentIndex
 			switch block := output.Content[index].(type) {
 			case TextContent:
-				block.scratch = ""
 				output.Content[index] = block
 				builder.release(index)
 				builder.push(TextEndEvent{ContentIndex: index, Content: block.Text, Partial: output})
 			case ThinkingContent:
-				block.scratch = ""
 				output.Content[index] = block
 				builder.release(index)
 				builder.push(ThinkingEndEvent{ContentIndex: index, Content: block.Thinking, Partial: output})
 			case ToolCall:
-				// Finalize in place and strip the scratch buffer so replay only carries parsed arguments.
-				block.SetFinalArguments(block.scratch.partialJson)
-				block.scratch = toolCallScratch{}
+				if open.args != nil {
+					block.SetFinalArguments(open.args.Text())
+				}
 				output.Content[index] = block
 				builder.release(index)
 				builder.push(ToolCallEndEvent{ContentIndex: index, ToolCall: block, Partial: output})
@@ -2273,6 +2416,9 @@ func (p *anthropicProvider) parseAnthropicSSE(ctx context.Context, r io.Reader, 
 		}
 		fail(errors.New(message))
 		return
+	}
+	if names.replied != nil {
+		names.replied(output)
 	}
 	if len(inputTransformations) > 0 {
 		transformations := make([]any, len(inputTransformations))

@@ -2,8 +2,7 @@
  * Proxy stream function for apps that route LLM calls through a server.
  * The server manages auth and proxies requests to LLM providers.
  */
-// Internal import for JSON parsing utility
-import { createAssistantMessageEventStream, parseStreamingJson, } from "../pi-ai/sdk-bundle/index.js";
+import { createAssistantMessageEventStream, ToolCallArgumentsStream, } from "../pi-ai/sdk-bundle/index.js";
 /**
  * Stream function that proxies through a server instead of calling LLM providers directly.
  * The server strips the partial field from delta events to reduce bandwidth.
@@ -31,6 +30,7 @@ function buildProxyRequestOptions(options) {
         reasoning: options.reasoning,
         cacheRetention: options.cacheRetention,
         sessionId: options.sessionId,
+        disableContinuation: options.disableContinuation,
         headers: options.headers,
         metadata: options.metadata,
         transport: options.transport,
@@ -99,6 +99,8 @@ export function streamProxy(model, context, options) {
             const decoder = new TextDecoder();
             let buffer = "";
             let sawTerminalEvent = false;
+            // Argument streams of open tool calls by content index, kept off the content blocks.
+            const toolArguments = new Map();
             const processLine = (line) => {
                 if (!line.startsWith("data: "))
                     return;
@@ -106,7 +108,7 @@ export function streamProxy(model, context, options) {
                 if (!data)
                     return;
                 const proxyEvent = JSON.parse(data);
-                const event = processProxyEvent(proxyEvent, partial);
+                const event = processProxyEvent(proxyEvent, partial, toolArguments);
                 if (event) {
                     if (event.type === "done" || event.type === "error")
                         sawTerminalEvent = true;
@@ -120,8 +122,9 @@ export function streamProxy(model, context, options) {
                 if (options.signal?.aborted) {
                     throw new Error("Request aborted by user");
                 }
-                buffer += decoder.decode(value, { stream: true });
-                const lines = buffer.split("\n");
+                // Split only the new text, so a long line arriving in many chunks is not rescanned per chunk.
+                const lines = decoder.decode(value, { stream: true }).split("\n");
+                lines[0] = buffer + lines[0];
                 buffer = lines.pop() || "";
                 for (const line of lines) {
                     processLine(line);
@@ -173,7 +176,7 @@ export function streamProxy(model, context, options) {
 /**
  * Process a proxy event and update the partial message.
  */
-function processProxyEvent(proxyEvent, partial) {
+function processProxyEvent(proxyEvent, partial, toolArguments) {
     switch (proxyEvent.type) {
         case "start":
             return { type: "start", partial };
@@ -241,15 +244,15 @@ function processProxyEvent(proxyEvent, partial) {
                 id: proxyEvent.id,
                 name: proxyEvent.toolName,
                 arguments: {},
-                partialJson: "",
             };
+            toolArguments.set(proxyEvent.contentIndex, new ToolCallArgumentsStream());
             return { type: "toolcall_start", contentIndex: proxyEvent.contentIndex, partial };
         case "toolcall_delta": {
             const content = partial.content[proxyEvent.contentIndex];
-            if (content?.type === "toolCall") {
-                content.partialJson += proxyEvent.delta;
-                content.arguments = parseStreamingJson(content.partialJson) || {};
-                partial.content[proxyEvent.contentIndex] = { ...content }; // Trigger reactivity
+            const args = toolArguments.get(proxyEvent.contentIndex);
+            if (content?.type === "toolCall" && args !== undefined) {
+                // A new block object, so reactive consumers see the change.
+                partial.content[proxyEvent.contentIndex] = { ...content, arguments: args.append(proxyEvent.delta) };
                 return {
                     type: "toolcall_delta",
                     contentIndex: proxyEvent.contentIndex,
@@ -263,7 +266,7 @@ function processProxyEvent(proxyEvent, partial) {
             const content = partial.content[proxyEvent.contentIndex];
             if (content?.type === "toolCall") {
                 Object.assign(content, proxyEvent.toolCall);
-                delete content.partialJson;
+                toolArguments.delete(proxyEvent.contentIndex);
                 return {
                     type: "toolcall_end",
                     contentIndex: proxyEvent.contentIndex,

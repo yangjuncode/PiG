@@ -235,11 +235,11 @@ func (r *withSessionRoute) ready() *ReadyPayload {
 	if r.target == nil {
 		return nil
 	}
-	ready := &ReadyPayload{Cwd: r.target.cwd, Mode: r.target.mode}
+	ready := &ReadyPayload{Group: r.target.Group(), Cwd: r.target.cwd, Mode: r.target.mode}
 	if r.target.uiBridge != nil {
 		var flags []string
 		if r.member != nil {
-			flags = r.member.flagNames
+			flags = r.member.registration().flagNames
 		}
 		ready.State = r.target.uiBridge.Snapshot(flags, 0, false)
 	}
@@ -259,6 +259,16 @@ func (r *withSessionRoute) run(conn *Conn, callID string, call *CallPayload, mar
 	}
 	if awaitsReplacementMessage(call.Method) {
 		r.runMessage(conn, callID, call)
+		return
+	}
+	if call.Method == CallYield {
+		// The explicit yield of a thread-based SDK (a callback's `await sleep()` in Pi). No send holds the Session on this route (holdAfterSend is
+		// bypassed), so there is no hold to end and nothing to forward: the call answers empty.
+		_, release := conn.hostCallContext(call.ParentRequestID, callID)
+		release()
+		if callID != "" {
+			_ = conn.Send(&Envelope{Type: MsgCallResult, ID: callID, CallResult: &CallResultPayload{}})
+		}
 		return
 	}
 	if r.target == nil || r.member == nil {

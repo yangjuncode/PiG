@@ -1,4 +1,5 @@
 // 中文导读：CLI 层：RPC 对象。
+// Ports packages/coding-agent/src/modes/json-event.ts (ordered JSON object model for the wire projection).
 package cli
 
 import (

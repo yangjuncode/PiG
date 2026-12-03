@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -735,11 +736,41 @@ func TestPiAgentPackagesTree(t *testing.T) {
 	if err != nil || got != want {
 		t.Fatalf("packagesTreeSHA256 = %s, %v; want %s", got, err, want)
 	}
-	pipeline := `find node_modules/@earendil-works -type d -name node_modules -prune -o -type f -print | LC_ALL=C sort | xargs -d '\n' sha256sum | sha256sum`
-	if out, err := exec.Command("sh", "-c", "cd \"$1\" && "+pipeline, "sh", dir).Output(); err != nil {
-		t.Logf("no shell pipeline here: %v", err)
-	} else if shell, _, _ := strings.Cut(string(out), " "); shell != want {
-		t.Errorf("the shell pipeline prints %s, packagesTreeSHA256 %s", shell, want)
+	stages := []struct {
+		name string
+		args []string
+		env  []string
+	}{
+		{"find", []string{"find", "node_modules/@earendil-works", "-type", "d", "-name", "node_modules", "-prune", "-o", "-type", "f", "-print"}, nil},
+		{"sort", []string{"sort"}, append(os.Environ(), "LC_ALL=C")},
+		{"xargs -d \\n sha256sum", []string{"xargs", "-d", "\n", "sha256sum"}, nil},
+		{"sha256sum", []string{"sha256sum"}, nil},
+	}
+	var pipeData []byte
+	pipeOK := true
+	for _, st := range stages {
+		cmd := exec.Command(st.args[0], st.args[1:]...)
+		cmd.Dir = dir
+		if st.env != nil {
+			cmd.Env = st.env
+		}
+		cmd.Stdin = bytes.NewReader(pipeData)
+		out, err := cmd.Output()
+		if err != nil {
+			// The pipeline is the k8s images own, with GNUs tools: on Linux a stage that fails is a failure of the cross-check, not a reason to go without it.
+			if runtime.GOOS == "linux" {
+				t.Fatalf("shell pipeline cross-check: stage %q failed: %v", st.name, err)
+			}
+			t.Logf("shell pipeline cross-check skipped: stage %q failed: %v", st.name, err)
+			pipeOK = false
+			break
+		}
+		pipeData = out
+	}
+	if pipeOK {
+		if shell, _, _ := strings.Cut(string(pipeData), " "); shell != want {
+			t.Errorf("the shell pipeline prints %s, packagesTreeSHA256 %s", shell, want)
+		}
 	}
 	testenv.Symlink(t, "z.json", filepath.Join(dir, "node_modules/@earendil-works/link"))
 	if _, err := packagesTreeSHA256(dir, "node_modules/@earendil-works"); err == nil || !strings.Contains(err.Error(), "is not a regular file") {
@@ -837,8 +868,12 @@ func TestBundlePythonArchiveNeedsAgents(t *testing.T) {
 }
 
 // The committed install pair of a release pin is the one publishedAgentPins names (the image checks the installed agent
-// with k8sbench's own pins: TestImageInstallsThePinnedReferences).
+// with k8sbench's own pins: TestImageInstallsThePinnedReferences). A commit pin installs from the frozen closure
+// (pinnedProject), not from this pair, which pin-sync takes from the commit's tarball and pin-check keeps in step.
 func TestPiAgentPins(t *testing.T) {
+	if !committedPiPin().isRelease() {
+		t.Skip("the committed pin is a commit pin: the image installs the frozen closure, not this pair; TestCommittedPinHasAgentPins (the frozen closure's sha256 and the four pi packages installed from packs) and `pin.py sync --check` (the committed pair equals the commit tarball's packages/coding-agent/install-lock) cover it")
+	}
 	if err := checkPinnedPair(filepath.Join("..", "..", "image")); err != nil {
 		t.Error(err)
 	}
@@ -1029,7 +1064,14 @@ func TestBundleBuildsEveryProgramWithThePinnedGo(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(tools, "tinygo"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("PATH", tools+string(os.PathListSeparator)+"/usr/bin:/bin")
+	systemPath := "/usr/bin:/bin"
+	// Outside the FHS (NixOS) git and coreutils are elsewhere.
+	for _, program := range []string{"git", "dirname"} {
+		if path, err := exec.LookPath(program); err == nil {
+			systemPath += string(os.PathListSeparator) + filepath.Dir(path)
+		}
+	}
+	t.Setenv("PATH", tools+string(os.PathListSeparator)+systemPath)
 	t.Setenv("STANDIN_LOG", log)
 	t.Setenv("GOWORK", "off")
 	t.Setenv("GOTOOLCHAIN", "")

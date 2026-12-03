@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"reflect"
 	"sync"
 	"sync/atomic"
@@ -55,6 +54,16 @@ type CreateAgentSessionOptions struct {
 	ModelRuntime    *ModelRuntime
 	// ScopedModels is Pi's `scopedModels`: the models the session cycles through, each a model object with an optional thinking level.
 	ScopedModels []ScopedModel
+	// SessionStartEvent is Pi's `sessionStartEvent`: the session_start event the session's extensions receive when they bind. Nil is Pi's default, reason "startup".
+	SessionStartEvent *SessionStartEvent
+}
+
+// SessionStartEvent is Pi's SessionStartEvent (types.ts) as the `sessionStartEvent` option takes it: why a session starts and, when it replaces another, that session's file. Its `type` is always "session_start".
+type SessionStartEvent struct {
+	// Reason is "startup", "reload", "new", "resume" or "fork".
+	Reason string `json:"reason"`
+	// PreviousSessionFile is the file of the session this one replaces; empty is Pi's undefined.
+	PreviousSessionFile string `json:"previousSessionFile,omitempty"`
 }
 
 // ResourceOptions are the DefaultResourceLoader options of Pi (resource-loader.ts) that select resources.
@@ -126,6 +135,9 @@ const (
 	callChildSessionBindExtensions = "childSession.bindExtensions"
 	callChildSessionState          = "childSession.state"
 	callChildSessionMessages       = "childSession.messages"
+	callChildSessionEmit           = "childSession.emit"
+	callChildSessionRefreshContext = "childSession.refreshContext"
+	callChildSessionSessionManager = "childSession.sessionManager"
 	notifyChildSessionEvent        = "childSession.event"
 )
 
@@ -147,6 +159,8 @@ type childSessionCreateMsg struct {
 	ResourceLoader  string                 `json:"resourceLoader,omitempty"`
 	ModelRuntime    string                 `json:"modelRuntime,omitempty"`
 	ScopedModels    []ScopedModel          `json:"scopedModels,omitempty"`
+	// SessionStartEvent is the option of that name.
+	SessionStartEvent *SessionStartEvent `json:"sessionStartEvent,omitempty"`
 }
 
 type childSessionResources struct {
@@ -219,6 +233,19 @@ func (e *Extension) toolHandler(req *requestMsg) (ToolFunc, bool) {
 	return handler, ok
 }
 
+// toolPartial finds the OnPartialArgs handler of a notification: a registered tool, or a customTool of the child session evt names.
+func (e *Extension) toolPartial(evt ToolPartialArgsEvent) ToolPartialArgsFunc {
+	if evt.ChildSession != "" {
+		if session := e.children.lookup(evt.ChildSession); session != nil {
+			return session.partials[evt.ToolName]
+		}
+		return nil
+	}
+	e.toolMu.RLock()
+	defer e.toolMu.RUnlock()
+	return e.toolPartialFuncs[evt.ToolName]
+}
+
 // toolPrepare finds the prepareArguments of a request; see toolHandler.
 func (e *Extension) toolPrepare(req *requestMsg) ToolPrepareArgumentsFunc {
 	if req.ChildSession != "" {
@@ -230,6 +257,18 @@ func (e *Extension) toolPrepare(req *requestMsg) ToolPrepareArgumentsFunc {
 	e.toolMu.RLock()
 	defer e.toolMu.RUnlock()
 	return e.toolPrepareFuncs[req.Tool]
+}
+
+func (e *Extension) toolPrepareRaw(req *requestMsg) ToolPrepareArgumentsRawFunc {
+	if req.ChildSession != "" {
+		if session := e.children.lookup(req.ChildSession); session != nil {
+			return session.preparesRaw[req.Tool]
+		}
+		return nil
+	}
+	e.toolMu.RLock()
+	defer e.toolMu.RUnlock()
+	return e.toolPrepareRawFuncs[req.Tool]
 }
 
 func (t *childSessions) lookup(id string) *AgentSession {
@@ -293,7 +332,7 @@ func (t *childSessions) deliver(args json.RawMessage) {
 	full, err := session.applyUpdate(event.Stream, event.Event)
 	if err != nil {
 		// The event is not delivered; its number still counts, so a prompt does not wait for it.
-		fmt.Fprintf(os.Stderr, "pig: child session %s: %v\n", session.id, err)
+		diagnosticf("pig: child session %s: %v\n", session.id, err)
 		session.enqueue(queuedEvent{seq: event.Seq})
 		return
 	}
@@ -329,20 +368,38 @@ func (s *AgentSession) applyUpdate(stream *eventStreamMsg, keyframe json.RawMess
 
 // AgentSession is a child agent session: Pi's AgentSession as an extension holds it.
 type AgentSession struct {
-	ext      *Extension
-	conn     *conn
-	id       string
-	tools    map[string]ToolFunc
-	prepares map[string]ToolPrepareArgumentsFunc
+	ext         *Extension
+	conn        *conn
+	id          string
+	tools       map[string]ToolFunc
+	prepares    map[string]ToolPrepareArgumentsFunc
+	preparesRaw map[string]ToolPrepareArgumentsRawFunc
+	partials    map[string]ToolPartialArgsFunc
 
-	// SessionID and SessionFile are `session.sessionId` and `session.sessionFile` (empty for an in-memory session).
-	SessionID   string
+	// SessionID is `session.sessionId` as it was when CreateAgentSession returned.
+	//
+	// Deprecated: this is a snapshot, not the session's current value. Use [AgentSession.CurrentSessionID].
+	SessionID string
+	// SessionFile is `session.sessionFile` as it was when CreateAgentSession returned (empty for an in-memory session).
+	//
+	// Deprecated: this is a snapshot, not the session's current value. Use [AgentSession.CurrentSessionFile].
 	SessionFile string
-	// Model, ThinkingLevel, ActiveTools and SystemPrompt are what the session held when CreateAgentSession returned. Read the current values with [AgentSession.State].
-	Model         map[string]any
+	// Model is `session.model` as it was when CreateAgentSession returned.
+	//
+	// Deprecated: this is a snapshot, not the session's current value. Use [AgentSession.CurrentModel].
+	Model map[string]any
+	// ThinkingLevel is `session.thinkingLevel` as it was when CreateAgentSession returned.
+	//
+	// Deprecated: this is a snapshot, not the session's current value. Use [AgentSession.CurrentThinkingLevel].
 	ThinkingLevel string
-	ActiveTools   []string
-	SystemPrompt  string
+	// ActiveTools is `session.getActiveToolNames()` as it was when CreateAgentSession returned.
+	//
+	// Deprecated: this is a snapshot, not the session's current value. Use [AgentSession.GetActiveToolNames].
+	ActiveTools []string
+	// SystemPrompt is `session.systemPrompt` as it was when CreateAgentSession returned.
+	//
+	// Deprecated: this is a snapshot, not the session's current value. Use [AgentSession.CurrentSystemPrompt].
+	SystemPrompt string
 	// ModelFallbackMessage is CreateAgentSessionResult.modelFallbackMessage.
 	ModelFallbackMessage string
 	// ExtensionErrors are the errors of CreateAgentSessionResult.extensionsResult.errors, as "path: error".
@@ -387,6 +444,8 @@ func (c Context) CreateAgentSession(options CreateAgentSessionOptions) (*AgentSe
 	if options.Tools != nil {
 		create.Tools = &options.Tools
 	}
+	// The host reads these objects by handle while it creates the session: they stay reachable until it has answered.
+	defer keepAlive(options.SessionManager, options.SettingsManager, options.ResourceLoader, options.ModelRuntime)
 	if options.SessionManager != nil {
 		create.SessionManager = options.SessionManager.Handle()
 	}
@@ -400,7 +459,8 @@ func (c Context) CreateAgentSession(options CreateAgentSessionOptions) (*AgentSe
 		create.ModelRuntime = options.ModelRuntime.Handle()
 	}
 	create.ScopedModels = options.ScopedModels
-	session := &AgentSession{ext: e, conn: conn, id: create.ID, tools: map[string]ToolFunc{}, prepares: map[string]ToolPrepareArgumentsFunc{}}
+	create.SessionStartEvent = options.SessionStartEvent
+	session := &AgentSession{ext: e, conn: conn, id: create.ID, tools: map[string]ToolFunc{}, prepares: map[string]ToolPrepareArgumentsFunc{}, preparesRaw: map[string]ToolPrepareArgumentsRawFunc{}, partials: map[string]ToolPartialArgsFunc{}}
 	session.cond = sync.NewCond(&session.mu)
 	for _, definition := range options.CustomTools {
 		if definition.Parameters == nil {
@@ -414,11 +474,21 @@ func (c Context) CreateAgentSession(options CreateAgentSessionOptions) (*AgentSe
 			PromptGuidelines: definition.PromptGuidelines, PromptSnippet: definition.PromptSnippet, ExecutionMode: definition.ExecutionMode,
 			ConstrainedSampling: constrainedSamplingWire(definition.ConstrainedSampling),
 			OutputSchema:        definition.OutputSchema, Exposure: definition.Exposure, Namespace: definition.Namespace, Annotations: definition.Annotations,
-			DefaultActive: definition.DefaultActive, PreparesArguments: definition.PrepareArguments != nil,
+			DefaultActive:      definition.DefaultActive,
+			PreparesArguments:  definition.PrepareArguments != nil || definition.PrepareArgumentsRaw != nil,
+			LenientValidation:  definition.LenientValidation,
+			IntentField:        definition.IntentField,
+			StreamsPartialArgs: definition.OnPartialArgs != nil,
 		})
 		session.tools[definition.Name] = definition.Execute
 		if definition.PrepareArguments != nil {
 			session.prepares[definition.Name] = definition.PrepareArguments
+		}
+		if definition.PrepareArgumentsRaw != nil {
+			session.preparesRaw[definition.Name] = definition.PrepareArgumentsRaw
+		}
+		if definition.OnPartialArgs != nil {
+			session.partials[definition.Name] = definition.OnPartialArgs
 		}
 	}
 	// The tools are served from the moment the host knows the session, which can be before the call returns.
@@ -480,7 +550,7 @@ func (s *AgentSession) Prompt(ctx context.Context, text string, options ...Promp
 	if ctx.Done() != nil {
 		stop := context.AfterFunc(ctx, func() {
 			if err := s.Abort(); err != nil && !s.disposed.Load() {
-				fmt.Fprintf(os.Stderr, "pig: abort of child session %s failed: %v\n", s.id, err)
+				diagnosticf("pig: abort of child session %s failed: %v\n", s.id, err)
 			}
 		})
 		defer stop()
@@ -576,7 +646,7 @@ func (s *AgentSession) Dispose() {
 	}
 	s.stop()
 	if _, err := s.call(callChildSessionDispose, sessionRef{s.id}); err != nil {
-		fmt.Fprintf(os.Stderr, "pig: dispose of child session %s failed: %v\n", s.id, err)
+		diagnosticf("pig: dispose of child session %s failed: %v\n", s.id, err)
 	}
 }
 
@@ -645,7 +715,7 @@ func (s *AgentSession) deliverLoop() {
 func (s *AgentSession) call1(listener *childListener, event map[string]any) {
 	defer func() {
 		if r := recover(); r != nil {
-			fmt.Fprintf(os.Stderr, "pig: child session %s listener panicked: %v\n", s.id, r)
+			diagnosticf("pig: child session %s listener panicked: %v\n", s.id, r)
 		}
 	}()
 	listener.fn(event)
@@ -658,4 +728,48 @@ func (s *AgentSession) waitDelivered(seq uint64) {
 		s.cond.Wait()
 	}
 	s.mu.Unlock()
+}
+
+// RefreshContext is AgentSession.refreshContext: the session's finalized transcript is read again from its log, after the caller appended entries to the log [AgentSession.SessionManager] returns.
+func (s *AgentSession) RefreshContext() error {
+	_, err := s.call(callChildSessionRefreshContext, sessionRef{s.id})
+	return err
+}
+
+// SessionManager is `session.sessionManager`: the log the session appends to, the very one a [SessionManager] passed in CreateAgentSessionOptions names.
+func (s *AgentSession) SessionManager() (SessionManager, error) {
+	reply, err := s.call(callChildSessionSessionManager, sessionRef{s.id})
+	if err != nil {
+		return SessionManager{}, err
+	}
+	var handle struct {
+		Handle string `json:"handle"`
+	}
+	if err := json.Unmarshal(reply, &handle); err != nil {
+		return SessionManager{}, err
+	}
+	return SessionManager{object: adoptGraphObject(Context{ext: s.ext}, handle.Handle)}, nil
+}
+
+// emitExtensionEvent is `session.extensionRunner.hasHandlers(event.type)` and then `session.extensionRunner.emit(event)`; emitted is false when no extension has a handler for the type. It serves AgentSessionRuntime, which Pi gives these two calls on the runner of the session it replaces.
+func (s *AgentSession) emitExtensionEvent(event map[string]any) (result json.RawMessage, emitted bool, err error) {
+	wire, err := json.Marshal(event)
+	if err != nil {
+		return nil, false, err
+	}
+	reply, err := s.call(callChildSessionEmit, struct {
+		ID    string          `json:"id"`
+		Event json.RawMessage `json:"event"`
+	}{s.id, wire})
+	if err != nil {
+		return nil, false, err
+	}
+	var answer struct {
+		Emitted bool            `json:"emitted"`
+		Result  json.RawMessage `json:"result"`
+	}
+	if err := json.Unmarshal(reply, &answer); err != nil {
+		return nil, false, err
+	}
+	return answer.Result, answer.Emitted, nil
 }

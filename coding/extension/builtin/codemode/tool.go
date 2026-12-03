@@ -31,6 +31,12 @@ type Options struct {
 	InlineBudget *int
 	// CacheDir holds wazero's on-disk compilation cache for the sandbox module; empty compiles in memory.
 	CacheDir string
+	// pig additive (D263).
+	// Interpreter runs the sandbox on wazero's interpreter instead of its compiler. Set it only in a
+	// host that cannot run generated machine code, such as a macOS app signed with the Hardened Runtime and without the
+	// com.apple.security.cs.allow-unsigned-executable-memory entitlement; scripts then run about 50 times slower and unbounded recursion is not a catchable RangeError. See
+	// [github.com/MichaelKinsy/PiG/codemode.SandboxOptions].
+	Interpreter bool
 	// Models declares and serves the `models` namespace of the tool [Definition] (createCodemodeToolDefinition's
 	// `models`, false by default). The [Extension] sets it unless DisableModels is set.
 	Models bool
@@ -83,10 +89,11 @@ var inputSchema = json.RawMessage(`{"type":"object","required":["code"],"propert
 
 // describeFields is the field names of an object schema, `{ output, exit_code, full_output_path? }`, with the fields of
 // object-typed fields depth levels deep: `{ content, structuredContent?: { results } }`. It reports false for other
-// schemas.
+// schemas. Local `$ref`s resolve against root.
 //
 // Ports packages/coding-agent/src/extensions/codemode/tool.ts (describeFields).
-func describeFields(schema json.RawMessage, depth int) (string, bool) {
+func describeFields(schema, root json.RawMessage, depth int) (string, bool) {
+	schema = followRef(schema, root)
 	object := objectOf(schema)
 	if object == nil {
 		return "", false
@@ -130,8 +137,10 @@ func describeFields(schema json.RawMessage, depth int) (string, bool) {
 			optional = ""
 		}
 		field := name + optional
-		if depth > 0 {
-			if nested, ok := describeFields(values[i], depth-1); ok {
+		if constValue, ok := constOf(followRef(values[i], root)); ok {
+			field = strings.Join([]string{field, constValue}, ": ")
+		} else if depth > 0 {
+			if nested, ok := describeFields(values[i], root, depth-1); ok {
 				field = strings.Join([]string{field, nested}, ": ")
 			}
 		}
@@ -140,33 +149,109 @@ func describeFields(schema json.RawMessage, depth int) (string, bool) {
 	return "{ " + strings.Join(fields, ", ") + " }", true
 }
 
+// constOf is the JSON text of a field schema's `const`, which describeFields shows in place of the field's fields:
+// `{ action: "start", id }`. It reports false for a schema without `const`.
+func constOf(schema json.RawMessage) (string, bool) {
+	object := objectOf(schema)
+	if object == nil {
+		return "", false
+	}
+	value, ok := object.Get("const")
+	if !ok {
+		return "", false
+	}
+	// objectOf canonicalizes its input, so the member is already JSON.stringify of the parsed value.
+	return string(value), true
+}
+
 // describeOutput is what a script call resolves to, in one line: `a string`, the field names of an object (see
-// describeFields), or the rendered type for anything else.
+// describeFields), the field names of each object in a union (see describeUnionFields), the rendered type when it fits on one
+// line, or a pointer to describeTool() for anything longer. The full type of a large schema would otherwise be sent with every
+// request (#11501).
 //
 // Ports packages/coding-agent/src/extensions/codemode/tool.ts (describeOutput).
-func describeOutput(schema json.RawMessage) (string, error) {
-	rendered, err := sandbox.RenderToolOutputType(schema)
-	if err != nil {
-		return "", err
-	}
+func describeOutput(name string, schema json.RawMessage) (string, error) {
+	rendered := sandbox.RenderToolOutputType(schema)
 	if rendered == "string" {
 		return "a string", nil
 	}
-	if fields, ok := describeFields(schema, 1); ok {
+	var fields string
+	var ok bool
+	if len(schema) > 0 {
+		if fields, ok = describeFields(schema, schema, 1); !ok {
+			fields, ok = describeUnionFields(schema, schema)
+		}
+	}
+	if ok {
 		return "`" + fields + "`", nil
 	}
-	return "`" + jsWhitespace.ReplaceAllString(rendered, " ") + "`", nil
+	if !strings.Contains(rendered, "\n") {
+		return "`" + rendered + "`", nil
+	}
+	quoted, err := jsstring.MarshalJSON(name)
+	if err != nil {
+		return "", err
+	}
+	return "a value; `await describeTool(" + string(quoted) + ")` shows its type", nil
 }
 
-// jsWhitespace is JavaScript's `\s+`.
-var jsWhitespace = lazyregexp.New(`[\t\n\v\f\r \x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}\x{feff}]+`)
+// describeUnionFields is the field names of each variant of an `anyOf`/`oneOf` whose variants are all objects, joined by ` | `.
+// It reports false for other schemas.
+//
+// Ports packages/coding-agent/src/extensions/codemode/tool.ts (describeUnionFields).
+func describeUnionFields(schema, root json.RawMessage) (string, bool) {
+	object := objectOf(followRef(schema, root))
+	if object == nil {
+		return "", false
+	}
+	variants, ok := object.Get("anyOf")
+	if !ok || variants == nil {
+		variants, ok = object.Get("oneOf")
+	}
+	var values []json.RawMessage
+	if !ok || jsonKind(variants) != '[' || json.Unmarshal(variants, &values) != nil || len(values) == 0 {
+		return "", false
+	}
+	described := make([]string, len(values))
+	for i, variant := range values {
+		fields, ok := describeFields(variant, root, 0)
+		if !ok {
+			return "", false
+		}
+		described[i] = fields
+	}
+	return strings.Join(described, " | "), true
+}
+
+// followRef is the subschema the local `$ref` chain of schema names in root, so MCP output schemas that put their models in `$defs` still show field
+// names. Remote, missing, and cyclic references stop at the schema holding them.
+//
+// Ports packages/coding-agent/src/extensions/codemode/tool.ts (followRef).
+func followRef(schema, root json.RawMessage) json.RawMessage {
+	// A schema holding a reference names its target by that reference, so a repeated schema text is a cycle.
+	seen := map[string]bool{}
+	current := schema
+	for isRecord(current) && !seen[string(current)] {
+		ref, ok := stringArg(field(current, "$ref"))
+		if !ok {
+			break
+		}
+		target, ok := sandbox.ResolveSchemaRefJSON(ref, root)
+		if !ok {
+			break
+		}
+		seen[string(current)] = true
+		current = target
+	}
+	return current
+}
 
 // describeScriptCall is a declared tool's description followed by how scripts call it and what the call resolves to.
 // The arguments are the tool's declared parameters, so they are not repeated.
 //
 // Ports packages/coding-agent/src/extensions/codemode/tool.ts (describeScriptCall).
 func describeScriptCall(tool extension.AgentTool) (string, error) {
-	output, err := describeOutput(toDeclaration(tool, nil).OutputSchema)
+	output, err := describeOutput(tool.Name, toDeclaration(tool, nil).OutputSchema)
 	if err != nil {
 		return "", err
 	}
@@ -230,11 +315,7 @@ func prepareLoadout(loadout extension.ToolLoadout, options Options) *extension.T
 		defaultBudget := DefaultInlineBudget
 		budget = &defaultBudget
 	}
-	description, err := CreateDescription(listed, DescriptionOptions{Models: options.Models, Namespaces: namespaces, Guidelines: guidelines, Deferred: deferred, InlineBudget: budget})
-	if err != nil {
-		panic(err) // upstream: see above, a thrown prepareLoadout.
-	}
-	descriptions[ToolName] = description
+	descriptions[ToolName] = CreateDescription(listed, DescriptionOptions{Models: options.Models, Namespaces: namespaces, Guidelines: guidelines, Deferred: deferred, InlineBudget: budget})
 	hidden := []string{}
 	if mode == ModeOnly {
 		declared := map[string]bool{}
@@ -254,8 +335,7 @@ func prepareLoadout(loadout extension.ToolLoadout, options Options) *extension.T
 //
 // Ports packages/coding-agent/src/extensions/codemode/tool.ts (createCodemodeToolDefinition).
 func Definition(options Options) extension.ToolDefinition {
-	// No tools are listed, so no schema reference is decoded and rendering cannot fail.
-	description, _ := CreateDescription(nil, DescriptionOptions{Models: options.Models})
+	description := CreateDescription(nil, DescriptionOptions{Models: options.Models})
 	return extension.ToolDefinition{
 		Name:             ToolName,
 		Label:            ToolName,

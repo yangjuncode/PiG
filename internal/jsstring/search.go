@@ -1,10 +1,21 @@
 // 中文导读：JS 字符串语义（UTF-16、code unit 操作）——search；职责：IndexOf implements String.indexOf with UTF-16 positions, including searches for a surrogate half inside a pair。
 package jsstring
 
-import "slices"
+import (
+	"slices"
+	"strings"
+)
 
 // IndexOf implements String.indexOf with UTF-16 positions, including searches for a surrogate half inside a pair.
 func IndexOf(text, search string, from int) int {
+	if isASCIIOnly(text) && isASCIIOnly(search) {
+		// Every unit of an ASCII string is one byte, so a byte index is the UTF-16 index and neither string needs its UTF-16 copy.
+		from = max(0, min(from, len(text)))
+		if index := strings.Index(text[from:], search); index >= 0 {
+			return from + index
+		}
+		return -1
+	}
 	units, needle := ToUTF16(text), ToUTF16(search)
 	from = max(0, min(from, len(units)))
 	for pos := from; pos+len(needle) <= len(units); pos++ {

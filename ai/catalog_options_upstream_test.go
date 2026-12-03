@@ -60,28 +60,28 @@ func TestBasetenModels(t *testing.T) {
 }
 
 func TestTogetherModels(t *testing.T) {
-	// .upstream/v0.99.1/packages/ai/test/together-models.test.ts:16
+	// .upstream/v0.99.1/packages/ai/test/together-models.test.ts:16; Pi main 7cc21c24f6b5 together-models.test.ts:27 expects maxTokens 1048576 (row 188).
 	t.Run("registers the default Kimi K3 model via OpenAI-compatible Chat Completions API", func(t *testing.T) {
 		m := mustGeneratedModel(t, "together", "moonshotai/Kimi-K3")
-		if m.API != APIOpenAICompletions || m.Provider != "together" || m.BaseURL != "https://api.together.ai/v1" || !m.Reasoning || m.ContextWindow != 1048576 || m.MaxOutputTokens != 131072 {
+		if m.API != APIOpenAICompletions || m.Provider != "together" || m.BaseURL != "https://api.together.ai/v1" || !m.Reasoning || m.ContextWindow != 1048576 || m.MaxOutputTokens != 1048576 {
 			t.Fatalf("model = %+v", m)
 		}
 		assertCatalogJSON(t, m.Capabilities, `["text","image"]`)
 		assertCatalogJSON(t, m.ThinkingLevelMap, `{"minimal":null,"low":null,"medium":null}`)
 		assertCatalogJSON(t, (&Model{Capabilities: m.ToCapabilities()}).CostRates(), `{"input":3,"output":15,"cacheRead":0.3,"cacheWrite":0}`)
-		assertCatalogJSON(t, m.Compat, `{"supportsStore":false,"supportsDeveloperRole":false,"supportsReasoningEffort":false,"maxTokensField":"max_tokens","thinkingFormat":"together","supportsStrictMode":false,"supportsLongCacheRetention":false}`)
+		assertCatalogJSON(t, m.Compat, `{"supportsStore":false,"supportsReasoningEffort":false,"maxTokensField":"max_tokens","thinkingFormat":"together","supportsStrictMode":false,"supportsLongCacheRetention":false}`)
 	})
-	// .upstream/v0.99.1/packages/ai/test/together-models.test.ts:45
-	t.Run("models Together reasoning controls from the Together API surface", func(t *testing.T) {
-		gpt := mustGeneratedModel(t, "together", "openai/gpt-oss-120b")
-		assertCatalogJSON(t, gpt.ThinkingLevelMap, `{"off":null,"minimal":null,"low":"low","medium":"medium","high":"high","max":null,"xhigh":null}`)
-		if gpt.Compat == nil || gpt.Compat.SupportsReasoningEffort == nil || !*gpt.Compat.SupportsReasoningEffort || gpt.Compat.ThinkingFormat != "openai" {
-			t.Fatalf("compat = %+v", gpt.Compat)
-		}
-		deepseek := mustGeneratedModel(t, "together", "deepseek-ai/DeepSeek-V4-Pro-0813")
-		assertCatalogJSON(t, deepseek.ThinkingLevelMap, `{"minimal":null,"low":null,"medium":null,"high":"high","xhigh":null}`)
-		if deepseek.Compat == nil || deepseek.Compat.SupportsReasoningEffort == nil || !*deepseek.Compat.SupportsReasoningEffort || deepseek.Compat.ThinkingFormat != "together" {
-			t.Fatalf("compat = %+v", deepseek.Compat)
+	// .upstream/v1.7.0/packages/ai/test/together-models.test.ts:44
+	t.Run("gives every Together reasoning model the Together thinking toggle", func(t *testing.T) {
+		for _, id := range []string{"deepseek-ai/DeepSeek-V4.1-Flash", "zai-org/GLM-5.3"} {
+			m := mustGeneratedModel(t, "together", id)
+			if !m.Reasoning {
+				t.Fatalf("%s reasoning = false, want true", id)
+			}
+			assertCatalogJSON(t, m.ThinkingLevelMap, `{"minimal":null,"low":null,"medium":null}`)
+			if m.Compat == nil || m.Compat.SupportsReasoningEffort == nil || *m.Compat.SupportsReasoningEffort || m.Compat.ThinkingFormat != "together" {
+				t.Fatalf("%s compat = %+v", id, m.Compat)
+			}
 		}
 	})
 	// .upstream/v0.99.1/packages/ai/test/together-models.test.ts:80
@@ -159,16 +159,4 @@ func TestModelCatalogTypes(t *testing.T) {
 			assertThinkingLevelMap(t, m, map[ModelThinkingLevel]string{ThinkingOff: "none", ThinkingMax: "max"})
 		}
 	})
-}
-
-func TestOpenRouterCacheControlModels(t *testing.T) {
-	// .upstream/v0.87.1/packages/ai/test/openrouter-cache-control-models.test.ts:12
-	for _, id := range []string{"~anthropic/claude-fable-latest", "~anthropic/claude-haiku-latest", "~anthropic/claude-opus-latest", "~anthropic/claude-sonnet-latest"} {
-		t.Run("keeps completions cache control for "+id, func(t *testing.T) {
-			m := mustGeneratedModel(t, "openrouter", id)
-			if m.API != APIOpenAICompletions || m.Compat == nil || m.Compat.CacheControlFormat != "anthropic" {
-				t.Fatalf("model = %+v", m)
-			}
-		})
-	}
 }

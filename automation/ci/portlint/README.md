@@ -4,6 +4,8 @@
 
 The driver (`main.go`, `run.go`) loads the module with its tests, runs every pass, drops findings under `//portlint:allow`, and compares the rest with `baseline.toml`. The baseline is a ratchet: a finding it does not list fails, and an entry with no matching finding fails, so a fix deletes its entry in the same change. Never add an entry for new code.
 
+The driver lists the module's packages, then loads and analyzes them 40 at a time, two batches at once (`batchSize` and `scanWorkers` in `run.go`), with each package's imports read from compiler export data rather than type-checked from source. The checks read only the package they run on, so a batch's syntax trees and type tables are garbage when it is done, and the gate's peak memory is a few batches' trees (about 3.5 GB) instead of the whole module's (about 12 GB). A smaller batch or one worker lowers the peak and lengthens the run.
+
 ```sh
 make port-lint                                   # the gate (also in make check and ci-drift)
 go run ./automation/ci/portlint -report          # counts per check and every finding
@@ -41,7 +43,7 @@ The JSON checks (`mapkeyorder`, `nilslicenull`, `jsonescape`) cover `encoding/js
 | `numbers` | MED | integer division, float-to-int conversion and `strconv` parsing in ported files | `parseInt`/`Number`/`Math.floor` edge cases |
 | `fusedmuladd` | HIGH | a float `+`, `-`, `+=` or `-=` whose operand is an unconverted float product: written in the expression, held by a local variable whose reaching (SSA) definition is the product, or returned by a same-package function the compiler may inline. Scans every production file. Only `float64()`/`float32()` rounds; a power-of-two constant factor is exact and exempt, integer-valued exactness needs a `//portlint:allow` with the argument | fuzzy.ts `score += i * 0.1` on macOS arm64; review-ca-120c: OAuth expiry, cache-warmer savings, easter-egg `smooth()` fused across statements and inlined returns |
 | `clock` | LOW | `time.Now()` in a package that declares a `func() time.Time` seam | durable reservation order; fake-clock tests |
-| `asyncorder` | HIGH | `go` statement with no join in a file ported from an upstream file whose `test/parity/async-contracts.toml` contract is `microtask-ordering` | TaskAbort `setTimeout(0)` precondition; durable reservation order |
+| `asyncorder` | HIGH | `go` statement with no join in a file ported from an upstream file whose `test/parity/ledgers/async-contracts.toml` contract is `microtask-ordering` | TaskAbort `setTimeout(0)` precondition; durable reservation order |
 | `golifetime` | MED | `time.After` in a loop, a looping `select` with no stop case, a goroutine with no context, WaitGroup, errgroup or channel | catalog refreshes after Close |
 | `gorecover` | MED | fan-out goroutine with no deferred `recover` | websearch fan-outs |
 | `doubleclose` | MED | `close` of a field channel in a function with no Once, lock or CAS guard | double close flake |
@@ -61,6 +63,7 @@ The JSON checks (`mapkeyorder`, `nilslicenull`, `jsonescape`) cover `encoding/js
 | `testisolation` | HIGH | `os.UserHomeDir`, `os.Setenv` of a home or agent-directory variable, or a partial `t.Setenv` set before starting a child, in a package whose `TestMain` does not call `testenv.ScopeTempDir` | 2026-10-06 `auth.json` wipe; #163 |
 | `hotpathjson` | MED | `encoding/json`, `extensions/sdk/json` and `orderedjson` Marshal/Unmarshal/NewEncoder/NewDecoder, and a `map[string]any` literal or `make`, inside a function whose doc comment carries `//pig:hotpath` (a function that runs once per event, frame, token or turn; sweep pattern P3) | complexity-audit hotpath-sweep: rpcAgentEvent and makeEventHandler marshal by reflection per event |
 | `hotpathalloc` | LOW | `fmt.Sprint*`, `slices.Clone`/`maps.Clone`/`bytes.Clone`, `append([]T(nil), x...)` and `time.After`/`NewTimer`/`Tick` inside a `//pig:hotpath` function (sweep pattern P5) | complexity-audit hotpath-sweep: three clones of every published message per event, a timer per wait |
+| `sectioncheck` | HIGH | a check of state decided outside, or in an earlier section than, the section that acts on it, with no wait between (Pi does both in one turn): a guard before a `Section`/`Loop.Run`/`enter` whose closure acts on the guarded object and does not read that state again; a variable a section assigns from a state read and an `if` after the section tests before a field write or another section; a function that blocks and then reads state in a section for the value it returns. Safe forms: `Batch.CheckAct`, `awaitTail`, or the check inside the section. Intraprocedural: a section entered through another wrapper, a guard, act or wait in a callee, error-typed verdicts and decisions kept in a field are not seen | ListLoadHang (reader wake a section after its classification); `OpenRead.load` tested overtaken before the section that adopts |
 
 Mark a hot function with `//pig:hotpath` in its doc comment; the two `hotpath*` passes then flag what it allocates per call. A hit is fixed at the source or recorded in `baseline.toml` until it is.
 

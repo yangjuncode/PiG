@@ -3,6 +3,7 @@ package ai
 
 // Ports packages/ai/src/api/openai-responses.ts.
 // Ports packages/ai/src/api/openai-responses-shared.ts.
+// Ports packages/ai/src/api/openai-codex-responses.ts (buildRequestBody: the Codex request member order and reasoning).
 
 import (
 	"bytes"
@@ -14,15 +15,21 @@ import (
 	"io"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"time"
 	"unsafe"
 
 	"github.com/MichaelKinsy/PiG/internal/jsjson"
 	"github.com/MichaelKinsy/PiG/internal/jsnumber"
+	"github.com/MichaelKinsy/PiG/internal/jsonparse"
+	"github.com/MichaelKinsy/PiG/internal/jsstring"
 
 	"github.com/MichaelKinsy/PiG/internal/coding/pigidentity"
 	"github.com/MichaelKinsy/PiG/internal/jsonstringify"
+	"github.com/MichaelKinsy/PiG/internal/jsonwire"
+	"github.com/MichaelKinsy/PiG/internal/orderedjson"
 )
 
 // ─── Config ──────────────────────────────────────────────────────────────────
@@ -53,6 +60,9 @@ type OpenAIResponsesConfig struct {
 	SamplingParams map[string]any
 	// SamplingParamsByThinkingLevel overrides SamplingParams for the effective thinking level.
 	SamplingParamsByThinkingLevel SamplingParamsByThinkingLevel
+	// SamplingParamsOrder and SamplingParamsByThinkingLevelOrder are Model.SamplingParamsOrder and Model.SamplingParamsByThinkingLevelOrder.
+	SamplingParamsOrder                []string
+	SamplingParamsByThinkingLevelOrder map[ModelThinkingLevel][]string
 	// ThinkingLevelMap supplies an explicit map when selected ModelMetadata is absent.
 	ThinkingLevelMap ThinkingLevelMap
 	// APIKeyHeader is the header name used for the API key.
@@ -144,24 +154,40 @@ const configurationUpdateRequestEffort = "medium"
 
 // configurationUpdateEffort is upstream getConfigurationUpdateEffort: the mapped effort to send in configuration_update
 // items, or "" to send it as reasoning.effort. It needs the model's supportsMidConvoEffort compat and a requested level;
-// Sign in with ChatGPT rejects the items.
+// Sign in with ChatGPT rejects the items, and Azure does not read it.
 func (p *openAIResponsesProvider) configurationUpdateEffort(compat responsesCompat, opts StreamOptions, apiKey string) string {
-	// Only the openai-responses module reads it; the Azure and Codex modules do not.
-	if p.api() != APIOpenAIResponses || !compat.SupportsMidConvoEffort || p.isChatGPTSignIn(apiKey) {
+	if !compat.SupportsMidConvoEffort {
 		return ""
 	}
-	model := p.resolvedModel()
-	level := ModelThinkingLevel(opts.ReasoningEffort)
-	if level == "" && opts.Thinking != "" {
-		level = ClampThinkingLevel(model, ModelThinkingLevel(opts.Thinking))
-	}
-	if level == "" || level == ThinkingOff {
+	switch p.api() {
+	case APIOpenAIResponses:
+		if p.isChatGPTSignIn(apiKey) {
+			return ""
+		}
+		model := p.resolvedModel()
+		level := ModelThinkingLevel(opts.ReasoningEffort)
+		if level == "" && opts.Thinking != "" {
+			level = ClampThinkingLevel(model, ModelThinkingLevel(opts.Thinking))
+		}
+		if level == "" || level == ThinkingOff {
+			return ""
+		}
+		if mapped, ok := model.ThinkingLevelMap[level]; ok && mapped != nil {
+			return *mapped
+		}
+		return string(level)
+	case APIOpenAICodexResponses:
+		requested := cmp.Or(opts.ReasoningEffort, strings.TrimPrefix(string(opts.Thinking), string(ThinkingOff)))
+		if requested == "" {
+			return ""
+		}
+		if effort := resolveCodexReasoningEffort(p.resolvedModel(), requested); effort != nil {
+			return *effort
+		}
+		return ""
+	default:
 		return ""
 	}
-	if mapped, ok := model.ThinkingLevelMap[level]; ok && mapped != nil {
-		return *mapped
-	}
-	return string(level)
 }
 
 // isChatGPTSignIn reports whether apiKey is a Sign in with ChatGPT access token: OpenAI API keys start with `sk-`, so a different credential sent directly to OpenAI is one.
@@ -193,12 +219,14 @@ type responsesCompat struct {
 	SupportsExplicitPromptCacheMode bool
 	SupportsToolSearch              bool
 	SupportsMidConvoEffort          bool
+	PromptCacheKeyMode              PromptCacheKeyMode
 }
 
 func getResponsesCompat(compat *OpenAIResponsesCompat, strictModeDefault bool) responsesCompat {
 	out := responsesCompat{
 		SupportsLongCacheRetention: true,
 		SupportsStrictMode:         strictModeDefault,
+		PromptCacheKeyMode:         PromptCacheKeyAuto,
 	}
 	if compat == nil {
 		return out
@@ -217,6 +245,7 @@ func getResponsesCompat(compat *OpenAIResponsesCompat, strictModeDefault bool) r
 	out.SupportsExplicitPromptCacheMode = compat.SupportsExplicitPromptCacheMode != nil && *compat.SupportsExplicitPromptCacheMode
 	out.SupportsToolSearch = compat.SupportsToolSearch != nil && *compat.SupportsToolSearch
 	out.SupportsMidConvoEffort = compat.SupportsMidConvoEffort != nil && *compat.SupportsMidConvoEffort
+	out.PromptCacheKeyMode = cmp.Or(compat.PromptCacheKeyMode, PromptCacheKeyAuto)
 	return out
 }
 
@@ -280,6 +309,64 @@ type ResponsesInputItem struct {
 
 	// For type=configuration_update
 	Reasoning *respReasoningEffort `json:"reasoning,omitempty"`
+
+	// stored is a replayed item as JSON.stringify writes the object its stored text holds: Pi pushes JSON.parse(thinkingSignature) into
+	// the input (openai-responses-shared.ts:337-338), so the item goes out with the members it was stored with, in their order.
+	stored json.RawMessage
+}
+
+// MarshalJSON writes the item with its members in the order Pi creates them.
+func (item ResponsesInputItem) MarshalJSON() ([]byte, error) {
+	return jsstring.MarshalKeepingSurrogates(item.wire())
+}
+
+// wire is the value MarshalJSON writes. The two items of a client tool search are the literals of openai-responses-shared.ts:251-264:
+// type, call_id, execution, status, then arguments or tools.
+func (item ResponsesInputItem) wire() any {
+	switch {
+	case item.stored != nil:
+		return item.stored
+	case item.Type == "tool_search_call":
+		return struct {
+			Type      string          `json:"type"`
+			CallID    string          `json:"call_id"`
+			Execution string          `json:"execution"`
+			Status    string          `json:"status"`
+			Arguments json.RawMessage `json:"arguments"`
+		}{item.Type, item.CallID, item.Execution, item.Status, item.Arguments}
+	case item.Type == "tool_search_output":
+		return struct {
+			Type      string          `json:"type"`
+			CallID    string          `json:"call_id"`
+			Execution string          `json:"execution"`
+			Status    string          `json:"status"`
+			Tools     []ResponsesTool `json:"tools,omitempty"` //portlint:allow emptydrop the item exists only for a system message that adds tools (openai-responses-shared.ts:233-235)
+		}{item.Type, item.CallID, item.Execution, item.Status, item.Tools}
+	case item.Type == "function_call":
+		// Match openai-responses-shared.ts replayedCall order: type, id, call_id, name, status, namespace, arguments (Pi 69a699348).
+		return struct {
+			Type      string          `json:"type"`
+			ID        string          `json:"id,omitempty"`
+			CallID    string          `json:"call_id,omitempty"`
+			Name      string          `json:"name,omitempty"`
+			Status    string          `json:"status,omitempty"`
+			Namespace string          `json:"namespace,omitempty"`
+			Arguments json.RawMessage `json:"arguments,omitempty"`
+		}{item.Type, item.ID, item.CallID, item.Name, item.Status, item.Namespace, item.Arguments}
+	case item.Type == "custom_tool_call":
+		// Match openai-responses-shared.ts replayedCall order: type, id, call_id, name, status, namespace, input (Pi 69a699348).
+		return struct {
+			Type      string `json:"type"`
+			ID        string `json:"id,omitempty"`
+			CallID    string `json:"call_id,omitempty"`
+			Name      string `json:"name,omitempty"`
+			Status    string `json:"status,omitempty"`
+			Namespace string `json:"namespace,omitempty"`
+			Input     string `json:"input,omitempty"`
+		}{item.Type, item.ID, item.CallID, item.Name, item.Status, item.Namespace, item.Input}
+	}
+	type fields ResponsesInputItem
+	return fields(item)
 }
 
 // respReasoningEffort is the reasoning member of a configuration_update item.
@@ -312,7 +399,8 @@ func (t ResponsesTool) MarshalJSON() ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return json.Marshal(wire)
+	// The name and the description are written as JSON.stringify writes them: a lone UTF-16 surrogate as its escape (openai-responses-shared.ts:386-393).
+	return jsstring.MarshalKeepingSurrogates(wire)
 }
 
 // responsesToolWire is the value ResponsesTool's MarshalJSON writes.
@@ -376,8 +464,7 @@ type respRequest struct {
 	ToolChoice           any               `json:"tool_choice,omitempty"`
 	Reasoning            *respReasoning    `json:"reasoning,omitempty"`
 	Include              []string          `json:"include,omitempty"`
-	// Instructions, Text and ParallelToolCalls are Codex members.
-	Instructions      string            `json:"instructions,omitempty"`
+	// Text and ParallelToolCalls are Codex members.
 	Text              map[string]string `json:"text,omitempty"`
 	ParallelToolCalls *bool             `json:"parallel_tool_calls,omitempty"`
 
@@ -387,7 +474,7 @@ type respRequest struct {
 
 // MarshalJSON writes the body in the member order of the builder that made it.
 func (req respRequest) MarshalJSON() ([]byte, error) {
-	return marshalStringify(req.wire())
+	return jsstring.MarshalKeepingSurrogates(req.wire())
 }
 
 // wire is the value MarshalJSON writes.
@@ -400,22 +487,21 @@ func (req respRequest) wire() any {
 		Model                string            `json:"model"`
 		Store                *bool             `json:"store,omitempty"`
 		Stream               bool              `json:"stream"`
-		Instructions         string            `json:"instructions,omitempty"`
 		Input                json.RawMessage   `json:"input"`
 		Text                 map[string]string `json:"text,omitempty"`    //portlint:allow emptydrop always the one-member {verbosity} object (openai-codex-responses.ts:560, openai_responses.go:1295)
 		Include              []string          `json:"include,omitempty"` //portlint:allow emptydrop always ["reasoning.encrypted_content"] (openai-codex-responses.ts:561)
 		PromptCacheKey       string            `json:"prompt_cache_key,omitempty"`
 		ToolChoice           any               `json:"tool_choice,omitempty"`
 		ParallelToolCalls    *bool             `json:"parallel_tool_calls,omitempty"`
+		MaxOutputTokens      int               `json:"max_output_tokens,omitempty"`
 		Temperature          *float64          `json:"temperature,omitempty"`
 		ServiceTier          string            `json:"service_tier,omitempty"`
 		Tools                []ResponsesTool   `json:"tools,omitempty"` //portlint:allow emptydrop Pi sets tools only when requestTools is non-empty (openai-codex-responses.ts:575-581)
 		Reasoning            *respReasoning    `json:"reasoning,omitempty"`
-		MaxOutputTokens      int               `json:"max_output_tokens,omitempty"`
 		PromptCacheRetention string            `json:"prompt_cache_retention,omitempty"`
 		PromptCacheOptions   map[string]string `json:"prompt_cache_options,omitempty"` //portlint:allow emptydrop getPromptCacheOptions returns a non-empty object or undefined (openai-responses.ts:106-112)
-	}{req.Model, req.Store, req.Stream, req.Instructions, req.Input, req.Text, req.Include, req.PromptCacheKey, req.ToolChoice, req.ParallelToolCalls,
-		req.Temperature, req.ServiceTier, req.Tools, req.Reasoning, req.MaxOutputTokens, req.PromptCacheRetention, req.PromptCacheOptions}
+	}{req.Model, req.Store, req.Stream, req.Input, req.Text, req.Include, req.PromptCacheKey, req.ToolChoice, req.ParallelToolCalls,
+		req.MaxOutputTokens, req.Temperature, req.ServiceTier, req.Tools, req.Reasoning, req.PromptCacheRetention, req.PromptCacheOptions}
 }
 
 // ─── SSE event types ─────────────────────────────────────────────────────────
@@ -461,6 +547,8 @@ type respResponseObj struct {
 	ServiceTier       string           `json:"service_tier,omitempty"`
 	Error             *respError       `json:"error,omitempty"`
 	IncompleteDetails *respIncomplete  `json:"incomplete_details,omitempty"`
+	// InputTransformations carries response.input_transformations (Pi 03de604b8).
+	InputTransformations any `json:"input_transformations,omitempty"`
 }
 
 type respUsage struct {
@@ -541,10 +629,12 @@ func (p *openAIResponsesProvider) resolveResponsesModel() (*GeneratedModel, bool
 func (p *openAIResponsesProvider) samplingModel(opts StreamOptions) *Model {
 	resolved := p.resolvedModel()
 	return &Model{
-		ProviderMeta:                  ProviderMetadata{Reasoning: p.cfg.IsReasoning || opts.IsReasoning},
-		ThinkingLevelMap:              resolved.ThinkingLevelMap,
-		SamplingParams:                p.cfg.SamplingParams,
-		SamplingParamsByThinkingLevel: p.cfg.SamplingParamsByThinkingLevel,
+		ProviderMeta:                       ProviderMetadata{Reasoning: p.cfg.IsReasoning || opts.IsReasoning},
+		ThinkingLevelMap:                   resolved.ThinkingLevelMap,
+		SamplingParams:                     p.cfg.SamplingParams,
+		SamplingParamsByThinkingLevel:      p.cfg.SamplingParamsByThinkingLevel,
+		SamplingParamsOrder:                p.cfg.SamplingParamsOrder,
+		SamplingParamsByThinkingLevelOrder: p.cfg.SamplingParamsByThinkingLevelOrder,
 	}
 }
 
@@ -577,25 +667,36 @@ func (p *openAIResponsesProvider) resolvedModel() *Model {
 	return model
 }
 
+// resolveCodexReasoningEffort is openai-codex-responses.ts resolveReasoningEffort:
+// provider-native effort for a requested level, or nil when the model takes no reasoning field for it.
+func resolveCodexReasoningEffort(model *Model, requested string) *string {
+	levels := model.ThinkingLevelMap
+	if requested == "none" {
+		if off, ok := levels[ThinkingOff]; ok {
+			return off
+		}
+		return new("none")
+	}
+	if mapped := levels[ModelThinkingLevel(requested)]; mapped != nil {
+		return mapped
+	}
+	return new(requested)
+}
+
 // applyCodexReasoning is openai-codex-responses.ts buildRequestBody's reasoning: a given effort is mapped through the model's levels ("none" through
 // its off entry) and sent unless that maps to null, with the summary defaulting to "auto"; with no effort a reasoning model whose off is not null sends
 // its off effort. A summary alone requests nothing.
-func (p *openAIResponsesProvider) applyCodexReasoning(req *respRequest, opts StreamOptions) {
+func (p *openAIResponsesProvider) applyCodexReasoning(req *respRequest, opts StreamOptions, requestEffortBaseline string) {
 	model := p.resolvedModel()
 	levels := model.ThinkingLevelMap
 	// streamSimple's reasoning level (already clamped to the model) is the effort unless it is off.
 	requested := cmp.Or(opts.ReasoningEffort, strings.TrimPrefix(string(opts.Thinking), string(ThinkingOff)))
 	if requested != "" {
 		var effort *string
-		if requested == "none" {
-			effort = new("none")
-			if off, ok := levels[ThinkingOff]; ok {
-				effort = off
-			}
-		} else if mapped := levels[ModelThinkingLevel(requested)]; mapped != nil {
-			effort = mapped
+		if requestEffortBaseline != "" {
+			effort = new(requestEffortBaseline)
 		} else {
-			effort = new(requested)
+			effort = resolveCodexReasoningEffort(model, requested)
 		}
 		if effort != nil {
 			req.Reasoning = &respReasoning{Effort: *effort, Summary: cmp.Or(opts.ReasoningSummary, "auto")}
@@ -753,8 +854,6 @@ type responsesOutputText struct {
 
 // ConvertResponsesMessagesOptions mirrors upstream ConvertResponsesMessagesOptions (openai-responses-shared.ts:124).
 type ConvertResponsesMessagesOptions struct {
-	// IncludeSystemPrompt nil is true: the transcript's leading system message becomes the first input item.
-	IncludeSystemPrompt *bool
 	// GrammarToolInputProperties maps a grammar tool's name to the argument property its custom input carries.
 	GrammarToolInputProperties map[string]string
 	// SupportsMidConvoSystemMessages sends later system messages in place; otherwise they fold into the leading prompt.
@@ -767,6 +866,9 @@ type ConvertResponsesMessagesOptions struct {
 	// with its recorded level (ProviderThinkingLevel), and one with this effort at the end, so earlier input never
 	// changes (openai-responses-shared.ts convertResponsesMessages configurationUpdateEffort).
 	ConfigurationUpdateEffort string
+	// EffortBaseline, when set to "initial", pins the first effort to the top-level request baseline
+	// and emits configuration_update items only when the effort changes (Pi a588a7bc4, #12437).
+	EffortBaseline string
 }
 
 // responsesMessageConverter holds what convertResponsesMessages reads from its model and options.
@@ -968,15 +1070,34 @@ func (state *responsesToolChanges) systemMessageInstruction(message SystemMessag
 
 // convertMessages converts messages as a whole transcript with every tool declared at the request's top level.
 func (p *openAIResponsesProvider) convertMessages(messages []Message, grammarProps map[string]string) ([]ResponsesInputItem, error) {
-	return p.messageConverter(getResponsesCompat(p.cfg.Compat, p.cfg.StrictModeDefault), grammarProps).convertAnchored(messages, ResolveTranscriptTools(messages, TranscriptToolSupportNone), true)
+	return p.messageConverter(getResponsesCompat(p.cfg.Compat, p.cfg.StrictModeDefault), grammarProps).convertAnchored(messages, ResolveTranscriptTools(messages, TranscriptToolSupportNone))
 }
 
 // convertAnchored converts the whole transcript, the leading system message included. transcriptTools is
 // ResolveTranscriptTools over it: the first FoldedSystemMessages system messages leave their tool changes to the request's
-// tool list, every later one carries its own in place. The leading system message's text is written only with
-// includeSystemPrompt; its tools are declared either way.
-func (c responsesMessageConverter) convertAnchored(messages []Message, transcriptTools TranscriptTools, includeSystemPrompt bool) ([]ResponsesInputItem, error) {
+// tool list, every later one carries its own in place.
+func (c responsesMessageConverter) convertAnchored(messages []Message, transcriptTools TranscriptTools) ([]ResponsesInputItem, error) {
+	items, _, err := c.convertAnchoredWithBaseline(messages, transcriptTools)
+	return items, err
+}
+
+func (c responsesMessageConverter) convertAnchoredWithBaseline(messages []Message, transcriptTools TranscriptTools) ([]ResponsesInputItem, string, error) {
 	items := []ResponsesInputItem{}
+	var requestEffortBaseline string
+	var previousEffort string
+	shouldEmitConfigUpdate := func(effort string) bool {
+		if c.options.EffortBaseline == "initial" {
+			if previousEffort == effort {
+				return false
+			}
+			previousEffort = effort
+			if requestEffortBaseline == "" {
+				requestEffortBaseline = effort
+				return false
+			}
+		}
+		return true
+	}
 	messageIndex := 0
 	systemIndex := 0
 	supportsImages := c.supportsImages
@@ -990,17 +1111,15 @@ func (c responsesMessageConverter) convertAnchored(messages []Message, transcrip
 			anchorsToolChanges := systemIndex >= transcriptTools.FoldedSystemMessages
 			systemIndex++
 			if anchorsToolChanges {
-				additions, err := c.systemToolAdditions(&changes, message, fmt.Sprintf("system:%d", messageIndex))
+				additions, err := c.systemToolAdditions(&changes, message, "system:"+strconv.Itoa(messageIndex))
 				if err != nil {
-					return nil, err
+					return nil, "", err
 				}
 				items = append(items, additions...)
 			}
-			if !isLeadingSystemMessage || includeSystemPrompt {
-				if text := changes.systemMessageInstruction(message, isLeadingSystemMessage, anchorsToolChanges); text != "" {
-					content, _ := json.Marshal(sanitizeSurrogates(text))
-					items = append(items, ResponsesInputItem{Role: c.instructionRole, Content: content})
-				}
+			if text := changes.systemMessageInstruction(message, isLeadingSystemMessage, anchorsToolChanges); text != "" {
+				content, _ := json.Marshal(sanitizeSurrogates(text))
+				items = append(items, ResponsesInputItem{Role: c.instructionRole, Content: content})
 			}
 		case UserMessage:
 			var parts []any
@@ -1020,7 +1139,7 @@ func (c responsesMessageConverter) convertAnchored(messages []Message, transcrip
 			if len(parts) == 0 {
 				continue
 			}
-			content, _ := json.Marshal(parts)
+			content, _ := json.Marshal(parts) //portlint:allow nilslicenull len(parts) > 0 checked immediately above, so parts is never nil
 			items = append(items, ResponsesInputItem{Role: "user", Content: content})
 		case ToolResultMessage:
 			callID := message.ToolCallID
@@ -1041,22 +1160,34 @@ func (c responsesMessageConverter) convertAnchored(messages []Message, transcrip
 				switch block := block.(type) {
 				case ThinkingContent:
 					if block.ThinkingSignature != "" {
-						var reasoning ResponsesInputItem
-						if json.Unmarshal([]byte(block.ThinkingSignature), &reasoning) == nil && reasoning.Type == "reasoning" {
-							items = append(items, reasoning)
+						// output.push(JSON.parse(block.thinkingSignature)): whatever the stored text holds is the item, and text that
+						// does not parse ends the request with JSON.parse's SyntaxError (openai-responses-shared.ts:337-338).
+						stored, err := jsonstringify.Canonicalize([]byte(block.ThinkingSignature))
+						if err != nil {
+							if message := jsonparse.SyntaxError([]byte(block.ThinkingSignature)); message != nil {
+								return nil, "", errors.New(jsstring.FromUTF16(message))
+							}
+							return nil, "", err
 						}
+						// The members the converter reads; a stored value that is not an object of this shape has none.
+						var reasoning ResponsesInputItem
+						if json.Unmarshal(stored, &reasoning) != nil {
+							reasoning = ResponsesInputItem{}
+						}
+						reasoning.stored = stored
+						items = append(items, reasoning)
 					}
 				case TextContent:
 					text := sanitizeSurrogates(block.Text)
-					id := fmt.Sprintf("msg_pi_%d", messageIndex)
+					id := "msg_pi_" + strconv.Itoa(messageIndex)
 					if textBlockIndex > 0 {
-						id = fmt.Sprintf("msg_pi_%d_%d", messageIndex, textBlockIndex)
+						id = id + "_" + strconv.Itoa(textBlockIndex)
 					}
 					phase := ""
 					if signedID, signedPhase, ok := parseResponsesTextSignature(block.TextSignature); ok {
 						if signedID != "" {
 							id = signedID
-							if len(id) > 64 {
+							if jsstring.Length(id) > 64 {
 								id = "msg_" + ShortHash(id)
 							}
 						}
@@ -1082,15 +1213,16 @@ func (c responsesMessageConverter) convertAnchored(messages []Message, transcrip
 					if sameModel {
 						namespace = block.Namespace
 					}
+					// OpenAI returns tool calls with status "completed", so replay them the same way (#12367).
 					if isGrammar {
 						input, err := getGrammarToolInput(block.Name, block.Arguments, property)
 						if err != nil {
-							return nil, err
+							return nil, "", err
 						}
-						items = append(items, ResponsesInputItem{Type: "custom_tool_call", ID: itemID, CallID: callID, Name: block.Name, Namespace: namespace, Input: sanitizeSurrogates(input)})
+						items = append(items, ResponsesInputItem{Type: "custom_tool_call", ID: itemID, CallID: callID, Name: block.Name, Namespace: namespace, Status: "completed", Input: sanitizeSurrogates(input)})
 					} else {
 						arguments, _ := block.ArgumentsJSON()
-						items = append(items, ResponsesInputItem{Type: "function_call", ID: itemID, CallID: callID, Name: block.Name, Namespace: namespace, Arguments: quotedArgumentsJSON(arguments)})
+						items = append(items, ResponsesInputItem{Type: "function_call", ID: itemID, CallID: callID, Name: block.Name, Namespace: namespace, Status: "completed", Arguments: quotedArgumentsJSON(arguments)})
 					}
 				}
 			}
@@ -1098,7 +1230,9 @@ func (c responsesMessageConverter) convertAnchored(messages []Message, transcrip
 				continue
 			}
 			if c.options.ConfigurationUpdateEffort != "" && sameModel && message.ProviderThinkingLevel != "" {
-				items = slices.Insert(items, initialItemCount, configurationUpdateItem(message.ProviderThinkingLevel))
+				if shouldEmitConfigUpdate(message.ProviderThinkingLevel) {
+					items = slices.Insert(items, initialItemCount, configurationUpdateItem(message.ProviderThinkingLevel))
+				}
 			}
 		}
 		if !isLeadingSystemMessage {
@@ -1106,9 +1240,11 @@ func (c responsesMessageConverter) convertAnchored(messages []Message, transcrip
 		}
 	}
 	if c.options.ConfigurationUpdateEffort != "" {
-		items = append(items, configurationUpdateItem(c.options.ConfigurationUpdateEffort))
+		if shouldEmitConfigUpdate(c.options.ConfigurationUpdateEffort) {
+			items = append(items, configurationUpdateItem(c.options.ConfigurationUpdateEffort))
+		}
 	}
-	return items, nil
+	return items, requestEffortBaseline, nil
 }
 
 // configurationUpdateItem is a configuration_update input item that sets the reasoning effort from that point on.
@@ -1173,12 +1309,15 @@ func omitEmptyResponsesCallIDs(messages []Message) []Message {
 	return prepareProviderToolFlow(TranscriptContext{messages: blanked}).messages
 }
 
-// ConvertResponsesMessages converts a transcript to the Responses API "input" array for model: the leading system message (unless
-// options.IncludeSystemPrompt is false), user, assistant and tool-result messages, with tool-call ids normalized for the providers
-// in allowedToolCallProviders. Tools are declared as GetResponsesToolSupport says: in additional_tools items, in synthetic tool
-// search items, or not at all (the request's tool list carries them).
-// Ports packages/ai/src/api/openai-responses-shared.ts convertResponsesMessages.
-func ConvertResponsesMessages(model *Model, transcript TranscriptContext, allowedToolCallProviders map[string]bool, options ConvertResponsesMessagesOptions) ([]ResponsesInputItem, error) {
+// PreparedResponsesPrompt is the result of PrepareResponsesPrompt
+// (packages/ai/src/api/openai-responses-shared.ts prepareResponsesPrompt, Pi a588a7bc4).
+type PreparedResponsesPrompt struct {
+	Input                 []ResponsesInputItem
+	RequestTools          []ResponsesTool
+	RequestEffortBaseline string
+}
+
+func renderResponsesTranscript(model *Model, transcript TranscriptContext, allowedToolCallProviders map[string]bool, options ConvertResponsesMessagesOptions) ([]ResponsesInputItem, TranscriptTools, string, error) {
 	toolSupport := GetResponsesToolSupport(ResponsesToolSupportOptions{
 		SupportsMidConvoSystemMessages: options.SupportsMidConvoSystemMessages,
 		SupportsAdditionalTools:        options.SupportsAdditionalTools,
@@ -1198,7 +1337,46 @@ func ConvertResponsesMessages(model *Model, transcript TranscriptContext, allowe
 		allowedToolCallProviders: allowedToolCallProviders,
 		options:                  options,
 	}
-	return converter.convertAnchored(messages, transcriptTools, options.IncludeSystemPrompt == nil || *options.IncludeSystemPrompt)
+	input, baseline, err := converter.convertAnchoredWithBaseline(messages, transcriptTools)
+	if err != nil {
+		return nil, TranscriptTools{}, "", err
+	}
+	return input, transcriptTools, baseline, nil
+}
+
+// PrepareResponsesPrompt places transcript-derived declarations and effort changes consistently
+// in input items and top-level request fields
+// (packages/ai/src/api/openai-responses-shared.ts prepareResponsesPrompt, Pi a588a7bc4).
+func PrepareResponsesPrompt(model *Model, transcript TranscriptContext, allowedToolCallProviders map[string]bool, options ConvertResponsesMessagesOptions) (PreparedResponsesPrompt, error) {
+	input, transcriptTools, baseline, err := renderResponsesTranscript(model, transcript, allowedToolCallProviders, options)
+	if err != nil {
+		return PreparedResponsesPrompt{}, err
+	}
+	var requestTools []ResponsesTool
+	if len(transcriptTools.RequestTools) > 0 {
+		requestTools, err = ConvertResponsesTools(transcriptTools.RequestTools, options.ToolOptions)
+		if err != nil {
+			return PreparedResponsesPrompt{}, err
+		}
+	}
+	return PreparedResponsesPrompt{
+		Input:                 input,
+		RequestTools:          requestTools,
+		RequestEffortBaseline: baseline,
+	}, nil
+}
+
+// ConvertResponsesMessages converts a transcript to the Responses API "input" array for model: the leading system message,
+// user, assistant and tool-result messages, with tool-call ids normalized for the providers
+// in allowedToolCallProviders. Tools are declared as GetResponsesToolSupport says: in additional_tools items, in synthetic tool
+// search items, or not at all (the request's tool list carries them).
+// Ports packages/ai/src/api/openai-responses-shared.ts convertResponsesMessages.
+func ConvertResponsesMessages(model *Model, transcript TranscriptContext, allowedToolCallProviders map[string]bool, options ConvertResponsesMessagesOptions) ([]ResponsesInputItem, error) {
+	input, _, _, err := renderResponsesTranscript(model, transcript, allowedToolCallProviders, options)
+	if err != nil {
+		return nil, err
+	}
+	return input, nil
 }
 
 // responsesToolCallProviders lists the openai-responses providers whose models
@@ -1445,13 +1623,18 @@ func (p *openAIResponsesProvider) Stream(ctx context.Context, transcript Transcr
 	configurationUpdateEffort := p.configurationUpdateEffort(compat, opts, apiKey)
 	converter := p.messageConverter(compat, grammarProps)
 	converter.options.ConfigurationUpdateEffort = configurationUpdateEffort
-	// Codex sends the leading system message as `instructions`; its tools stay in the input either way.
-	msgs, err := converter.convertAnchored(messages, transcriptTools, !p.cfg.Codex)
+	if p.cfg.Codex {
+		converter.options.EffortBaseline = "initial"
+	}
+	// The system prompt goes into a leading developer item, not top-level `instructions`, as in Codex (#12273).
+	msgs, requestEffortBaseline, err := converter.convertAnchoredWithBaseline(messages, transcriptTools)
 	if err != nil {
 		return nil, err
 	}
 
-	inputJSON, marshalErr := json.Marshal(msgs)
+	// An item names a called tool, and the name can hold a lone UTF-16 surrogate that Pi does not sanitize (openai-responses-shared.ts convertResponsesMessages,
+	// the function_call item): the items are written as JSON.stringify writes them.
+	inputJSON, marshalErr := jsstring.MarshalKeepingSurrogates(msgs)
 	if marshalErr != nil {
 		return nil, fmt.Errorf("openai-responses: marshal input: %w", marshalErr)
 	}
@@ -1474,15 +1657,13 @@ func (p *openAIResponsesProvider) Stream(ctx context.Context, transcript Transcr
 	}
 	store := false
 	req.Store = &store
-	req.ServiceTier = opts.ServiceTier
+	// azure-openai-responses.ts buildParams (:204-262) writes its own request: no service tier, no cache retention or cache options, a
+	// prompt cache key whatever the retention, and max_output_tokens whatever the model's compat says.
+	azure := p.api() == APIAzureOpenAIResponses
+	if !azure {
+		req.ServiceTier = opts.ServiceTier
+	}
 	if p.cfg.Codex {
-		req.Instructions = "You are a helpful assistant."
-		// openai-codex-responses.ts buildParams reads the initial system message of the resolved transcript, before transformMessages drops an errored or aborted turn ahead of it.
-		if initial := borrowedInitialSystemMessage(resolvedMessages(transcript, compat.SupportsMidConvoSystemMessages)); initial != nil {
-			if prompt := GetCurrentSystemPrompt([]Message{*initial}); prompt != "" {
-				req.Instructions = prompt
-			}
-		}
 		req.Text = map[string]string{"verbosity": cmp.Or(opts.TextVerbosity, "low")}
 		req.ToolChoice = "auto"
 		parallel := true
@@ -1503,7 +1684,7 @@ func (p *openAIResponsesProvider) Stream(ctx context.Context, transcript Transcr
 		req.Tools = convertedTools
 	}
 	omitUnsupportedFields := p.isChatGPTSignIn(apiKey)
-	if !p.cfg.Codex && !omitUnsupportedFields && opts.MaxTokens > 0 && (p.cfg.Compat == nil || p.cfg.Compat.SupportsMaxOutputTokens == nil || *p.cfg.Compat.SupportsMaxOutputTokens) {
+	if !omitUnsupportedFields && opts.MaxTokens > 0 && (azure || p.cfg.Compat == nil || p.cfg.Compat.SupportsMaxOutputTokens == nil || *p.cfg.Compat.SupportsMaxOutputTokens) {
 		// OpenAI Responses rejects max_output_tokens below 16 (earendil-works/pi#6265).
 		req.MaxOutputTokens = max(opts.MaxTokens, openAIResponsesMinOutputTokens)
 	}
@@ -1514,7 +1695,7 @@ func (p *openAIResponsesProvider) Stream(ctx context.Context, transcript Transcr
 	// An omitted effort remains omitted; the model's off mapping controls the default request.
 	// upstream: packages/ai/src/api/openai-responses.ts:buildParams
 	if p.cfg.Codex {
-		p.applyCodexReasoning(&req, opts)
+		p.applyCodexReasoning(&req, opts, requestEffortBaseline)
 	} else if p.cfg.IsReasoning || opts.IsReasoning {
 		model := p.resolvedModel()
 		if model.Capabilities.MaxThinking == "" {
@@ -1571,11 +1752,11 @@ func (p *openAIResponsesProvider) Stream(ctx context.Context, transcript Transcr
 	if !p.cfg.Codex {
 		cacheRetention = string(resolveCompletionsCacheRetention(opts.CacheRetention, mergeProviderEnv(p.cfg.Env, opts.Env)))
 	}
-	if opts.SessionID != "" && cacheRetention != "none" {
+	if opts.SessionID != "" && (azure || cacheRetention != "none") && (p.cfg.Codex || compat.PromptCacheKeyMode != PromptCacheKeyDisabled) {
 		req.PromptCacheKey = ClampOpenAIPromptCacheKey(opts.SessionID)
 	}
 	// Retention and write policy do not depend on a session-affinity key.
-	if !p.cfg.Codex && !omitUnsupportedFields {
+	if !p.cfg.Codex && !azure && !omitUnsupportedFields {
 		if ret := getPromptCacheRetention(compat, cacheRetention); ret != nil {
 			req.PromptCacheRetention = *ret
 		}
@@ -1586,7 +1767,7 @@ func (p *openAIResponsesProvider) Stream(ctx context.Context, transcript Transcr
 	// Last so model and request sampling parameters override named request fields (openai-responses.ts:383-385 buildParams).
 	// openai-codex-responses.ts buildRequestBody applies no sampling parameters.
 	if !p.cfg.Codex {
-		if keys, samplingParams := resolveSamplingParamsInOrder(p.samplingModel(opts), responsesSamplingLevel(opts), opts.SamplingParams); samplingParams != nil {
+		if keys, samplingParams := resolveSamplingParamsInOrder(p.samplingModel(opts), responsesSamplingLevel(opts), opts.SamplingParams, opts.SamplingParamsOrder); samplingParams != nil {
 			assigned, err := assignSamplingParams(req, respRequestLiteralKeys, keys, samplingParams)
 			if err != nil {
 				return nil, fmt.Errorf("openai-responses: %w", err)
@@ -1594,8 +1775,27 @@ func (p *openAIResponsesProvider) Stream(ctx context.Context, transcript Transcr
 			payload = assigned
 		}
 	}
+	// Pi builds the client (Azure's base URL resolver) and Codex extracts the account id before it calls onPayload.
+	baseURL := p.cfg.BaseURL
+	if p.cfg.GetBaseURL != nil {
+		if u, err := p.cfg.GetBaseURL(ctx); err != nil {
+			// The resolver's own error is the rejection (azure-openai-config.ts throws it from the provider's stream setup).
+			return nil, err
+		} else if u != "" {
+			baseURL = u
+		}
+	}
+
+	accountID := ""
+	if p.cfg.Codex {
+		accountID = CodexAccountID(apiKey)
+		if accountID == "" {
+			return nil, errors.New("Failed to extract accountId from token")
+		}
+	}
+
 	if opts.OnPayload != nil {
-		next, err := opts.OnPayload(payload, &Model{ID: p.cfg.Model, ProviderMeta: ProviderMetadata{ProviderID: p.cfg.ProviderID}})
+		next, err := opts.OnPayload(payload, providerEventModel(p.cfg.ModelMetadata, p.api(), p.cfg.ProviderID, p.cfg.Model))
 		if err != nil {
 			return nil, fmt.Errorf("openai-responses: onPayload: %w", err)
 		}
@@ -1622,28 +1822,10 @@ func (p *openAIResponsesProvider) Stream(ctx context.Context, transcript Transcr
 	}
 	checkRequestSegments(ctx, APIOpenAIResponses, body)
 
-	baseURL := p.cfg.BaseURL
-	if p.cfg.GetBaseURL != nil {
-		if u, err := p.cfg.GetBaseURL(ctx); err != nil {
-			// The resolver's own error is the rejection (azure-openai-config.ts throws it from the provider's stream setup).
-			return nil, err
-		} else if u != "" {
-			baseURL = u
-		}
-	}
-
-	accountID := ""
-	if p.cfg.Codex {
-		accountID = CodexAccountID(apiKey)
-		if accountID == "" {
-			return nil, errors.New("Failed to extract accountId from token")
-		}
-	}
-
 	endpointURL := strings.TrimRight(baseURL, "/")
 	if !p.cfg.BaseURLIsEndpoint && !p.cfg.Codex {
 		var err error
-		if endpointURL, err = sdkBuildURL(baseURL, "/responses"); err != nil {
+		if endpointURL, err = openaiBuildURL(baseURL, "/responses"); err != nil {
 			return nil, err
 		}
 	} else if !p.cfg.BaseURLIsEndpoint {
@@ -1656,7 +1838,7 @@ func (p *openAIResponsesProvider) Stream(ctx context.Context, transcript Transcr
 		if cacheRetention != "none" {
 			cacheSessionID = opts.SessionID
 		}
-		webSocketStream, fallback, err := p.startCodexWebSocket(ctx, endpointURL, body.Bytes(), apiKey, accountID, cacheSessionID, grammarProps, opts)
+		webSocketStream, fallback, err := p.startCodexWebSocket(ctx, endpointURL, body.Bytes(), apiKey, accountID, cacheSessionID, grammarProps, configurationUpdateEffort, opts)
 		if err != nil {
 			return nil, err
 		}
@@ -1753,6 +1935,7 @@ func (p *openAIResponsesProvider) Stream(ctx context.Context, transcript Transcr
 		api = outputAPI(p.cfg.ModelMetadata, api)
 	}
 	builder := newObservedProviderBuilder(ctx, api, p.cfg.ProviderID, p.cfg.Model)
+	builder.transportCauseDetail = true
 	builder.modelCost = opts.ModelCost
 	builder.requestServiceTier = requestServiceTierOf(opts)
 	builder.setResponseMetadata("", "", "", configurationUpdateEffort, nil)
@@ -1764,6 +1947,7 @@ func (p *openAIResponsesProvider) Stream(ctx context.Context, transcript Transcr
 	requestContext, abort := context.WithCancel(httpReq.Context())
 	builder.abort = abort
 	httpReq = httpReq.WithContext(requestContext)
+	//portlint:allow asyncorder Pi's stream() starts a detached async IIFE and returns the stream (openai-responses.ts:164, :272); the stream owns this goroutine, which sends the request and runs the body pipeline as a turn of the stream's continuation executor (responseTurn in streamResponse), the ordering point with the consumer; coding's TestRPC33ObservationMatrix holds every observation of an immediate, delayed or held consumer of this API to Pi's, TestAzureResponsesTickOrder the ticks of the Azure rows
 	go builder.runResponse(func() error { return p.streamResponse(ctx, httpReq, opts, builder, grammarProps) })
 	return builder.stream, nil
 }
@@ -1772,9 +1956,18 @@ func (p *openAIResponsesProvider) streamResponse(ctx context.Context, httpReq *h
 	var resp *http.Response
 	var err error
 	var releaseRequest context.CancelFunc
+	var responseModel *Model
+	if onResp := opts.OnResponse; onResp != nil {
+		responseModel = &Model{ID: p.cfg.Model, ProviderMeta: ProviderMetadata{ProviderID: p.cfg.ProviderID, API: p.api()}}
+	}
 	if p.cfg.Codex {
 		resp, releaseRequest, err = p.doCodexSSERequest(httpReq, opts)
 	} else {
+		if onResp := opts.OnResponse; onResp != nil {
+			httpReq = httpReq.WithContext(withRetryErrorResponse(httpReq.Context(), func(r *http.Response) error {
+				return onResp(ctx, ProviderResponse{Status: r.StatusCode, Headers: headersToRecord(r.Header)}, responseModel)
+			}))
+		}
 		resp, err = providerHTTPClient(p.client, opts.Fetch).Do(httpReq)
 	}
 	if err != nil {
@@ -1795,6 +1988,11 @@ func (p *openAIResponsesProvider) streamResponse(ctx context.Context, httpReq *h
 	builder.managed = builder.managed || p.cfg.Codex
 	return builder.responseTurn(func() error {
 		if resp.StatusCode != http.StatusOK {
+			if !p.cfg.Codex {
+				if obsErr := observeProviderResponse(ctx, opts, resp, responseModel); obsErr != nil {
+					return obsErr
+				}
+			}
 			b, _ := readWebText(resp.Body)
 			if p.cfg.Codex {
 				return fmt.Errorf("openai-responses: HTTP %d: %s", resp.StatusCode, string(b))
@@ -1808,6 +2006,7 @@ func (p *openAIResponsesProvider) streamResponse(ctx context.Context, httpReq *h
 			if p.api() == APIAzureOpenAIResponses {
 				name = "Azure OpenAI"
 			}
+			noteFailureResponse(ctx, resp)
 			return openAIHTTPError(resp.StatusCode, b, name+" API error")
 		}
 		if !p.cfg.Codex {
@@ -1989,19 +2188,11 @@ func processResponsesStream(ctx context.Context, decoder providerSSEDecoder, bui
 		toolIndex    int
 		toolID       string
 		toolName     string
-		argsJSON     strings.Builder
-		// argsNotString is set while the slot's partialJson is still the truthy non-string `arguments` of its added item; a delta or an arguments.done event makes it a string.
-		argsNotString bool
-		customProp    string
-		customIn      string
-		// customGrown holds customIn's bytes, so a delta appends to them instead of copying them.
-		customGrown accumulatedString
-		grammarBuf  *grammarToolInputJSONBuffer
 	}
 	states := make(map[responsesSlotKey]*currentState)
 	reasoningBlocksByID := make(map[string]int)
 	nextToolIndex := 0
-	createState := func(outputIndex responsesSlotKey, item respOutputItem, rawItem json.RawMessage) *currentState {
+	createState := func(outputIndex responsesSlotKey, item respOutputItem, rawItem json.RawMessage, argumentsNotString bool) *currentState {
 		if item.Type == "message" && item.Phase == "final_answer" {
 			builder.partial.StopReason = StopReasonStop
 		}
@@ -2019,24 +2210,23 @@ func processResponsesStream(ctx context.Context, decoder providerSSEDecoder, bui
 			nextToolIndex++
 			state.toolID = responsesStreamedToolCallID(rawItem, item.Name)
 			state.toolName = item.Name
-			state.argsJSON.WriteString(item.Arguments)
 			builder.toolCallStart(streamToolCallDelta{index: state.toolIndex, id: state.toolID, name: state.toolName, namespace: item.Namespace,
-				initialJSON: item.Arguments, scratch: toolCallScratch{hasPartialJson: true, partialJson: item.Arguments}})
+				initialJSON: item.Arguments, initialUnparsed: argumentsNotString})
 		case "custom_tool_call":
 			state.toolIndex = nextToolIndex
 			nextToolIndex++
 			state.toolID = responsesStreamedToolCallID(rawItem, item.Name)
 			state.toolName = item.Name
-			state.customProp = grammarProps[item.Name]
-			if state.customProp == "" {
-				state.customProp = "input"
+			property := grammarProps[item.Name]
+			if property == "" {
+				property = "input"
 			}
+			input := ""
 			if item.Input != nil {
-				state.customIn = *item.Input
+				input = *item.Input
 			}
-			state.grammarBuf = &grammarToolInputJSONBuffer{}
 			builder.toolCallStart(streamToolCallDelta{index: state.toolIndex, id: state.toolID, name: state.toolName, namespace: item.Namespace,
-				initialArguments: JsonObject{state.customProp: state.customIn}, scratch: toolCallScratch{customInput: true, property: state.customProp}})
+				custom: newCustomToolInput(property, input)})
 		default:
 			return nil
 		}
@@ -2062,7 +2252,7 @@ func processResponsesStream(ctx context.Context, decoder providerSSEDecoder, bui
 
 		// processResponsesStream awaits the observer with any parsed value and then reads `event.type` (openai-responses-shared.ts:599-601): a null
 		// throws there, and a number, string, boolean or array matches no branch.
-		if top := strings.TrimLeft(data, " \t\r\n"); !codex && top != "" && top[0] != '{' && json.Valid([]byte(top)) {
+		if top := strings.TrimLeft(data, " \t\r\n"); !codex && top != "" && top[0] != '{' && jsonwire.Valid(top) {
 			if err := builder.observeProviderEvent([]byte(data)); err != nil {
 				builder.failUnfinished(StopReasonError, err)
 				return
@@ -2080,7 +2270,7 @@ func processResponsesStream(ctx context.Context, decoder providerSSEDecoder, bui
 			event = fast
 		} else {
 			text := jsjson.NormalizeIntegers([]byte(data))
-			if err := json.Unmarshal(text, &event); err != nil {
+			if err := jsstring.UnmarshalKeepingSurrogates(text, &event); err != nil {
 				normalized, normalizable := []byte(nil), false
 				// mapCodexEvents yields every event but its terminal and error ones unchanged into processResponsesStream (openai-codex-responses.ts:743-788),
 				// so a Codex event reads its members as openai-responses does.
@@ -2135,10 +2325,8 @@ func processResponsesStream(ctx context.Context, decoder providerSSEDecoder, bui
 			case "reasoning", "message", "function_call", "custom_tool_call":
 				delete(states, event.OutputIndex)
 			}
-			// createSlot stores `partialJson: item.arguments || ""` as it is; a delta then appends to its string form.
-			if state := createState(event.OutputIndex, item, rawItem); state != nil && item.Type == "function_call" {
-				state.argsNotString = responsesArgumentsNotString(event.Item)
-			}
+			// createSlot appends a truthy added `arguments` to the call's text as it is, without reading it when it is not a string.
+			createState(event.OutputIndex, item, rawItem, item.Type == "function_call" && responsesArgumentsNotString(event.Item))
 
 		case "response.reasoning_summary_text.delta", "response.reasoning_text.delta":
 			if state := states[event.OutputIndex]; state != nil && state.itemType == "reasoning" {
@@ -2157,8 +2345,6 @@ func processResponsesStream(ctx context.Context, decoder providerSSEDecoder, bui
 
 		case "response.function_call_arguments.delta":
 			if state := states[event.OutputIndex]; state != nil && state.itemType == "function_call" {
-				state.argsNotString = false
-				state.argsJSON.WriteString(event.Delta)
 				builder.toolCallDelta(streamToolCallDelta{index: state.toolIndex, id: state.toolID, name: state.toolName, argumentsDelta: event.Delta})
 			}
 
@@ -2168,42 +2354,32 @@ func processResponsesStream(ctx context.Context, decoder providerSSEDecoder, bui
 					builder.failUnfinished(StopReasonError, read.thrown)
 					return
 				}
-				state.argsNotString = false
-				previous := state.argsJSON.String()
-				if after, ok := strings.CutPrefix(event.Arguments, previous); ok && after != "" {
-					builder.toolCallDelta(streamToolCallDelta{index: state.toolIndex, argumentsDelta: after})
+				if delta, ok := builder.replaceToolCallArguments(state.toolIndex, event.Arguments); ok && delta != "" {
+					builder.pushToolCallDelta(state.toolIndex, delta)
 				}
-				state.argsJSON.Reset()
-				state.argsJSON.WriteString(event.Arguments)
-				builder.setToolCallFinal(state.toolIndex, "", event.Arguments, false)
 			}
 
 		case "response.custom_tool_call_input.delta":
 			if state := states[event.OutputIndex]; state != nil && state.itemType == "custom_tool_call" {
-				next := state.customGrown.append(state.customIn, event.Delta)
-				delta, ok, err := appendGrammarToolInputJSONDelta(state.grammarBuf, state.customProp, next, false)
-				state.customIn = next
+				delta, ok, err := builder.appendCustomToolCallInput(state.toolIndex, event.Delta)
 				if err != nil {
 					builder.failUnfinished(StopReasonError, fmt.Errorf("openai-responses: %w", err))
 					return
 				}
-				builder.setCustomToolCallInput(state.toolIndex, state.customProp, next, *state.grammarBuf)
 				if ok {
-					builder.toolCallDelta(streamToolCallDelta{index: state.toolIndex, id: state.toolID, name: state.toolName, argumentsDelta: delta})
+					builder.pushToolCallDelta(state.toolIndex, delta)
 				}
 			}
 
 		case "response.custom_tool_call_input.done":
 			if state := states[event.OutputIndex]; state != nil && state.itemType == "custom_tool_call" {
-				delta, ok, err := appendGrammarToolInputJSONDelta(state.grammarBuf, state.customProp, event.Input, true)
-				state.customIn = event.Input
+				delta, ok, err := builder.closeCustomToolCallInput(state.toolIndex, &event.Input)
 				if err != nil {
 					builder.failUnfinished(StopReasonError, fmt.Errorf("openai-responses: %w", err))
 					return
 				}
-				builder.setCustomToolCallInput(state.toolIndex, state.customProp, event.Input, *state.grammarBuf)
 				if ok {
-					builder.toolCallDelta(streamToolCallDelta{index: state.toolIndex, id: state.toolID, name: state.toolName, argumentsDelta: delta})
+					builder.pushToolCallDelta(state.toolIndex, delta)
 				}
 			}
 
@@ -2214,13 +2390,9 @@ func processResponsesStream(ctx context.Context, decoder providerSSEDecoder, bui
 				builder.failUnfinished(StopReasonError, err)
 				return
 			}
-			state := createState(event.OutputIndex, item, rawItem)
+			state := createState(event.OutputIndex, item, rawItem, false)
 			if state == nil || state.itemType != item.Type {
 				continue
-			}
-			// parseToolCallArguments(item.arguments || slot.block.partialJson) also reaches a non-string partialJson the added item left (:741).
-			if thrown == nil && item.Type == "function_call" && item.Arguments == "" && state.argsNotString {
-				thrown = errors.New("json?.trim is not a function")
 			}
 			if thrown != nil {
 				builder.failUnfinished(StopReasonError, thrown)
@@ -2253,28 +2425,20 @@ func processResponsesStream(ctx context.Context, decoder providerSSEDecoder, bui
 				}
 				builder.textBlockEnd(state.contentIndex, finalText.String(), responsesTextSignature(event.Item, &item))
 			case "function_call":
-				arguments := item.Arguments
-				if arguments == "" {
-					arguments = state.argsJSON.String()
-				}
-				if arguments == "" {
-					arguments = "{}"
-				}
-				builder.setToolCallFinal(state.toolIndex, item.Namespace, arguments, true)
+				builder.takeFunctionCallItem(state.toolIndex, item.Namespace, item.Arguments)
 				builder.endToolCall(state.toolIndex)
 			case "custom_tool_call":
-				finalInput := state.customIn
+				var finalInput *string
 				if item.Input != nil {
-					finalInput = *item.Input
+					finalInput = item.Input
 				}
-				delta, ok, err := appendGrammarToolInputJSONDelta(state.grammarBuf, state.customProp, finalInput, true)
+				delta, ok, err := builder.closeCustomToolCallInput(state.toolIndex, finalInput)
 				if err != nil {
 					builder.failUnfinished(StopReasonError, fmt.Errorf("openai-responses: %w", err))
 					return
 				}
-				builder.setCustomToolCallInput(state.toolIndex, state.customProp, finalInput, *state.grammarBuf)
 				if ok {
-					builder.toolCallDelta(streamToolCallDelta{index: state.toolIndex, id: state.toolID, name: state.toolName, argumentsDelta: delta})
+					builder.pushToolCallDelta(state.toolIndex, delta)
 				}
 				if item.Namespace != "" {
 					index := builder.toolCalls[state.toolIndex].contentIndex
@@ -2325,6 +2489,7 @@ func processResponsesStream(ctx context.Context, decoder providerSSEDecoder, bui
 					builder.partial.Content[contentIndex] = block
 				}
 			}
+			appendOpenAIReasoningRemovals(builder.partial, event.Response.InputTransformations)
 			var usage *Usage
 			if u := event.Response.Usage; u != nil {
 				cached := 0
@@ -2539,14 +2704,20 @@ func encodeResponsesTextSignature(id, phase string) string {
 }
 
 // unfinishedToolCallError refuses to hand over a completed tool-use message that holds a tool call whose output_item.done never arrived: its arguments may be cut off or mixed up,
-// for example when a non-compliant server omits output_index. Finished calls have their scratch buffers cleared (openai-responses-shared.ts processResponsesStream).
+// for example when a non-compliant server omits output_index (openai-responses-shared.ts processResponsesStream). A call is unfinished while the builder keeps its stream state.
 func unfinishedToolCallError(builder *assistantStreamBuilder) error {
 	if builder.partial.StopReason != StopReasonToolUse {
 		return nil
 	}
-	for _, block := range builder.partial.Content {
-		if call, ok := block.(ToolCall); ok && (call.scratch.hasPartialJson || call.scratch.customInput) {
-			return fmt.Errorf("OpenAI Responses stream completed with an unfinished tool call: %s (%s)", call.Name, call.ID)
+	for index, block := range builder.partial.Content {
+		call, ok := block.(ToolCall)
+		if !ok {
+			continue
+		}
+		for _, state := range builder.toolCalls {
+			if state.contentIndex == index {
+				return fmt.Errorf("OpenAI Responses stream completed with an unfinished tool call: %s (%s)", call.Name, call.ID)
+			}
 		}
 	}
 	return nil
@@ -2586,4 +2757,44 @@ func mapRespStatus(status, incompleteReason string) (StopReason, string) {
 // sampling parameter that overrode the request field (openai-responses.ts:196, openai-codex-responses.ts:674).
 func requestServiceTierOf(opts StreamOptions) string {
 	return opts.ServiceTier
+}
+
+// appendOpenAIReasoningRemovals records replayed reasoning items OpenAI withheld from the model,
+// leaving out turn_boundary removals (openai-responses-shared.ts appendReasoningRemovals).
+func appendOpenAIReasoningRemovals(output *AssistantMessage, raw any) {
+	items, ok := raw.([]any)
+	if !ok {
+		return
+	}
+	removals := make([]any, 0)
+	order := make([]*orderedjson.Object, 0)
+	for _, entry := range items {
+		obj, ok := entry.(map[string]any)
+		if !ok {
+			continue
+		}
+		if obj["type"] != "reasoning" || obj["action"] != "removed" || obj["reason"] == "turn_boundary" {
+			continue
+		}
+		projected := map[string]any{}
+		members := orderedjson.New()
+		for _, key := range []string{"type", "id", "action", "reason"} {
+			if value, exists := obj[key]; exists {
+				projected[key] = value
+				_ = members.SetValue(key, value)
+			}
+		}
+		removals = append(removals, projected)
+		order = append(order, members)
+	}
+	if len(removals) == 0 {
+		return
+	}
+	orderBytes, _ := json.Marshal(order)
+	details := newDiagnosticDetails()
+	details.set("transformations", removals, orderBytes)
+	AppendAssistantMessageDiagnostic(output, details.attach(AssistantMessageDiagnostic{
+		Type:      "openai_input_transformations",
+		Timestamp: time.Now().UnixMilli(), //portlint:allow clock openai-responses-shared.ts:851 `timestamp: Date.now()`; the package's clock seams belong to OAuth and backoff structs, not to diagnostics
+	}))
 }

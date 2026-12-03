@@ -71,6 +71,22 @@ func TestImplicitProjectTrustAfterReload(t *testing.T) {
 			t.Fatalf("decision = %v, want the saved false", decision)
 		}
 	})
+	// Pi 31ade0e0 (#10947): a project without trust-requiring resources that carries a saved Do not trust decision starts untrusted, stays armed for /reload,
+	// and when resources appear the untrusted project saves nothing over the decision.
+	t.Run("a saved Do not trust decision survives a reload that adds resources", func(t *testing.T) {
+		m, cwd := reloadTrustMode(t, "cwd")
+		if err := NewProjectTrustStore(m.opts.AgentDir).Set(cwd, new(false)); err != nil {
+			t.Fatal(err)
+		}
+		m.opts.SettingsManager.SetProjectTrusted(false)
+		addProjectResource(t, cwd)
+		if m.maybeSaveImplicitProjectTrustAfterReload() {
+			t.Fatal("saved trust for a project the saved decision left untrusted")
+		}
+		if decision, _ := NewProjectTrustStore(m.opts.AgentDir).Get(cwd); decision == nil || *decision {
+			t.Fatalf("decision = %v, want the saved false", decision)
+		}
+	})
 	t.Run("not armed or untrusted saves nothing", func(t *testing.T) {
 		m, cwd := reloadTrustMode(t, "")
 		addProjectResource(t, cwd)
@@ -128,7 +144,7 @@ func TestModelsJSONErrorIsShown(t *testing.T) {
 	}
 	m.opts.ModelRegistry = NewModelRegistry(agentDir)
 	m.showModelsJSONError()
-	if text := reloadChatText(m); !strings.Contains(text, "Error: models.json error: Failed to parse models.json") {
+	if text := reloadChatText(m); !strings.Contains(text, "Warning: models.json error: Failed to parse models.json") {
 		t.Fatalf("transcript = %q", text)
 	}
 }
@@ -147,7 +163,7 @@ func TestInitNoticesFollowUpstreamOrder(t *testing.T) {
 	m.opts.ModelFallbackMessage = "FALLBACK"
 	m.showInitNotices()
 	text := reloadChatText(m)
-	order := []string{"DIAGNOSTIC", "Migrated credentials to auth.json: anthropic, openai", "models.json error:", "FALLBACK"}
+	order := []string{"DIAGNOSTIC", "Migrated credentials to auth.json: anthropic, openai", "FALLBACK"}
 	last := -1
 	for _, want := range order {
 		at := strings.Index(text, want)

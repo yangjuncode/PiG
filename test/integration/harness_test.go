@@ -3,15 +3,19 @@
 package integration
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/MichaelKinsy/PiG/internal/codingagent"
+	"github.com/MichaelKinsy/PiG/internal/testenv"
 )
 
 // harness manages a single tmux session running /tmp/pig-test.
@@ -19,12 +23,18 @@ type harness struct {
 	t       *testing.T
 	session string
 	bin     string
+	// pane is the process ID of the session's pane shell. tmux starts each pane's shell as the leader of a terminal session, so the program a test launches and everything that program starts belong to terminal session pane until one of them calls setsid.
+	pane int
+	// livePaneProcesses lists the processes of terminal session pane that have not exited. A test replaces it to see when kill begins to wait.
+	livePaneProcesses func(session int) ([]int, error)
 }
 
 func newHarness(t *testing.T) *harness {
 	t.Helper()
 	requireTmux(t)
 	bin := buildBinary(t)
+	// The first TempDir call registers the removal of the test's temporary directories, and cleanups run last in, first out. Calling it before registering kill makes kill run before that removal even when the test creates its first directory only after newHarness.
+	_ = t.TempDir()
 	id := randID()
 	session := "pig-it-" + id
 	cmd := tmuxCommand("new-session", "-d", "-s", session, "-x", "130", "-y", "36")
@@ -46,7 +56,12 @@ func newHarness(t *testing.T) *harness {
 		}
 		t.Logf("tmux has no extended-keys-format option (tmux 3.5+); using its default key format")
 	}
-	h := &harness{t: t, session: session, bin: bin}
+	pane, err := paneSessionID(session)
+	if err != nil {
+		_ = tmuxCommand("kill-session", "-t", session).Run()
+		t.Fatal(err)
+	}
+	h := &harness{t: t, session: session, bin: bin, pane: pane, livePaneProcesses: testenv.LiveSessionProcesses}
 	t.Cleanup(h.kill)
 	return h
 }
@@ -69,6 +84,13 @@ func (h *harness) startArgs(args []string, extraEnv ...string) {
 func (h *harness) startArgsAt(args []string, cwd string, extraEnv ...string) {
 	h.t.Helper()
 	h.startArgsWithProjectTrustAt(args, cwd, true, extraEnv...)
+}
+
+// startBinaryArgsAt is startArgsAt for another executable than the pig the tests built: a Piglet Binary runs in its place.
+func (h *harness) startBinaryArgsAt(bin string, args []string, cwd string, extraEnv ...string) {
+	h.t.Helper()
+	h.bin = bin
+	h.startArgsAt(args, cwd, extraEnv...)
 }
 
 func (h *harness) startArgsWithProjectTrust(args []string, trusted bool, extraEnv ...string) {
@@ -175,6 +197,9 @@ func (h *harness) capture() string {
 // interactiveReadyMarker is Pi's auto-compaction footer, painted in regular and fullscreen modes even with quietStartup. Startup help is optional and is not a readiness signal. Interaction assertions still prove that input dispatch and extension startup have completed.
 const interactiveReadyMarker = "(auto)"
 
+// hotkeysLastRow is the action text of the last row Pi's /hotkeys draws (interactive-mode.ts:6955-7023): the Navigation, Editing and Other tables come first, and an Extensions table follows only when an extension registers a shortcut. With none registered, that row is the bottom line of the chat, so it stays on screen after the earlier rows scroll off a pane, and it appears only once the command has dispatched. A row from an earlier table scrolls away.
+const hotkeysLastRow = "Run bash command (excluded from context)"
+
 // startupReadyWait bounds process spawn, resource loading and initial paint. Interaction waits stay short so a genuine hang still fails fast.
 const startupReadyWait = 30 * time.Second
 
@@ -201,8 +226,46 @@ func (h *harness) expectContains(timeout time.Duration, needles ...string) strin
 	return pane
 }
 
+// paneExitWait bounds how long kill waits for the session's processes to exit after tmux hangs them up.
+const paneExitWait = testenv.SessionExitWait
+
+// kill ends the session and returns once every process in it has exited; see hangUpSession.
 func (h *harness) kill() {
-	_ = tmuxCommand("kill-session", "-t", h.session).Run()
+	_ = hangUpSession(h.t, h.session, h.pane, h.livePaneProcesses)
+}
+
+// killSession is kill for a tmux session a test started without the harness. It looks the pane up at the call, so a session that is already gone is only hung up, and it returns the error of tmux kill-session.
+func killSession(t testing.TB, session string) error {
+	t.Helper()
+	pane, err := paneSessionID(session)
+	if err != nil {
+		return tmuxCommand("kill-session", "-t", session).Run()
+	}
+	return hangUpSession(t, session, pane, testenv.LiveSessionProcesses)
+}
+
+// hangUpSession ends the tmux session whose pane shell has process ID pane and returns once every process in it has exited; testenv.AwaitSessionExit states why a test waits for that. It returns the error of tmux kill-session; a process that does not exit, or a failure to list the processes, fails t.
+func hangUpSession(t testing.TB, session string, pane int, live func(session int) ([]int, error)) error {
+	t.Helper()
+	out, killErr := tmuxCommand("kill-session", "-t", session).CombinedOutput()
+	if killErr != nil {
+		killErr = fmt.Errorf("%w: %s", killErr, bytes.TrimSpace(out))
+	}
+	testenv.AwaitSessionExit(t, session, pane, live)
+	return killErr
+}
+
+// paneSessionID returns the ID of the terminal session that the pane shell of tmux session session leads; see harness.pane.
+func paneSessionID(session string) (int, error) {
+	out, err := tmuxCommand("list-panes", "-t", session, "-F", "#{pane_pid}").Output()
+	if err != nil {
+		return 0, fmt.Errorf("tmux list-panes -t %s: %w", session, err)
+	}
+	pane, err := strconv.Atoi(strings.TrimSpace(string(out)))
+	if err != nil {
+		return 0, fmt.Errorf("tmux pane_pid %q: %w", out, err)
+	}
+	return pane, nil
 }
 
 // buildBinary returns the cached path to a built ./cmd/pig binary.

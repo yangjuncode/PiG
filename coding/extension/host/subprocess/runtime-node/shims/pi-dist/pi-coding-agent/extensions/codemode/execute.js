@@ -4,7 +4,7 @@
  */
 import { CodemodeSandbox, loadQuickJSWasm, parseCodemodeSource, renderToolSample, toCodemodeIdentifier, } from "../../../pi-codemode/index.js";
 import { getCodemodeWorkerSpecifier, getQuickJSWasmPath } from "../../config.js";
-import { formatSize } from "../../core/tools/truncate.js";
+import { formatSize, sliceHead, sliceTail } from "../../core/tools/truncate.js";
 import { combineUsage } from "../../core/usage-totals.js";
 import { writeOutputFile } from "../../utils/output-files.js";
 import { Bm25Ranker, createToolSearchDocument, DEFAULT_TOOL_SEARCH_LIMIT } from "../tool-search/tool.js";
@@ -71,7 +71,7 @@ function releaseCodemodeWorker() {
 }
 const MODEL_TYPES = new Set(["chat", "image", "classifier"]);
 function truncateText(text, maxChars) {
-    return text.length > maxChars ? `${text.slice(0, maxChars - 3)}...` : text;
+    return text.length > maxChars ? `${sliceHead(text, maxChars - 3)}...` : text;
 }
 function previewArgs(args) {
     if (args === undefined)
@@ -203,6 +203,34 @@ function checkImagesContext(context) {
         throw fail(`context.input[${index}] must be a text or image block, got ${describeValue(block)}`);
     });
     return context;
+}
+const IMAGES_OPTION_KEYS = new Set(["aspectRatio", "size"]);
+/** Validate optional generation options from a script; unknown keys throw, so typos and request fields such as `apiKey` never pass silently. */
+function checkImagesOptions(options) {
+    if (options === undefined || options === null)
+        return undefined;
+    const fail = (problem) => new Error(`models.generateImages() ${problem}. Expected options: { aspectRatio?, size? }. See "Generate images" in ${CODEMODE_DOCS_PATH}.`);
+    if (typeof options !== "object" || Array.isArray(options)) {
+        throw fail(`expects an options object as its third argument, got ${describeValue(options)}`);
+    }
+    const record = options;
+    const unknownKey = Object.keys(record).find((key) => !IMAGES_OPTION_KEYS.has(key));
+    if (unknownKey !== undefined)
+        throw fail(`does not accept options.${unknownKey}`);
+    const checked = {};
+    if (record.aspectRatio !== undefined) {
+        if (typeof record.aspectRatio !== "string" || record.aspectRatio.trim().length === 0) {
+            throw fail(`options.aspectRatio must be a non-empty string, got ${describeValue(record.aspectRatio)}`);
+        }
+        checked.aspectRatio = record.aspectRatio.trim();
+    }
+    if (record.size !== undefined) {
+        if (typeof record.size !== "string" || record.size.trim().length === 0) {
+            throw fail(`options.size must be a non-empty string, got ${describeValue(record.size)}`);
+        }
+        checked.size = record.size.trim();
+    }
+    return Object.keys(checked).length > 0 ? checked : undefined;
 }
 /** Runs at most `limit` calls at once, in call order. */
 function createLimiter(limit) {
@@ -395,8 +423,8 @@ async function truncateOutput(items, maxTokens) {
     const headChars = Math.floor(budget / 2);
     const tailChars = budget - headChars;
     const removed = combined.length - headChars - tailChars;
-    const head = combined.slice(0, headChars);
-    const tail = tailChars > 0 ? combined.slice(-tailChars) : "";
+    const head = sliceHead(combined, headChars);
+    const tail = sliceTail(combined, tailChars);
     let text = `Warning: truncated output (original token count: ${Math.ceil(combined.length / CHARS_PER_TOKEN)})\nTotal output lines: ${combined.split("\n").length}\n\n${head}…${Math.ceil(removed / CHARS_PER_TOKEN)} tokens truncated…${tail}`;
     const spilled = await spillOutput(combined);
     text +=
@@ -729,11 +757,14 @@ function createModelGlobals(models, toolCallId, calls, publish, addUsage, addGen
             return model === undefined ? undefined : toModelInfo(model);
         },
         "models.classify": (args, { signal }) => runModelCall("models.classify", "classifier", args, checkClassifierContext, (resolved, context) => models.classify(resolved, context, { signal })),
-        "models.generateImages": (args, { signal }) => runModelCall("models.generateImages", "image", args, checkImagesContext, async (resolved, context) => {
-            const result = await models.generateImages(resolved, context, { signal });
-            addGeneratedImages(result.output.filter((block) => block.type === "image").length);
-            return result;
-        }),
+        "models.generateImages": (args, { signal }) => {
+            const [, , rawOptions] = args;
+            return runModelCall("models.generateImages", "image", args, (context) => ({ context: checkImagesContext(context), options: checkImagesOptions(rawOptions) }), async (resolved, { context, options }) => {
+                const result = await models.generateImages(resolved, context, { ...options, signal });
+                addGeneratedImages(result.output.filter((block) => block.type === "image").length);
+                return result;
+            });
+        },
     };
     return Object.entries(implementations).map(([name, execute]) => ({ name, spread: true, execute }));
 }

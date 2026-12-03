@@ -3,6 +3,8 @@
 // 中文导读：Go 扩展 SDK 的宽度计算——grapheme_iter。
 package widthx
 
+// Ports packages/tui/src/utils.ts (the grapheme walk behind visibleWidth, sliceByColumn and wrapTextWithAnsi)
+
 import (
 	"unicode/utf8"
 )

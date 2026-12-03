@@ -1,4 +1,5 @@
 // 中文导读：CLI 层：RPC UI 面。
+// Ports packages/coding-agent/src/modes/rpc/rpc-mode.ts (the extension UI context: dialog requests and extension_ui_response handling).
 package cli
 
 import (
@@ -14,6 +15,7 @@ import (
 
 	"github.com/MichaelKinsy/PiG/coding/extension"
 	"github.com/MichaelKinsy/PiG/internal/codingagent"
+	"github.com/MichaelKinsy/PiG/internal/jsstring"
 )
 
 // rpcUIResponse is an extension_ui_response as Pi reads it: `value` and `confirmed` are whatever JSON the client sent (rpc-mode.ts:137-150 `"value" in r ? r.value : undefined`,
@@ -38,6 +40,7 @@ func (r rpcUIResponse) cancelled() bool {
 	case '"':
 		return string(raw) != `""`
 	case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+		//portlint:allow numbers raw is a valid JSON number token, which ParseFloat reads as JSON.parse does; overflow is ±Inf (truthy in JS too) and -0 is falsy in both (rpc-mode.ts response.cancelled)
 		number, _ := strconv.ParseFloat(string(raw), 64)
 		return number != 0
 	}
@@ -62,7 +65,7 @@ func (r rpcUIResponse) stringValue() (string, error) {
 		return "", err
 	}
 	var text string
-	if json.Unmarshal(raw, &text) != nil {
+	if jsstring.UnmarshalKeepingSurrogates(raw, &text) != nil {
 		return "", context.Canceled
 	}
 	return text, nil
@@ -125,6 +128,10 @@ func newRPCUIContext(output func(any)) *rpcUIContext {
 func (u *rpcUIContext) request(ctx context.Context, request rpcUIRequest, opts extension.ExtensionUIDialogOptions) (rpcUIResponse, error) {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	// rpc-mode.ts:101: a dialog whose signal is already aborted resolves its default before any request is written.
+	if err := ctx.Err(); err != nil {
+		return rpcUIResponse{}, err
 	}
 	id := uuid.NewString()
 	request.Type = "extension_ui_request"

@@ -1,3 +1,5 @@
+//go:build !pig_strip_bedrock_converse_stream
+
 package coding
 
 import (
@@ -29,9 +31,10 @@ func TestBedrockWithoutAnAWSSignalNeedsAuthLikePi(t *testing.T) {
 		t.Fatal(err)
 	}
 	done := make(chan struct{})
+	eventsCh := session.Events()
 	go func() {
 		defer close(done)
-		for event := range session.Events() {
+		for event := range eventsCh {
 			AcknowledgeEvent(event)
 		}
 	}()

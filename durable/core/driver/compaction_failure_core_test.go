@@ -5,8 +5,10 @@ package driver_test
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -130,79 +132,62 @@ func TestCoreAFailedBlockingCompactionFailsTheRunAndIsRecorded(t *testing.T) {
 			t.Fatalf("provider calls = %d, want 2 (first turn and summary, no request after the failed compaction)", pending)
 		}
 		live := r.live(t)
-		if failure := live.CompactionFailure; failure == nil || failure.Reason != "threshold" || failure.Error != "Summarization failed: bad request" || live.Compactions != nil {
+		if failure := live.CompactionFailure; failure == nil || failure.Trigger != "threshold" || failure.Error != "Summarization failed: bad request" || live.Compactions != nil {
 			t.Fatalf("live compactionFailure %+v, compactions %+v", live.CompactionFailure, live.Compactions)
 		}
 	})
 }
 
-// harness-compaction.test.ts:1007 over the core and the reference: compaction_end carries a failed compaction's error, the agent
-// events' snapshot carries pi.live.compactionFailure, and a compaction that produces a summary removes it and ends without an
-// error.
+// harness-compaction.test.ts:1009 over the core and the reference: pi.live.compactionFailure is recorded in the commit that
+// ends the compaction, a late watch starts with it, and a compaction that produces a summary removes it in the commit that ends it.
 func TestCoreACompactionFailureIsVisibleUntilASummaryIsProduced(t *testing.T) {
 	eachEngine(t, func(t *testing.T, core bool) {
 		r := openCompactionFailureRig(t, core,
 			ai.FauxStaticStep(ai.FauxResponse{StopReason: "error", ErrorMessage: "bad request"}),
 			ai.FauxStaticStep(ai.FauxResponse{Content: []ai.FauxContentBlock{ai.FauxText("SUMMARY")}, StopReason: "stop"}),
 		)
-		var mu sync.Mutex
-		var events []harness.AgentEvent
-		stream, err := harness.WatchEvents(t.Context(), r.h, r.root.Id())
-		if err != nil {
-			t.Fatal(err)
-		}
-		stream.Start(func(_ context.Context, batch []harness.AgentEvent) error {
-			mu.Lock()
-			defer mu.Unlock()
-			events = append(events, batch...)
-			return nil
-		})
-		endOf := func(taskId durable.TaskId) (harness.CompactionEndEvent, bool) {
-			mu.Lock()
-			defer mu.Unlock()
-			for _, event := range events {
-				if end, ok := event.(harness.CompactionEndEvent); ok && end.TaskId == taskId {
-					return end, true
-				}
-			}
-			return harness.CompactionEndEvent{}, false
-		}
-		waitEnd := func(taskId durable.TaskId) harness.CompactionEndEvent {
+		views := viewHistory(t, r.h, r.root.Id())
+		// ended is the value that drops the compaction of taskId from pi.live.compactions; the views arrive on the core's own
+		// goroutine, so a test waits for it.
+		ended := func(taskId durable.TaskId) harness.LiveState {
 			t.Helper()
-			for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(5 * time.Millisecond) {
-				if end, ok := endOf(taskId); ok {
-					return end
-				}
-				if time.Now().After(deadline) {
-					t.Fatalf("no compaction_end for task %d", taskId)
-				}
+			listsTask := func(state harness.LiveState) bool {
+				return slices.ContainsFunc(state.Compactions, func(status harness.CompactionStatus) bool { return status.TaskId == taskId })
 			}
+			var index int
+			var states []harness.LiveState
+			pollUntil(t, fmt.Sprintf("the value that ends the compaction of task %d", taskId), func() bool {
+				states = views.Live()
+				index = liveIndexAfter(states, slices.IndexFunc(states, listsTask), func(state harness.LiveState) bool { return !listsTask(state) })
+				return index >= 0
+			})
+			return states[index]
 		}
 		r.firstTurn(t)
 		expectUnansweredModelError(t, r.submit(t, strings.Repeat("y", 500)), "Compaction failed: Summarization failed: bad request")
 		recorded := r.live(t).CompactionFailure
-		if recorded == nil || recorded.Reason != "threshold" || recorded.Error != "Summarization failed: bad request" {
+		if recorded == nil || recorded.Trigger != "threshold" || recorded.Error != "Summarization failed: bad request" {
 			t.Fatalf("compactionFailure = %+v", recorded)
 		}
-		if end := waitEnd(recorded.TaskId); end.TaskId != recorded.TaskId || end.Reason != "threshold" || end.Error == nil || *end.Error != "Summarization failed: bad request" {
-			t.Fatalf("compaction_end = %+v", end)
+		if got := ended(recorded.TaskId).CompactionFailure; got == nil || *got != *recorded {
+			t.Fatalf("the value that ends the compaction has compactionFailure %+v, want %+v", got, recorded)
 		}
-		reopened, err := harness.WatchEvents(t.Context(), r.h, r.root.Id())
+		late, err := r.root.Watch(t.Context(), nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := reopened.Snapshot.CompactionFailure; got == nil || *got != *recorded {
-			t.Fatalf("snapshot compactionFailure = %+v, want %+v", got, recorded)
+		if got := liveValue(t, late.Value()).CompactionFailure; got == nil || *got != *recorded {
+			t.Fatalf("a late watch's compactionFailure = %+v, want %+v", got, recorded)
 		}
-		if _, err := reopened.Stop(); err != nil {
+		if _, err := late.Stop(); err != nil {
 			t.Fatal(err)
 		}
 		manual, err := r.root.Compact(t.Context(), nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if end := waitEnd(manual); end.Error != nil || end.Reason != "manual" {
-			t.Fatalf("a produced summary ended with %+v", end)
+		if got := ended(manual).CompactionFailure; got != nil {
+			t.Fatalf("the commit that ended the compaction kept the failure: %+v", got)
 		}
 		if err := r.h.WaitForIdle(t.Context()); err != nil {
 			t.Fatal(err)
@@ -210,9 +195,7 @@ func TestCoreACompactionFailureIsVisibleUntilASummaryIsProduced(t *testing.T) {
 		if failure := r.live(t).CompactionFailure; failure != nil {
 			t.Fatalf("a summary left compactionFailure = %+v", failure)
 		}
-		if _, err := stream.Stop(); err != nil {
-			t.Fatal(err)
-		}
+		views.Detach()
 	})
 }
 
@@ -285,7 +268,7 @@ func TestCoreAFaultedBlockingCompactionFailsTheRunAndIsRecorded(t *testing.T) {
 		r.models.SetProvider(&restored)
 		live := r.live(t)
 		failure := live.CompactionFailure
-		if failure == nil || failure.Reason != "threshold" || failure.Error == "" || live.Compactions != nil {
+		if failure == nil || failure.Trigger != "threshold" || failure.Error == "" || live.Compactions != nil {
 			t.Fatalf("live compactionFailure %+v, compactions %+v", failure, live.Compactions)
 		}
 		const strictJSON = "Value contains a non-finite number and is not strict JSON"
@@ -324,7 +307,7 @@ func TestCorePerModelCompactionOverrideSetsTheBlockingThreshold(t *testing.T) {
 			)
 			policy := thresholdPolicy()
 			policy.Enabled = new(false)
-			policy.ModelOverrides = map[string]durable.CompactionPolicyOverride{key: {Enabled: new(true)}}
+			policy.ModelOverrides = durable.NewCompactionOverrides(durable.CompactionModelOverride{Model: key, Override: durable.CompactionPolicyOverride{Enabled: new(true)}})
 			r.changeSettings(func(settings *harness.HarnessSettings) { settings.Compaction = policy })
 			r.firstTurn(t)
 			if second := r.submit(t, strings.Repeat("y", 500)); second.Status != durable.SubmissionDone {
@@ -334,6 +317,33 @@ func TestCorePerModelCompactionOverrideSetsTheBlockingThreshold(t *testing.T) {
 			if want := key == "faux/faux-1"; compacted != want {
 				t.Fatalf("override %s: compacted %v (provider calls %d), want %v", key, compacted, r.faux.CallCount(), want)
 			}
+		}
+	})
+}
+
+// harness-compaction.test.ts "skips overflow compaction when the conversation turns compaction off" (and the threshold with it) over the
+// core and the reference: a conversation whose own settings turn compaction off is neither compacted before its request (the
+// blocking threshold) nor after an overflow, though the Harness-wide policy enables it.
+func TestCoreAConversationThatTurnsCompactionOffIsNeverCompacted(t *testing.T) {
+	eachEngine(t, func(t *testing.T, core bool) {
+		r := openCompactionFailureRig(t, core,
+			ai.FauxStaticStep(ai.FauxResponse{StopReason: "error", ErrorMessage: "prompt is too long: 250000 tokens > 200000 maximum"}),
+			ai.FauxStaticStep(ai.FauxResponse{Content: []ai.FauxContentBlock{ai.FauxText("SUMMARY")}, StopReason: "stop"}),
+		)
+		if err := r.root.Configure(t.Context(), harness.AgentChange{Compaction: harness.SetTo(durable.CompactionSettings{Enabled: new(false)})}); err != nil {
+			t.Fatal(err)
+		}
+		r.firstTurn(t)
+		second := r.submit(t, strings.Repeat("y", 500))
+		if second.Status != durable.SubmissionUnanswered {
+			t.Fatalf("second turn %+v, want unanswered by the overflow", second)
+		}
+		// The first turn and the overflowed request are the only provider calls: no summary request was made.
+		if calls := r.faux.CallCount(); calls != 2 {
+			t.Fatalf("%d provider calls, want 2", calls)
+		}
+		if live := r.live(t); live.Compactions != nil {
+			t.Fatalf("compactions %+v, want none", live.Compactions)
 		}
 	})
 }

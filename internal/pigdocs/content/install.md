@@ -9,7 +9,7 @@ On macOS, Linux or Android with Termux (arm64 only), install the latest release 
 `curl -fsSL https://pi-in-go.dev/install.sh | sh`; in Termux it installs the
 `android-arm64` release into `$PREFIX/bin`. Or download an archive from
 [GitHub Releases](https://github.com/MichaelKinsy/PiG/releases). Windows
-support is a preview. From a source checkout, build it with Go 1.27.3. Go 1.27 release binaries for macOS require macOS 13 or later:
+support is a preview. From a source checkout, build it with Go 1.27.4. Go 1.27 release binaries for macOS require macOS 13 or later:
 
 ```bash
 go build -o bin/pig ./cmd/pig
@@ -34,11 +34,12 @@ npx @pi-in-go/pig --version
 Termux) as
 an optional dependency, and Node.js runs only a small launcher. Do not install
 with `--omit=optional` or `--no-optional`, which leaves the binary out. Update
-with `npm update -g @pi-in-go/pig` and uninstall with
-`npm uninstall -g @pi-in-go/pig`. `pig update` does not replace an
-npm-installed binary; update through npm.
+with `npm update -g @pi-in-go/pig` or `pig update` (which runs
+`npm install -g --ignore-scripts --min-release-age=0 @pi-in-go/pig@<version>`
+when the global install is writable), and uninstall with
+`npm uninstall -g @pi-in-go/pig`.
 
-Install the command with Go 1.26 or newer, without a source checkout:
+Install the command with Go 1.27 or newer, without a source checkout (an older Go, 1.21 or newer, downloads the toolchain `go.mod` names unless `GOTOOLCHAIN=local`):
 
 ```bash
 go install github.com/MichaelKinsy/PiG/cmd/pig@latest
@@ -47,7 +48,7 @@ go install github.com/MichaelKinsy/PiG/cmd/pig@latest
 Use an exact version for a reproducible installation:
 
 ```bash
-go install github.com/MichaelKinsy/PiG/cmd/pig@v0.2.0
+go install github.com/MichaelKinsy/PiG/cmd/pig@v0.9.0
 ```
 
 Go writes the `pig` executable to `GOBIN`, or to the `bin` directory below the
@@ -59,25 +60,38 @@ running `go install` again. PiG does not treat a Go-installed executable as a
 standalone release download, so `pig update` refuses to replace it without a
 matching installation receipt.
 
-Each release tags the root module (`v0.2.0`) and the nested Go extension SDK
-module (`extensions/sdk/v0.2.0`) on the same commit; `go install` needs both.
+Each release tags the root module (`v0.8.0`) and the nested Go extension SDK
+module (`extensions/sdk/v0.8.0`) on the same commit; `go install` needs both.
+
+Install or run the command with Nix:
+
+```bash
+nix run github:MichaelKinsy/PiG -- --version
+nix profile add github:MichaelKinsy/PiG
+```
+
+Nix before 2.30 and Lix spell the second command `nix profile install`.
+
+The Nix package wraps the command with `fd`, `ripgrep` and the clipboard
+commands. Extensions build and run with the toolchains on `PATH`, as in any
+other installation. Update the flake input to update it.
 
 After the project publishes a release, you can also download an artifact from
 its release page. Verify the published checksum before you place `pig` on
 `PATH`.
 
-PiG stores user state under `~/.pig`. Set `PIG_HOME` only for an isolated config
+PiG stores user state under `~/.pig`, or under `$XDG_CONFIG_HOME/pig` when `XDG_CONFIG_HOME` is set. Set `PIG_HOME` only for an isolated config
 root, tests, or CI.
 
 ### Change what the install script does
 
-`install.sh` reads these environment variables. Set them on the `sh` side of the pipe, for example `curl -fsSL https://pi-in-go.dev/install.sh | PIG_VERSION=0.5.0 sh`.
+`install.sh` reads these environment variables. Set them on the `sh` side of the pipe, for example `curl -fsSL https://pi-in-go.dev/install.sh | PIG_VERSION=0.9.0 sh`.
 
 | Variable | Meaning |
 |---|---|
-| `PIG_VERSION` | Install this release (for example `0.5.0`) instead of the latest. |
+| `PIG_VERSION` | Install this release (for example `0.9.0`) instead of the latest. |
 | `PIG_INSTALL_DIR` | Directory that receives `pig`. The default is `$HOME/.local/bin`, or `$PREFIX/bin` in Termux. |
-| `PIG_HOME` | PiG's settings directory, where the install receipt goes. The default is `~/.pig`. |
+| `PIG_HOME` | PiG's settings directory, where the install receipt goes. The default is `$XDG_CONFIG_HOME/pig` when `XDG_CONFIG_HOME` is set, else `~/.pig`. |
 | `PIG_API_BASE` | The API that names the latest release. The default is `https://pi-in-go.dev/api`. |
 | `PIG_LATEST_RELEASE_URL` | The page that redirects to the latest release, used when the API does not answer. |
 | `PIG_DOWNLOAD_BASE` | The release download root. The default is the GitHub Releases download URL of this repository. |
@@ -187,8 +201,8 @@ Piglet release records where each component comes from: binary, release
 closure, required `agentEnv`, or external mapping. Subprocess use does not create
 a different binary kind.
 
-Piglet Image is the OCI carrier when the Piglet needs an environment-complete
-runtime. Artifact startup never silently installs, pulls, logs in, or substitutes
+Piglet Image is the planned OCI carrier for a Piglet that needs an environment-complete
+runtime. It is not in this release; no command produces one. Artifact startup never silently installs, pulls, logs in, or substitutes
 an origin.
 
 ## 7. Set up an extension toolchain only when authoring/building

@@ -24,6 +24,8 @@ import (
 	"unicode/utf16"
 	"unicode/utf8"
 	"unsafe"
+
+	"github.com/MichaelKinsy/PiG/internal/jsstring"
 )
 
 const (
@@ -644,7 +646,11 @@ func (p *FauxProviderHandle) streamWithDeltas(turn *continuationTurn, ctx contex
 					return
 				}
 				state := builder.toolCalls[index]
-				state.arguments.WriteString(chunk)
+				// Partial arguments come from the same parser real providers use, so consumers see them grow.
+				call := builder.partial.Content[state.contentIndex].(ToolCall)
+				arguments, order := state.args.Append(chunk)
+				builder.showStreamedArguments(state.contentIndex, &call, state.args, arguments, order)
+				builder.partial.Content[state.contentIndex] = call
 				builder.push(ToolCallDeltaEvent{ContentIndex: state.contentIndex, Delta: chunk, Partial: builder.partial})
 			}
 			contentIndex := builder.toolCalls[index].contentIndex
@@ -755,14 +761,27 @@ func (pacer *fauxPacer) fired() { pacer.executor.postExternal(pacer.resolve) }
 
 func (pacer *fauxPacer) resolveScheduled() { pacer.scheduled.resolve(struct{}{}) }
 
+// splitByTokenSize ports faux.ts splitStringByTokenSize: chunks of tokenSize*4 UTF-16 units, the token size drawn per chunk from min to max. faux.ts slices a JavaScript string, so a chunk ends between two characters; a Go string is UTF-8, so the chunk ends at the first character boundary at or after its size (the 2 units of a character outside the Basic Multilingual Plane are never split, and a lone surrogate, in its 3-byte WTF-8 form, is 1 unit). A cut at a byte offset would end chunks inside a character: the partial arguments of a tool call that such a chunk extends are not valid text, which the stream's snapshots cannot share, so every one copied and checked all the arguments again.
 func splitByTokenSize(text string, minSize, maxSize int) []string {
 	if text == "" {
 		return []string{""}
 	}
 	var chunks []string
 	for index := 0; index < len(text); {
-		size := max(1, (minSize+rand.IntN(maxSize-minSize+1))*4)
-		end := min(index+size, len(text))
+		units := max(1, (minSize+rand.IntN(maxSize-minSize+1))*4)
+		end := index
+		for units > 0 && end < len(text) {
+			if text[end] < utf8.RuneSelf {
+				// The run of ASCII bytes the chunk may take: one unit each.
+				n := jsstring.ASCIIPrefix(text[end:min(len(text), end+units)])
+				end += n
+				units -= n
+				continue
+			}
+			char, size := jsstring.DecodeRuneInString(text[end:])
+			end += size
+			units -= utf16Units(char)
+		}
 		chunks = append(chunks, text[index:end])
 		index = end
 	}
@@ -845,12 +864,12 @@ func (p *FauxProviderHandle) estimateUsage(request TranscriptContext, options St
 			common += commonUTF16Prefix(a.Bytes(), b.Bytes())
 		}
 		usage.CacheRead = (common + 3) / 4
-		//portlint:allow numbers (n+3)/4 is Math.ceil(n / 4) for n >= 0 (faux.ts estimateTokens of promptText.slice(cachedChars))
-		usage.CacheWrite = (units - common + 3) / 4
-		usage.Input = max(0, tokens-usage.CacheRead)
+		usage.CacheWrite = max(0, tokens-usage.CacheRead)
 	} else {
 		usage.CacheWrite = tokens
 	}
+	// Every prompt token is either read from or written to the simulated cache (Pi f3fa8bd92).
+	usage.Input = 0
 	// The previous prompt's storage holds the next one; its messages are dropped so it does not keep them alive.
 	clear(previous)
 	entry.messages, entry.spare = current, previous[:0]

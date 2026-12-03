@@ -67,6 +67,7 @@ function applyModelOverride(model, override) {
                 output: override.cost.output ?? model.cost.output,
                 cacheRead: override.cost.cacheRead ?? model.cost.cacheRead,
                 cacheWrite: override.cost.cacheWrite ?? model.cost.cacheWrite,
+                imageOutput: override.cost.imageOutput ?? model.cost.imageOutput,
                 tiers: override.cost.tiers ?? model.cost.tiers,
             }
             : model.cost,
@@ -389,7 +390,7 @@ export function composeModelProvider(providerId, base, modelConfig, extension) {
         return simple
             ? api.streamSimple(model, context, options)
             : api.stream(model, context, options);
-    });
+    }, undefined, options?.signal);
     const provider = {
         id: providerId,
         name: extension?.name ?? config?.name ?? base?.name ?? extension?.oauth?.name ?? providerId,
@@ -398,6 +399,8 @@ export function composeModelProvider(providerId, base, modelConfig, extension) {
         auth: { ...(apiKey ? { apiKey } : {}), ...(oauth ? { oauth } : {}) },
         getModels: () => getAllModels().filter((model) => isModelType(model, "chat")),
         getAllModels,
+        // Extension hooks read context.credential, so they need the default credential refresh.
+        refreshModelsAuth: extension?.refreshModels || extension?.oauth?.modifyModels ? undefined : base?.refreshModelsAuth,
         refreshModels: base?.refreshModels || extension?.refreshModels || extension?.oauth?.modifyModels
             ? async (context) => {
                 await base?.refreshModels?.(context);

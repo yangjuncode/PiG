@@ -23,16 +23,17 @@ func TestCrossProviderHandoffUpstream(t *testing.T) {
 		{"openai-codex", "gpt-6.1-sol", "openai-codex-gpt-6.1-sol", ""}, {"github-copilot", "claude-sonnet-4.5", "copilot-claude-sonnet-4.5", ""}, {"github-copilot", "gpt-5.1-codex", "copilot-gpt-5.1-codex", ""},
 		{"github-copilot", "gemini-3-flash-preview", "copilot-gemini-3-flash-preview", ""}, {"github-copilot", "grok-code-fast-1", "copilot-grok-code-fast-1", ""},
 		{"amazon-bedrock", "global.anthropic.claude-sonnet-4-5-20250929-v1:0", "bedrock-claude-sonnet-4-5", ""}, {"xai", "grok-4.3", "xai-grok-4.3", ""}, {"cerebras", "zai-glm-4.7", "cerebras-zai-glm-4.7", ""},
-		{"cloudflare-workers-ai", "@cf/moonshotai/kimi-k2.6", "cloudflare-kimi-k2.6", ""}, {"cloudflare-ai-gateway", "workers-ai/@cf/moonshotai/kimi-k2.6", "cloudflare-gateway-kimi-k2.6", ""},
+		{"cloudflare-workers-ai", "@cf/zai-org/glm-5.3", "cloudflare-glm-5.3", ""}, {"cloudflare-ai-gateway", "workers-ai/@cf/zai-org/glm-5.3", "cloudflare-gateway-glm-5.3", ""},
 		{"cloudflare-ai-gateway", "claude-sonnet-4-5", "cloudflare-gateway-claude-sonnet-4-5", ""}, {"cloudflare-ai-gateway", "gpt-5.1", "cloudflare-gateway-gpt-5.1", ""},
 		{"groq", "openai/gpt-oss-120b", "groq-gpt-oss-120b", ""}, {"huggingface", "moonshotai/Kimi-K2.5", "huggingface-kimi-k2.5", ""}, {"together", "moonshotai/Kimi-K3", "together-kimi-k3", ""},
-		{"baseten", "zai-org/GLM-5.2", "baseten-glm-5.2", ""}, {"kimi-coding", "kimi-for-coding", "kimi-for-coding", ""}, {"meta", "muse-spark-1.3", "meta-muse-spark-1.3", ""}, {"mistral", "devstral-medium-latest", "mistral-devstral-medium", ""},
+		{"baseten", "zai-org/GLM-5.2", "baseten-glm-5.2", ""}, {"kimi-coding", "kimi-for-coding", "kimi-for-coding", ""}, {"meta", "muse-spark-1.3", "meta-muse-spark-1.3", ""}, {"mistral", "mistral-medium-latest", "mistral-medium", ""},
 		{"minimax", "MiniMax-M2.7", "minimax-m2.7", ""}, {"minimax-cn", "MiniMax-M2.7", "minimax-m2.7", ""},
 		{"opencode", "big-pickle", "zen-big-pickle", ""}, {"opencode", "claude-sonnet-4-5", "zen-claude-sonnet-4-5", ""}, {"opencode", "gemini-3-flash", "zen-gemini-3-flash", ""}, {"opencode", "glm-4.7-free", "zen-glm-4.7-free", ""},
 		{"opencode", "gpt-5.2-codex", "zen-gpt-5.2-codex", ""}, {"opencode", "minimax-m2.1-free", "zen-minimax-m2.1-free", ""}, {"opencode-go", "kimi-k2.5", "go-kimi-k2.5", ""}, {"opencode-go", "minimax-m2.5", "go-minimax-m2.5", ""},
 		{"xiaomi", "mimo-v2.6-pro", "xiaomi-mimo-v2.6-pro", ""}, {"xiaomi-token-plan-cn", "mimo-v2.6-pro", "xiaomi-token-plan-cn-mimo-v2.6-pro", ""}, {"xiaomi-token-plan-ams", "mimo-v2.6-pro", "xiaomi-token-plan-ams-mimo-v2.6-pro", ""}, {"xiaomi-token-plan-sgp", "mimo-v2.6-pro", "xiaomi-token-plan-sgp-mimo-v2.6-pro", ""},
 		{"qwen-token-plan", "qwen3.7-max", "qwen-token-plan-qwen3.7-max", ""}, {"qwen-token-plan-cn", "qwen3.7-max", "qwen-token-plan-cn-qwen3.7-max", ""}, {"qwen-token-plan-individual", "qwen3.8-max", "qwen-token-plan-individual-qwen3.8-max", ""},
 		{"qwen-token-plan-individual", "deepseek-v4-flash-0731", "qwen-token-plan-individual-deepseek-v4-flash-0731", ""}, {"qwen-token-plan-individual", "glm-5.2", "qwen-token-plan-individual-glm-5.2", ""},
+		{"qwen-token-plan-individual-cn", "qwen3.8-max", "qwen-token-plan-individual-cn-qwen3.8-max", ""}, {"qwen-token-plan-individual-cn", "deepseek-v4-flash-0731", "qwen-token-plan-individual-cn-deepseek-v4-flash-0731", ""}, {"qwen-token-plan-individual-cn", "glm-5.2", "qwen-token-plan-individual-cn-glm-5.2", ""},
 	}
 	tool := ai.ToolSchema{Name: "double_number", Description: "Doubles a number and returns the result", Parameters: map[string]any{"type": "object", "properties": map[string]any{"value": map[string]any{"type": "number", "description": "A number to double"}}, "required": []string{"value"}}}
 	services, err := coding.CreateAgentSessionServices(coding.CreateAgentSessionServicesOptions{CWD: t.TempDir(), AgentDir: t.TempDir()})
@@ -51,6 +52,10 @@ func TestCrossProviderHandoffUpstream(t *testing.T) {
 		model := *found
 		if pair.api != "" {
 			model.API = pair.api
+		}
+		if !ai.BuiltAPI(model.API) {
+			// A build with this API's pig_strip tag has no provider to hand a transcript to or from: the handoffs run among the kept providers.
+			continue
 		}
 		models[index] = model
 		provider := ai.NewFauxProvider(ai.FauxConfig{ProviderID: pair.provider, Model: pair.model})

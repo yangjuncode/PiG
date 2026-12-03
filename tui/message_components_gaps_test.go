@@ -29,7 +29,7 @@ func TestSummaryMessageCollapsedLinesUseThemeTokensAndTheConfiguredExpandKey(t *
 	withExpandKeyText(t, "ctrl+e")
 	theme := ActiveTheme()
 
-	branch := NewBranchSummaryMessageComponent(BranchSummaryMessage{Summary: "s"}, nil, 1)
+	branch := NewBranchSummaryMessageComponent(BranchSummaryMessage{Summary: "s"}, nil, 1, nil, "", "")
 	lines := branch.Render(80)
 	wantLabel := theme.Fg("customMessageLabel", "\x1b[1m[branch]\x1b[22m")
 	wantHint := theme.Fg("customMessageText", "Branch summary (") + theme.Fg("dim", "ctrl+e") + theme.Fg("customMessageText", " to expand)")
@@ -40,7 +40,7 @@ func TestSummaryMessageCollapsedLinesUseThemeTokensAndTheConfiguredExpandKey(t *
 		t.Errorf("branch hint %q not in %q", wantHint, lines)
 	}
 
-	skill := NewSkillInvocationMessageComponent(ParsedSkillBlock{Name: "pdf", Content: "c"}, nil, 1)
+	skill := NewSkillInvocationMessageComponent(ParsedSkillBlock{Name: "pdf", Content: "c"}, nil, 1, nil, "", "")
 	skillLines := skill.Render(80)
 	wantSkill := theme.Fg("customMessageLabel", "\x1b[1m[skill]\x1b[22m ") + theme.Fg("customMessageText", "pdf") + theme.Fg("dim", " (ctrl+e to expand)")
 	if !slices.ContainsFunc(skillLines, func(l string) bool { return strings.Contains(l, wantSkill) }) {
@@ -53,8 +53,8 @@ func TestSummaryMessageCollapsedLinesUseThemeTokensAndTheConfiguredExpandKey(t *
 	SetTheme("light")
 	branch.Invalidate()
 	skill.Invalidate()
-	freshBranch := NewBranchSummaryMessageComponent(BranchSummaryMessage{Summary: "s"}, nil, 1).Render(80)
-	freshSkill := NewSkillInvocationMessageComponent(ParsedSkillBlock{Name: "pdf", Content: "c"}, nil, 1).Render(80)
+	freshBranch := NewBranchSummaryMessageComponent(BranchSummaryMessage{Summary: "s"}, nil, 1, nil, "", "").Render(80)
+	freshSkill := NewSkillInvocationMessageComponent(ParsedSkillBlock{Name: "pdf", Content: "c"}, nil, 1, nil, "", "").Render(80)
 	if got := branch.Render(80); !slices.Equal(got, freshBranch) {
 		t.Errorf("branch summary after a theme change\n got %q\nwant %q", got, freshBranch)
 	}
@@ -84,7 +84,7 @@ func TestCustomMessageComponentLayoutRendererLifecycleAndLiveness(t *testing.T) 
 	t.Cleanup(func() { SetThemeByName(original) })
 	SetTheme("dark")
 
-	def := NewCustomMessageComponent(&CustomMessage{CustomType: "note", Content: "body"}, nil, nil, 3)
+	def := NewCustomMessageComponent(&CustomMessage{CustomType: "note", Content: "body"}, nil, nil, 3, nil, "", "")
 	lines := def.Render(20)
 	plain := make([]string, len(lines))
 	for i, line := range lines {
@@ -106,7 +106,7 @@ func TestCustomMessageComponentLayoutRendererLifecycleAndLiveness(t *testing.T) 
 		version++
 		renderedWith = append(renderedWith, options)
 		return &staticGapComponent{text: "custom-v" + string(rune('0'+version))}
-	}, nil, 2)
+	}, nil, 2, nil, "", "")
 	if got := stripANSILines(custom.Render(20)); !slices.Equal(got, []string{"", "custom-v1"}) {
 		t.Fatalf("custom render = %q", got)
 	}
@@ -128,7 +128,7 @@ func TestCustomMessageComponentLayoutRendererLifecycleAndLiveness(t *testing.T) 
 	}
 
 	live := &liveGapComponent{text: "live"}
-	liveMessage := NewCustomMessageComponent(&CustomMessage{CustomType: "note", Content: "body"}, func(*CustomMessage, MessageRenderOptions) Component { return live }, nil, 1)
+	liveMessage := NewCustomMessageComponent(&CustomMessage{CustomType: "note", Content: "body"}, func(*CustomMessage, MessageRenderOptions) Component { return live }, nil, 1, nil, "", "")
 	_ = liveMessage.Render(20)
 	liveMessage.NeedsRedraw()
 	if !liveMessage.SurfaceLive() {
@@ -147,7 +147,7 @@ func TestCustomMessageComponentLayoutRendererLifecycleAndLiveness(t *testing.T) 
 		t.Error("an invalidated message is not dirty")
 	}
 
-	panicking := NewCustomMessageComponent(&CustomMessage{CustomType: "note", Content: "body"}, func(*CustomMessage, MessageRenderOptions) Component { panic("renderer failed") }, nil, 1)
+	panicking := NewCustomMessageComponent(&CustomMessage{CustomType: "note", Content: "body"}, func(*CustomMessage, MessageRenderOptions) Component { panic("renderer failed") }, nil, 1, nil, "", "")
 	if got := stripANSILines(panicking.Render(20)); !slices.ContainsFunc(got, func(l string) bool { return strings.Contains(l, "[note]") }) {
 		t.Fatalf("a throwing renderer did not fall back to the default box: %q", got)
 	}
@@ -158,7 +158,7 @@ func TestCustomMessageComponentLayoutRendererLifecycleAndLiveness(t *testing.T) 
 func TestUserMessageComponentSettersRerenderClampPadAndDispose(t *testing.T) {
 	joined := func(b *UserMessageComponent) string { return strings.Join(stripANSILines(b.Render(40)), "\n") }
 
-	block := NewUserMessageComponent("message", nil, 1, nil)
+	block := NewUserMessageComponent("message", nil, 1, nil, "", "")
 	_ = joined(block)
 	block.SetMarkdownTransform(func(text string, _ int) string { return text + " transformed" })
 	if got := joined(block); !strings.Contains(got, "message transformed") {
@@ -185,11 +185,11 @@ func TestUserMessageComponentSettersRerenderClampPadAndDispose(t *testing.T) {
 	}
 
 	// A negative output pad renders like zero, from the constructor and from SetOutputPad.
-	zero := joined(NewUserMessageComponent("pad", nil, 0, nil))
-	if got := joined(NewUserMessageComponent("pad", nil, -3, nil)); got != zero {
+	zero := joined(NewUserMessageComponent("pad", nil, 0, nil, "", ""))
+	if got := joined(NewUserMessageComponent("pad", nil, -3, nil, "", "")); got != zero {
 		t.Errorf("constructor with pad -3 = %q, want the pad-0 render %q", got, zero)
 	}
-	padded := NewUserMessageComponent("pad", nil, 2, nil)
+	padded := NewUserMessageComponent("pad", nil, 2, nil, "", "")
 	_ = joined(padded)
 	padded.SetOutputPad(-4)
 	if got := joined(padded); got != zero {
@@ -200,7 +200,7 @@ func TestUserMessageComponentSettersRerenderClampPadAndDispose(t *testing.T) {
 	var workers sync.WaitGroup
 	completed := 0
 	cancelled, started := make(chan struct{}), make(chan struct{})
-	asyncBlock := NewUserMessageComponent("raw", nil, 1, nil)
+	asyncBlock := NewUserMessageComponent("raw", nil, 1, nil, "", "")
 	_ = joined(asyncBlock)
 	asyncBlock.NeedsRedraw()
 	asyncBlock.SetAsyncMarkdownTransform(&AsyncMarkdownTransform{
@@ -224,7 +224,7 @@ func TestUserMessageComponentSettersRerenderClampPadAndDispose(t *testing.T) {
 	asyncBlock.SetAsyncMarkdownTransform(nil)
 
 	// Images mark the message dirty and reach the frontend decoding.
-	imaged := NewUserMessageComponent("pic", nil, 1, nil)
+	imaged := NewUserMessageComponent("pic", nil, 1, nil, "", "")
 	_ = joined(imaged)
 	imaged.NeedsRedraw()
 	imaged.SetImages([]ImageBlock{{Data: "aGk=", MIMEType: "image/png"}})
@@ -238,7 +238,7 @@ func TestUserMessageComponentSettersRerenderClampPadAndDispose(t *testing.T) {
 	// Dispose cancels the in-flight transform.
 	parent, stop := context.WithCancel(t.Context())
 	defer stop()
-	disposing := NewUserMessageComponent("raw", nil, 1, nil)
+	disposing := NewUserMessageComponent("raw", nil, 1, nil, "", "")
 	disposing.SetAsyncMarkdownTransform(&AsyncMarkdownTransform{
 		Context: parent, Start: func(run func()) { go run() },
 		Prepare: func(string, int) func(context.Context) string {

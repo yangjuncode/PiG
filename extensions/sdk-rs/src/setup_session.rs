@@ -3,7 +3,7 @@
 use crate::context::Context;
 use crate::protocol::{Connection, ErrorInfo};
 use crate::session_manager::ReadonlySessionManager;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io;
 use std::ops::Deref;
@@ -27,7 +27,10 @@ impl<'a> Deref for SetupSessionManager<'a> {
 impl SetupSessionManager<'_> {
     fn write(&self, method: &str, args: Value) -> io::Result<Value> {
         self.context
-            .call_host("sessionWrite", Some(json!({"method": method, "args": args})))
+            .call_host(
+                "sessionWrite",
+                Some(json!({"method": method, "args": args})),
+            )
             .map(|value| value.unwrap_or(Value::Null))
     }
 
@@ -37,8 +40,21 @@ impl SetupSessionManager<'_> {
     }
 
     /// session-manager.ts:304: an extension entry that does not take part in the model context.
+    /// `Value::Null` leaves the entry without a data member, as Pi's appendCustomEntry(customType)
+    /// does; [`SetupSessionManager::append_custom_entry_opt`] writes an explicit null.
     pub fn append_custom_entry(&self, custom_type: &str, data: Value) -> io::Result<Value> {
-        self.write("appendCustomEntry", json!({"customType": custom_type, "data": data}))
+        self.append_custom_entry_opt(custom_type, if data.is_null() { None } else { Some(data) })
+    }
+
+    /// Appends a custom entry whose `data` member is left out (`None`, Pi's
+    /// appendCustomEntry(customType)), written as null (`Some(Value::Null)`, Pi's
+    /// appendCustomEntry(customType, null)) or a value.
+    pub fn append_custom_entry_opt(
+        &self,
+        custom_type: &str,
+        data: Option<Value>,
+    ) -> io::Result<Value> {
+        self.write("appendCustomEntry", custom_entry_args(custom_type, data))
     }
 
     /// session-manager.ts:353: an extension message that takes part in the model context.
@@ -49,7 +65,32 @@ impl SetupSessionManager<'_> {
         display: bool,
         details: Value,
     ) -> io::Result<Value> {
-        self.write("appendCustomMessageEntry", custom_message_args(custom_type, content, display, details))
+        self.append_custom_message_entry_opt(
+            custom_type,
+            content,
+            display,
+            if details.is_null() {
+                None
+            } else {
+                Some(details)
+            },
+        )
+    }
+
+    /// Appends an extension message whose `details` member is left out (`None`), written as null
+    /// (`Some(Value::Null)`, Pi's appendCustomMessageEntry(customType, content, display, null)) or
+    /// a value.
+    pub fn append_custom_message_entry_opt(
+        &self,
+        custom_type: &str,
+        content: Value,
+        display: bool,
+        details: Option<Value>,
+    ) -> io::Result<Value> {
+        self.write(
+            "appendCustomMessageEntry",
+            custom_message_args(custom_type, content, display, details),
+        )
     }
 
     /// session-manager.ts:318: sets the session name.
@@ -64,7 +105,10 @@ impl SetupSessionManager<'_> {
 
     /// session-manager.ts:231.
     pub fn append_thinking_level_change(&self, thinking_level: &str) -> io::Result<Value> {
-        self.write("appendThinkingLevelChange", json!({"thinkingLevel": thinking_level}))
+        self.write(
+            "appendThinkingLevelChange",
+            json!({"thinkingLevel": thinking_level}),
+        )
     }
 
     /// session-manager.ts:455: sets or clears (None) the label of an entry.
@@ -73,9 +117,27 @@ impl SetupSessionManager<'_> {
     }
 }
 
-/// The sessionWrite arguments of appendCustomMessageEntry; the host reads `customType`, `content`, `display` and `details`.
-fn custom_message_args(custom_type: &str, content: Value, display: bool, details: Value) -> Value {
-    json!({"customType": custom_type, "content": content, "display": display, "details": details})
+/// The sessionWrite arguments of appendCustomEntry; the host reads `customType` and `data`. `None` leaves the data member out and `Some(Value::Null)` sends it as null.
+fn custom_entry_args(custom_type: &str, data: Option<Value>) -> Value {
+    let mut args = json!({"customType": custom_type});
+    if let Some(data) = data {
+        args["data"] = data;
+    }
+    args
+}
+
+/// The sessionWrite arguments of appendCustomMessageEntry; the host reads `customType`, `content`, `display` and `details`. `None` leaves the details member out and `Some(Value::Null)` sends it as null.
+fn custom_message_args(
+    custom_type: &str,
+    content: Value,
+    display: bool,
+    details: Option<Value>,
+) -> Value {
+    let mut args = json!({"customType": custom_type, "content": content, "display": display});
+    if let Some(details) = details {
+        args["details"] = details;
+    }
+    args
 }
 
 /// The sessionWrite arguments of appendModelChange; the host reads `provider` and `modelId`.
@@ -114,7 +176,10 @@ impl SetupRegistry {
             callback: Mutex::new(Some(callback)),
             error: Mutex::new(None),
         });
-        self.entries.lock().unwrap().insert(handle.clone(), entry.clone());
+        self.entries
+            .lock()
+            .unwrap()
+            .insert(handle.clone(), entry.clone());
         (handle, entry)
     }
 
@@ -158,8 +223,16 @@ impl Context {
 
 /// Runs the callback a setup request names with the replacement Session's manager. `ctx` is the request's context, so its
 /// host calls belong to the request.
-pub(crate) fn dispatch(ctx: &Context, conn: &Arc<Connection>, args: Option<&Value>) -> Result<(), ErrorInfo> {
-    let failure = |message: String| ErrorInfo { code: None, message };
+pub(crate) fn dispatch(
+    ctx: &Context,
+    conn: &Arc<Connection>,
+    args: Option<&Value>,
+) -> Result<(), ErrorInfo> {
+    let failure = |message: String| ErrorInfo {
+        code: None,
+        message,
+        shell_exit: None,
+    };
     let args = args.cloned().unwrap_or(Value::Null);
     let handle = args["handle"].as_str().unwrap_or_default();
     let entry = conn
@@ -172,7 +245,10 @@ pub(crate) fn dispatch(ctx: &Context, conn: &Arc<Connection>, args: Option<&Valu
         .unwrap()
         .take()
         .ok_or_else(|| failure(format!("setup callback {handle} already ran")))?;
-    let manager = SetupSessionManager { reads: ctx.session_manager(), context: ctx };
+    let manager = SetupSessionManager {
+        reads: ctx.session_manager(),
+        context: ctx,
+    };
     callback(&manager).map_err(|error| {
         let message = error.to_string();
         *entry.error.lock().unwrap() = Some((error.kind(), message.clone()));
@@ -195,7 +271,10 @@ mod tests {
         let found = registry.get(&first).expect("registered handle");
         assert!(Arc::ptr_eq(&found, &entry));
         assert!(found.callback.lock().unwrap().take().is_some());
-        assert!(found.callback.lock().unwrap().take().is_none(), "a handle's callback runs once");
+        assert!(
+            found.callback.lock().unwrap().take().is_none(),
+            "a handle's callback runs once"
+        );
         registry.remove(&first);
         assert!(registry.get(&first).is_none());
         assert!(registry.get(&second).is_some());
@@ -206,11 +285,34 @@ mod tests {
     #[test]
     fn session_write_arguments_use_the_hosts_names() {
         assert_eq!(
-            custom_message_args("t", json!([{"type": "text"}]), true, json!({"k": 1})),
+            custom_message_args("t", json!([{"type": "text"}]), true, Some(json!({"k": 1}))),
             json!({"customType": "t", "content": [{"type": "text"}], "display": true, "details": {"k": 1}})
         );
-        assert_eq!(model_change_args("openai", "gpt-x"), json!({"provider": "openai", "modelId": "gpt-x"}));
-        assert_eq!(label_args("e1", Some("L")), json!({"targetId": "e1", "label": "L"}));
-        assert_eq!(label_args("e1", None), json!({"targetId": "e1", "label": null}));
+        // None leaves the optional member out and Some(Value::Null) sends it as null, which the host writes as null.
+        assert_eq!(
+            custom_message_args("t", json!("x"), false, None),
+            json!({"customType": "t", "content": "x", "display": false})
+        );
+        assert_eq!(
+            custom_message_args("t", json!("x"), false, Some(Value::Null)),
+            json!({"customType": "t", "content": "x", "display": false, "details": null})
+        );
+        assert_eq!(custom_entry_args("t", None), json!({"customType": "t"}));
+        assert_eq!(
+            custom_entry_args("t", Some(Value::Null)),
+            json!({"customType": "t", "data": null})
+        );
+        assert_eq!(
+            model_change_args("openai", "gpt-x"),
+            json!({"provider": "openai", "modelId": "gpt-x"})
+        );
+        assert_eq!(
+            label_args("e1", Some("L")),
+            json!({"targetId": "e1", "label": "L"})
+        );
+        assert_eq!(
+            label_args("e1", None),
+            json!({"targetId": "e1", "label": null})
+        );
     }
 }

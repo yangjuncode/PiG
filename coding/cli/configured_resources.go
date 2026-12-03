@@ -85,8 +85,9 @@ func collectThemePaths(cwd, agentDir string, sm *codingagent.SettingsManager, fl
 	return dedupStrings(paths)
 }
 
-// packageManagerHomeDir is Pi's getHomeDir (package-manager.ts).
-func packageManagerHomeDir() string { return codingagent.PackageManagerHomeDir() }
+// Ports packages/coding-agent/src/core/package-manager.ts (getHomeDir, resolvePath and applyPatterns over configured package resources).
+// packageManagerHomeDir is Pi's getHomeDir (package-manager.ts), which throws where no home directory can be found.
+func packageManagerHomeDir() (string, error) { return codingagent.PackageManagerHomeDir() }
 
 // collectSkillInputs appends --skill paths after resolved project, user, and Package skills, as DefaultResourceLoader.reload does. --no-skills keeps the explicit paths alone.
 // Ports packages/coding-agent/src/core/resource-loader.ts
@@ -114,17 +115,20 @@ func collectSkillInputsIn(scan *codingagent.AgentsSkillScan, cwd, agentDir strin
 }
 
 func collectExtensionConfigs(cwd, agentDir string, sm *codingagent.SettingsManager, flags Args, ambientScopes *[]string, resolvers ...extsource.ResolveFunc) []subprocess.ExtConfig {
-	return collectExtensionConfigsWith(collectCLIExtensionConfigs(cwd, agentDir, sm, flags.Extensions, resolvers...), cwd, agentDir, sm, flags, ambientScopes, resolvers...)
+	return collectExtensionConfigsWith(collectCLIExtensionConfigs(cwd, agentDir, sm, flags.packages, flags.Extensions, resolvers...), cwd, agentDir, sm, flags, ambientScopes, resolvers...)
 }
 
 // cliExtensionSet is the extension configs of the -e sources: those that load first, and the missing or unresolved ones, reported after the rest.
 type cliExtensionSet struct {
 	configs, missing []subprocess.ExtConfig
+	// installFailures are the npm and git -e sources that could not be installed: they contribute nothing and warn (resource-loader.ts collectPackageInstallWarnings, Pi 6dfb54678).
+	installFailures []packagemanager.PackageInstallFailure
 }
 
 // collectCLIExtensionConfigs resolves the -e sources once, as Pi's resolveExtensionSources does for one load (resource-loader.ts:525-528).
-func collectCLIExtensionConfigs(cwd, agentDir string, sm *codingagent.SettingsManager, sources []string, resolvers ...extsource.ResolveFunc) cliExtensionSet {
+func collectCLIExtensionConfigs(cwd, agentDir string, sm *codingagent.SettingsManager, packages *packageRun, sources []string, resolvers ...extsource.ResolveFunc) cliExtensionSet {
 	var configs, missing []subprocess.ExtConfig
+	var installFailures []packagemanager.PackageInstallFailure
 	for _, p := range sources {
 		if strings.HasPrefix(p, codingagent.BuiltinPathPrefix) {
 			// `-e builtin:<name>` loads a built-in extension; the extension set loads it and reports an unknown name (package-manager.ts:996-1006).
@@ -132,12 +136,13 @@ func collectCLIExtensionConfigs(cwd, agentDir string, sm *codingagent.SettingsMa
 		}
 		if kind := packagemanager.DetectSourceKind(p); kind == "git" || kind == "npm" {
 			// Pi package-manager.ts:1293-1307 collects an npm or git -e checkout only as a Package; unlike a local directory (:1346-1351), it never loads the checkout root itself.
-			resolved, err := resolveCLIPackageSource(cwd, agentDir, sm, p)
+			resolved, err := resolveCLIPackageSource(cwd, agentDir, sm, packages, p)
 			if err != nil {
 				// Pi resolves the sources in turn and stops at the first rejection, so no later source installs (package-manager.ts:1293-1342).
 				missing = append(missing, subprocess.UnresolvedExtConfig(p, &cliSourceResolveError{err: err}))
-				return cliExtensionSet{configs: configs, missing: missing}
+				return cliExtensionSet{configs: configs, missing: missing, installFailures: installFailures}
 			}
+			installFailures = append(installFailures, resolved.InstallFailures...)
 			for _, resource := range resolved.Extensions {
 				if resource.Enabled {
 					configs = append(configs, withCLISourceInfo(packageExtensionConfigAt(resource.Path, resolvers...))...)
@@ -161,7 +166,7 @@ func collectCLIExtensionConfigs(cwd, agentDir string, sm *codingagent.SettingsMa
 			configs = append(configs, config)
 		}
 	}
-	return cliExtensionSet{configs: configs, missing: missing}
+	return cliExtensionSet{configs: configs, missing: missing, installFailures: installFailures}
 }
 
 // collectExtensionConfigsWith is collectExtensionConfigs with the -e sources already resolved.
@@ -522,6 +527,12 @@ func extensionLoadDiagnostics(errs []error) []codingagent.AgentSessionRuntimeDia
 			diagnostics = append(diagnostics, codingagent.AgentSessionRuntimeDiagnostic{Type: "error", Message: group.Error()})
 			continue
 		}
+		if warning, ok := errors.AsType[*subprocess.FusedSourceWarning](err); ok {
+			// pig additive (D31): the fused member is loaded; the warning says its source is not what runs.
+			loadErr, _ := errors.AsType[*subprocess.ExtensionLoadError](err)
+			diagnostics = append(diagnostics, codingagent.AgentSessionRuntimeDiagnostic{Type: "warning", Message: `Extension "` + loadErr.Name + `": ` + warning.Message})
+			continue
+		}
 		if loadErr, ok := errors.AsType[*subprocess.ExtensionLoadError](err); ok && loadErr.Path != "" {
 			diagnostics = append(diagnostics, extensionLoadFailureDiagnostic(loadErr.Path, loadErr.Err))
 			continue
@@ -547,7 +558,7 @@ func extensionConflictDiagnostics(conflicts []codingagent.ExtensionConflict) []c
 // one of them is a load failure (main.ts:912-914). A failed virtual-model
 // registration alone reports no hint.
 func reportExtensionLoadFailures(diagnostics []codingagent.AgentSessionRuntimeDiagnostic) {
-	codingagent.ReportDiagnostics(codingagent.DeduplicateDiagnostics(diagnostics))
+	codingagent.WriteDiagnosticsToStderr(codingagent.DeduplicateDiagnostics(diagnostics))
 	if !slices.ContainsFunc(diagnostics, func(diagnostic codingagent.AgentSessionRuntimeDiagnostic) bool {
 		// pig additive (D20): a grouped build failure stands for one `Failed to load extension` error per member, so it gets Pi's hint too.
 		return strings.Contains(diagnostic.Message, "Failed to load extension") || subprocess.IsBuildFailureGroupMessage(diagnostic.Message)
@@ -585,7 +596,7 @@ func collectPackageExtensionConfigs(cwd string, sm *codingagent.SettingsManager,
 			continue
 		}
 		for _, config := range pathToExtConfigs(item.Path, resolvers...) {
-			config.SourceInfo = codingagent.PiSourceInfo{Path: item.Path, Source: item.Source, Scope: item.Scope, Origin: "package", BaseDir: item.BaseDir}
+			config.SourceInfo = codingagent.PiSourceInfo{Path: item.Path, Source: item.Source, Scope: item.Scope, Origin: "package", BaseDir: item.BaseDir, ChangelogPath: packagecontent.ResolvePackageChangelogPath(item.PackageRoot)}
 			config.PackageRoot = item.PackageRoot
 			configs = append(configs, config)
 		}

@@ -28,13 +28,13 @@ func TestConformance_MessageConversionAgreesAcrossSDKs(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		before := len(*h.notify)
+		before := len(h.ui.Recorded())
 		if !h.runner.ExecuteCommand(context.Background(), "convert_probe", string(args)) {
 			t.Fatal("fixture has no convert_probe command")
 		}
 		var reported string
 		pollUntilConformance(t, "convert_probe: no report", func() bool {
-			for _, n := range (*h.notify)[before:] {
+			for _, n := range h.ui.Recorded()[before:] {
 				if rest, ok := strings.CutPrefix(n, "convert:"); ok {
 					reported = strings.TrimSuffix(strings.TrimSuffix(rest, ":info"), ":end")
 					return true
@@ -200,7 +200,7 @@ func messageConversionCases() []map[string]any {
 		var messages []any
 		for range 1 + random.IntN(4) {
 			m := map[string]any{"role": roles[random.IntN(len(roles))]}
-			for _, key := range []string{"command", "output", "exitCode", "cancelled", "truncated", "fullOutputPath", "excludeFromContext", "content", "summary", "timestamp", "details"} {
+			for _, key := range []string{"command", "output", "exitCode", "cancelled", "truncated", "fullOutputPath", "fullOutputError", "excludeFromContext", "content", "summary", "timestamp", "details"} {
 				if random.IntN(2) == 0 {
 					m[key] = pick()
 				}

@@ -6,12 +6,13 @@
  */
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { createInterface } from "node:readline/promises";
 import chalk from "../../../../chalk/source/index.js";
 import { APP_NAME, CONFIG_DIR_NAME } from "../../config.js";
 import { validateMcpServerConfig } from "../../core/mcp-servers.js";
+import { ModelRuntime } from "../../core/model-runtime.js";
 import { ProjectTrustStore } from "../../core/trust-manager.js";
 import { openBrowser } from "../../utils/open-browser.js";
+import { questionTerminal } from "../../utils/terminal-question.js";
 import { addMcpServerConfig, getMcpToolExposure, loadMcpConfig, removeMcpServerConfig, } from "./config.js";
 import { createDefaultTransport, McpOAuthCredentialStore, McpServerConnection, McpServerLog, McpSignInCancelledError, signInMcpServer, } from "./runtime.js";
 const HELP = `${chalk.bold("Usage:")}
@@ -19,8 +20,8 @@ const HELP = `${chalk.bold("Usage:")}
   ${APP_NAME} mcp add <server> [options] --url <url>
   ${APP_NAME} mcp remove <server> [-l]
   ${APP_NAME} mcp list [--json]
-  ${APP_NAME} mcp login <server> [--timeout <seconds>]
-  ${APP_NAME} mcp logout <server>
+  ${APP_NAME} mcp login <server> [-l] [--timeout <seconds>]
+  ${APP_NAME} mcp logout <server> [-l]
 
 Configure and check MCP servers and sign in to OAuth servers without starting a session.
 Reads ~/${CONFIG_DIR_NAME}/agent/mcp.json and, in trusted projects, ${CONFIG_DIR_NAME}/mcp.json.
@@ -32,7 +33,7 @@ Commands:
   login <server>          Sign in through the browser
   logout <server>         Delete the stored OAuth credentials
 
-Options for add and remove:
+Options for add, remove, login, and logout:
   -l, --local             Use ${CONFIG_DIR_NAME}/mcp.json in the current project instead of the global file
 
 Options for add:
@@ -49,6 +50,8 @@ Options for add:
                           Fixed OAuth callback port
   --oauth-client-name <name>
                           Client name sent when registering with the OAuth server
+  --oauth-client-registration <mode>
+                          auto (default), cimd, or dcr
   --exposure <mode>       codemode (default), deferred, direct, or hidden
   --description <text>    What the server offers, shown in the system prompt
 
@@ -64,15 +67,41 @@ function describeTransport(entry) {
     const { config } = entry;
     return "url" in config ? config.url : [config.command, ...(config.args ?? [])].join(" ");
 }
-function createConnection(entry, options, credentials) {
+function getAuthProvider(entry) {
+    return "url" in entry.config ? entry.config.auth?.provider : undefined;
+}
+function createConnection(entry, options, credentials, providerToken) {
     return new McpServerConnection({
         entry,
         cwd: options.cwd,
         createTransport: createDefaultTransport,
         credentials,
+        providerToken,
         log: new McpServerLog(join(options.agentDir, "mcp.log")),
         onTools: () => { },
     });
+}
+/**
+ * Reads provider tokens from the agent directory's credentials, refreshing expired OAuth tokens like a
+ * session does. The model runtime is created on the first request, so servers without `auth.provider`
+ * do not load it.
+ */
+function createProviderTokenReader(agentDir) {
+    let runtime;
+    return async (provider) => {
+        runtime ??= ModelRuntime.create({
+            authPath: join(agentDir, "auth.json"),
+            modelsPath: join(agentDir, "models.json"),
+            refreshOnCreate: false,
+        });
+        try {
+            return (await (await runtime).getAuth(provider))?.auth.apiKey;
+        }
+        catch {
+            // Missing or unrefreshable credentials: the server's 401 then reports that sign-in is needed.
+            return undefined;
+        }
+    };
 }
 /** Short spellings of options. `-l`/`--local` match `pi install`. */
 const OPTION_ALIASES = new Map([["-l", "--local"]]);
@@ -86,7 +115,8 @@ function parseOptions(args, known, error, maxPositionals = Number.POSITIVE_INFIN
     const values = new Map();
     const lists = new Map();
     for (let index = 0; index < args.length; index++) {
-        const arg = OPTION_ALIASES.get(args[index]) ?? args[index];
+        const typed = args[index];
+        const arg = OPTION_ALIASES.get(typed) ?? typed;
         if (arg === "--" || positional.length >= maxPositionals) {
             positional.push(...args.slice(arg === "--" ? index + 1 : index));
             break;
@@ -98,7 +128,7 @@ function parseOptions(args, known, error, maxPositionals = Number.POSITIVE_INFIN
         const name = arg.slice(2);
         const kind = known[name];
         if (!kind) {
-            error(`Unknown option ${arg}.\n${HELP_HINT}`);
+            error(`Unknown option ${typed}.\n${HELP_HINT}`);
             return undefined;
         }
         if (kind === "flag") {
@@ -138,6 +168,7 @@ export async function runMcpCommand(args, options) {
         ? `${projectConfig} is ignored because the project is not trusted. Start ${APP_NAME} in the project to trust it.`
         : undefined;
     const credentials = options.credentials ?? new McpOAuthCredentialStore();
+    const providerToken = options.providerToken ?? createProviderTokenReader(options.agentDir);
     switch (command) {
         case "list": {
             const parsed = parseOptions(rest, { json: "flag" }, error);
@@ -147,24 +178,35 @@ export async function runMcpCommand(args, options) {
                 error(`Usage: ${APP_NAME} mcp list [--json]\n${HELP_HINT}`);
                 return 1;
             }
-            return list(loaded, parsed.values.has("json"), untrustedNote, options, credentials, log);
+            return list(loaded, parsed.values.has("json"), untrustedNote, options, credentials, providerToken, log);
         }
         case "login":
         case "logout": {
-            const parsed = parseOptions(rest, command === "login" ? { timeout: "value" } : {}, error);
+            const parsed = parseOptions(rest, command === "login" ? { local: "flag", timeout: "value" } : { local: "flag" }, error);
             if (!parsed)
                 return 1;
             const [name, ...extra] = parsed.positional;
             if (!name || extra.length > 0) {
-                error(`Usage: ${APP_NAME} mcp ${command} <server>\n${HELP_HINT}`);
+                error(`Usage: ${APP_NAME} mcp ${command} <server> [-l]\n${HELP_HINT}`);
                 return 1;
             }
             const entry = loaded.servers.find((server) => server.name === name);
             if (!entry) {
-                error(`No MCP server named "${name}".${untrustedNote ? ` ${untrustedNote}` : ""} Configured: ${loaded.servers.map((server) => server.name).join(", ") || "none"}.`);
+                const names = loaded.servers.map((server) => server.name);
+                const suggestion = names.find((candidate) => editDistance(candidate, name) <= 2);
+                error(`No MCP server named "${name}".${suggestion ? ` Did you mean "${suggestion}"?` : ""}${untrustedNote ? ` ${untrustedNote}` : ""} Configured: ${names.join(", ") || "none"}.`);
                 return 1;
             }
-            const connection = createConnection(entry, options, credentials);
+            if (parsed.values.has("local") && entry.scope !== "project") {
+                error(`MCP server "${name}" is defined in ${entry.source}, not in the project; omit --local.`);
+                return 1;
+            }
+            const authProvider = getAuthProvider(entry);
+            if (authProvider) {
+                error(`MCP server "${name}" uses the credentials of provider "${authProvider}". Run "${APP_NAME} auth ${command} ${authProvider}".`);
+                return 1;
+            }
+            const connection = createConnection(entry, options, credentials, providerToken);
             const url = connection.oauthUrl;
             if (!url) {
                 error(`MCP server "${name}" does not use OAuth. Only HTTP servers without an Authorization header do.`);
@@ -191,6 +233,18 @@ export async function runMcpCommand(args, options) {
             error(`Unknown mcp command "${command}".\n${HELP_HINT}`);
             return 1;
     }
+}
+/** Levenshtein distance, to suggest a configured server name for a mistyped one. */
+function editDistance(a, b) {
+    let previous = Array.from({ length: b.length + 1 }, (_, index) => index);
+    for (let i = 1; i <= a.length; i++) {
+        const current = [i];
+        for (let j = 1; j <= b.length; j++) {
+            current[j] = Math.min(previous[j] + 1, current[j - 1] + 1, previous[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+        }
+        previous = current;
+    }
+    return previous[b.length];
 }
 /** Parse `KEY=VALUE` pairs of a repeatable option into a record. */
 function parsePairs(option, pairs, error) {
@@ -220,6 +274,7 @@ function add(args, projectConfig, options, log, error) {
         "oauth-client-secret": "value",
         "oauth-callback-port": "value",
         "oauth-client-name": "value",
+        "oauth-client-registration": "value",
         exposure: "value",
         description: "value",
     }, error, 2);
@@ -244,6 +299,7 @@ function add(args, projectConfig, options, log, error) {
         "oauth-client-secret",
         "oauth-callback-port",
         "oauth-client-name",
+        "oauth-client-registration",
     ];
     const stdioOnly = ["env", "cwd"];
     const misplaced = (url === undefined ? httpOnly : stdioOnly).find((option) => values.has(option) || lists.has(option));
@@ -265,6 +321,9 @@ function add(args, projectConfig, options, log, error) {
             ...(value("oauth-client-secret") === undefined ? {} : { clientSecret: value("oauth-client-secret") }),
             ...(port === undefined ? {} : { callbackPort: Number(port) }),
             ...(value("oauth-client-name") === undefined ? {} : { clientName: value("oauth-client-name") }),
+            ...(value("oauth-client-registration") === undefined
+                ? {}
+                : { clientRegistration: value("oauth-client-registration") }),
         };
         config = {
             url,
@@ -344,8 +403,9 @@ function remove(args, projectConfig, options, log, error) {
     error(`No ${scope} MCP server named "${name}" in ${path}.${other ? ` It is defined in ${other.source}${other.scope === "project" ? "; use --local" : "; omit --local"}.` : ""}`);
     return 1;
 }
-async function list(loaded, json, untrustedNote, options, credentials, log) {
+async function list(loaded, json, untrustedNote, options, credentials, providerToken, log) {
     const reports = await Promise.all(loaded.servers.map(async (entry) => {
+        const authProvider = getAuthProvider(entry);
         const report = {
             name: entry.name,
             scope: entry.scope ?? "global",
@@ -354,12 +414,13 @@ async function list(loaded, json, untrustedNote, options, credentials, log) {
             enabled: entry.config.enabled !== false,
             exposure: entry.config.exposure ?? "codemode",
             transport: describeTransport(entry),
+            ...(authProvider ? { authProvider } : {}),
             state: "disabled",
             tools: [],
         };
         if (!report.enabled)
             return report;
-        const connection = createConnection(entry, options, credentials);
+        const connection = createConnection(entry, options, credentials, providerToken);
         try {
             await connection.getClient();
         }
@@ -399,8 +460,11 @@ async function list(loaded, json, untrustedNote, options, credentials, log) {
         log(`  ${report.transport}`);
         if (report.override)
             log(`  project override: ${report.override}`);
-        if (report.state === "needs-auth")
-            log(`  sign in with: ${APP_NAME} mcp login ${report.name}`);
+        if (report.state === "needs-auth") {
+            log(report.authProvider
+                ? `  sign in with: /login ${report.authProvider} in ${APP_NAME}`
+                : `  sign in with: ${APP_NAME} mcp login ${report.name}`);
+        }
         if (report.tools.length > 0) {
             const tools = report.tools.map((tool) => {
                 const exposure = report.toolExposure?.[tool];
@@ -470,7 +534,7 @@ async function login(entry, connection, url, timeoutMs, options, credentials, lo
 }
 /**
  * The pasted redirect URL in a terminal; otherwise only the browser callback can finish the sign-in.
- * Resolves to undefined when `signal` aborts: the callback arrived, or the sign-in timed out.
+ * Resolves to undefined on cancellation or EOF, or when the callback arrives or the sign-in times out.
  */
 async function waitForRedirectUrl(signal, interactive) {
     if (!interactive) {
@@ -478,17 +542,14 @@ async function waitForRedirectUrl(signal, interactive) {
             await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }));
         return undefined;
     }
-    const readline = createInterface({ input: process.stdin, output: process.stderr });
     try {
-        return await readline.question("If the browser cannot reach this machine, paste the URL it was redirected to: ", {
+        return await questionTerminal("If the browser cannot reach this machine, paste the URL it was redirected to: ", {
             signal,
+            output: process.stderr,
         });
     }
     catch {
         return undefined;
-    }
-    finally {
-        readline.close();
     }
 }
 //# sourceMappingURL=cli.js.map

@@ -20,11 +20,14 @@ import (
 	"strconv"
 	"sync"
 
+	"github.com/MichaelKinsy/PiG/internal/atomicfile"
 	"github.com/MichaelKinsy/PiG/internal/jsonparse"
 	"github.com/MichaelKinsy/PiG/internal/jsstring"
 	"github.com/MichaelKinsy/PiG/internal/nodeerrno"
 	"github.com/MichaelKinsy/PiG/internal/nodefs"
 	"github.com/MichaelKinsy/PiG/internal/orderedjson"
+	"github.com/MichaelKinsy/PiG/internal/resolvepath"
+	"github.com/MichaelKinsy/PiG/internal/sortx"
 	"github.com/MichaelKinsy/PiG/internal/text"
 )
 
@@ -122,9 +125,13 @@ func GetProjectTrustOptions(cwd string, includeSessionOnly bool) []ProjectTrustO
 func HasTrustRequiringProjectResources(cwd string) bool {
 	// trust-manager.ts:187 canonicalizePath(resolvePath(process.env.HOME || homedir())): without HOME, Node's os.homedir() reads
 	// the user database. An empty home would resolve to the working directory and hide its .agents/skills.
-	userAgentsSkills := ""
+	userAgentsSkills, userHomeKey := "", ""
 	if home := cmp.Or(os.Getenv("HOME"), osHomedir()); home != "" {
-		userAgentsSkills = filepath.Join(normalizeTrustCwd(home), ".agents", "skills")
+		home = normalizeTrustCwd(home)
+		userAgentsSkills = filepath.Join(home, ".agents", "skills")
+		if resolvepath.FoldsCase() {
+			userHomeKey = resolvepath.ComparisonKey(home)
+		}
 	}
 	current := normalizeTrustCwd(cwd)
 
@@ -136,8 +143,18 @@ func HasTrustRequiringProjectResources(cwd string) bool {
 		}
 	}
 
-	for {
-		if !probe.Set(current, ".agents", "skills").Is(userAgentsSkills) && probe.Exists() {
+	for first := true; ; first = false {
+		isUserSkills := probe.Set(current, ".agents", "skills").Is(userAgentsSkills)
+		// pathsEqual(<current>/.agents/skills, <home>/.agents/skills) is current's key equal to home's, so one key is made for the walk and no level builds a path or a key of its own.
+		// The working directory is as realpath spelled it and gets the full key; every parent is filepath.Dir's, already resolved.
+		if !isUserSkills && userHomeKey != "" {
+			if first {
+				isUserSkills = resolvepath.ComparisonKey(current) == userHomeKey
+			} else {
+				isUserSkills = resolvepath.HasComparisonKey(current, userHomeKey)
+			}
+		}
+		if !isUserSkills && probe.Exists() {
 			return true
 		}
 		parent := filepath.Dir(current)
@@ -178,6 +195,22 @@ func NewProjectTrustStore(agentDir string) *ProjectTrustStore {
 		abs = agentDir
 	}
 	return &ProjectTrustStore{trustPath: filepath.Join(abs, "trust.json")}
+}
+
+// trustFileKeys are the keys of data that name path, in key order: usually one, several on Windows when the decision was saved with different casing.
+func trustFileKeys(data map[string]*bool, path string) []string {
+	if len(data) == 0 {
+		return nil
+	}
+	want := resolvepath.ComparisonKey(path)
+	var keys []string
+	for key := range data {
+		if resolvepath.ComparisonKey(key) == want {
+			keys = append(keys, key)
+		}
+	}
+	slices.Sort(keys)
+	return keys
 }
 
 func (s *ProjectTrustStore) read() (map[string]*bool, error) {
@@ -221,9 +254,9 @@ func (s *ProjectTrustStore) read() (map[string]*bool, error) {
 func (s *ProjectTrustStore) write(data map[string]*bool) error {
 	// writeTrustFile (trust-manager.ts:126-135) sorts the keys with Array.prototype.sort, which compares UTF-16 code units, and writes JSON.stringify(sorted, null, 2): no HTML escaping, array-index keys first.
 	sorted := orderedjson.New()
-	for _, key := range slices.SortedFunc(maps.Keys(data), func(a, b string) int {
-		return slices.Compare(jsstring.ToUTF16(a), jsstring.ToUTF16(b))
-	}) {
+	keys := slices.Collect(maps.Keys(data))
+	sortx.Func(keys, func(a, b string) int { return slices.Compare(jsstring.ToUTF16(a), jsstring.ToUTF16(b)) })
+	for _, key := range keys {
 		value := json.RawMessage("null")
 		if data[key] != nil {
 			value = json.RawMessage(strconv.FormatBool(*data[key]))
@@ -238,7 +271,9 @@ func (s *ProjectTrustStore) write(data map[string]*bool) error {
 	if err := nodeerrno.MkdirAll(filepath.Dir(s.trustPath), 0o755); err != nil {
 		return err
 	}
-	if err := os.WriteFile(s.trustPath, append(encoded, '\n'), 0o644); err != nil {
+	// pig divergence (D651): replaced through a private temporary file and a rename, in place where that is refused; Pi writes the file in place.
+	// upstream: coding-agent/src/core/trust-manager.ts:142 writeFileSync(path, ..., "utf-8"): no mode, so a new file is 0666 with the umask taken out.
+	if err := atomicfile.WriteFile(s.trustPath, append(encoded, '\n'), 0o666); err != nil {
 		return nodeerrno.FromPathError(err)
 	}
 	return nil
@@ -276,10 +311,15 @@ func (s *ProjectTrustStore) GetEntry(cwd string) (entry *ProjectTrustStoreEntry,
 		if readErr != nil {
 			return readErr
 		}
+		if len(data) == 0 {
+			return nil // nothing is saved, so no path has a decision, and the realpath of cwd would only name the keys to look for
+		}
 		for current := normalizeTrustCwd(cwd); ; current = filepath.Dir(current) {
-			if value, ok := data[current]; ok && value != nil {
-				entry = &ProjectTrustStoreEntry{Path: current, Decision: *value}
-				return nil
+			for _, key := range trustFileKeys(data, current) {
+				if value := data[key]; value != nil {
+					entry = &ProjectTrustStoreEntry{Path: key, Decision: *value}
+					return nil
+				}
 			}
 			parent := filepath.Dir(current)
 			if parent == current {
@@ -305,8 +345,10 @@ func (s *ProjectTrustStore) SetMany(updates []ProjectTrustUpdate) error {
 		}
 		for _, update := range updates {
 			key := normalizeTrustCwd(update.Path)
+			for _, existing := range trustFileKeys(data, key) {
+				delete(data, existing)
+			}
 			if update.Decision == nil {
-				delete(data, key)
 				continue
 			}
 			data[key] = new(*update.Decision)

@@ -92,7 +92,7 @@ func (m *InteractiveMode) probeSelectList() (string, error) {
 	list.EnableSearch = false
 	list.SetCursor(2)
 	list.HandleInput("\x1b[6~")
-	pageIgnored := list.CursorIndex() == 2
+	pageClamped := list.CursorIndex() == 2
 	list.HandleInput("\x1b[B")
 	wrapped := ""
 	if list.CursorIndex() == 0 {
@@ -107,8 +107,8 @@ func (m *InteractiveMode) probeSelectList() (string, error) {
 	cancelList.EnableSearch = false
 	cancelList.HandleInput("\x1b")
 	rendered := strings.Contains(strings.Join(list.Render(40), "\n"), "a")
-	return fmt.Sprintf("select-list:render=%t:pageIgnored=%t:wrap=%s:select=%s:cancel=%t",
-		rendered, pageIgnored, wrapped, selected, cancelList.Cancelled()), nil
+	return fmt.Sprintf("select-list:render=%t:pageClamped=%t:wrap=%s:select=%s:cancel=%t",
+		rendered, pageClamped, wrapped, selected, cancelList.Cancelled()), nil
 }
 
 func (m *InteractiveMode) probeOAuthShared() (string, error) {
@@ -215,12 +215,15 @@ func (m *InteractiveMode) probeOAuthCopilot() (string, error) {
 
 func loginGitHubCopilotForParity(ctx context.Context, cb ai.CopilotLoginCallbacks) (ai.Credential, error) {
 	mode := os.Getenv("PIG_PARITY_LOGIN_DIALOG")
-	if mode != "1" && mode != "complete" {
+	if mode != "1" && mode != "complete" && mode != "unauthorized" {
 		return ai.LoginGitHubCopilot(ctx, cb)
 	}
 	return withMockDefaultClient(func(req *http.Request) (*http.Response, error) {
 		switch {
 		case req.URL.Host == "github.com" && req.URL.Path == "/login/device/code":
+			if mode == "unauthorized" {
+				return jsonResponse(401, `{"message":"Bad credentials"}`), nil
+			}
 			if mode == "complete" {
 				return jsonResponse(200, `{"device_code":"dialog-device","user_code":"ABCD-EFGH","verification_uri":"https://github.com/login/device","interval":0,"expires_in":60}`), nil
 			}

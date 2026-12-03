@@ -44,6 +44,12 @@ func (v ExtensionSessionView) persisted() bool {
 	return v.Session != nil && v.Session.Path() != ""
 }
 
+// usesDefaultSessionDir mirrors upstream SessionManager.usesDefaultSessionDir.
+func (v ExtensionSessionView) usesDefaultSessionDir() bool {
+	dir := v.sessionDir()
+	return dir != "" && resolvepath.PathsEqual(dir, defaultSessionDir(v.CWD))
+}
+
 // sessionDir mirrors upstream SessionManager.getSessionDir: the configured or
 // default directory of a persisted session, empty for an in-memory one.
 func (v ExtensionSessionView) sessionDir() string {
@@ -63,7 +69,7 @@ func ExtensionSessionInfo(view ExtensionSessionView) map[string]any {
 		"cwd":                   view.CWD,
 		"sessionDir":            view.sessionDir(),
 		"persisted":             view.persisted(),
-		"usesDefaultSessionDir": view.sessionDir() == defaultSessionDir(view.CWD),
+		"usesDefaultSessionDir": view.usesDefaultSessionDir(),
 		"header":                nil,
 	}
 	if view.Session != nil {
@@ -615,7 +621,7 @@ func ExtensionSessionRead(view ExtensionSessionView, method string, args json.Ra
 	case "isPersisted":
 		return view.persisted(), nil
 	case "usesDefaultSessionDir":
-		return view.sessionDir() == defaultSessionDir(view.CWD), nil
+		return view.usesDefaultSessionDir(), nil
 	case "getSessionId":
 		if view.Session == nil {
 			return "", nil
@@ -758,7 +764,7 @@ func AppendExtensionEntry(sess *Session, customType string, data any, direct *su
 	if err != nil {
 		return CustomEntry{}, err
 	}
-	entry := CustomEntry{SessionEntryBase: SessionEntryBase{Type: "custom", ID: id, ParentID: sess.GetLeafID(), Timestamp: timestamp}, CustomType: customType, Data: data}
+	entry := CustomEntry{Type: "custom", ID: id, ParentID: sess.GetLeafID(), Timestamp: timestamp, CustomType: customType, Data: data}
 	if err := sess.AppendEntry(entry); err != nil {
 		return CustomEntry{}, err
 	}

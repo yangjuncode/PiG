@@ -66,11 +66,34 @@ function findExecutableOnPath(executable) {
     }
     return null;
 }
+// Keep in sync with packages/durable/src/env/node.ts.
+// Git for Windows reports its POSIX shell as `<root>/usr/bin/sh.exe`.
+const GIT_FOR_WINDOWS_SHELL_SUFFIX = win32.join("usr", "bin", "sh.exe");
+/**
+ * Find Git Bash of the Git for Windows installation whose git.exe is on PATH. Git itself reports
+ * where it is installed (`git var GIT_SHELL_PATH`, Git 2.47+), so this works for any install
+ * directory and any PATH layout (`cmd`, `bin`, `mingw64\bin`, `ucrt64\bin`, package-manager shims).
+ * It returns `<root>\bin\bash.exe`, not the shell Git reports: that launcher sets up MSYSTEM and
+ * PATH, without which `usr\bin\bash.exe` cannot find tools like `ls`.
+ */
+function findGitBashOfGitOnPath() {
+    const git = findExecutableOnPath("git.exe");
+    if (!git)
+        return null;
+    const result = spawnSync(git, ["var", "GIT_SHELL_PATH"], { encoding: "utf-8", timeout: 5000, windowsHide: true });
+    if (result.status !== 0)
+        return null;
+    const gitShell = win32.normalize(result.stdout.trim());
+    if (!gitShell.toLowerCase().endsWith(`\\${GIT_FOR_WINDOWS_SHELL_SUFFIX}`))
+        return null;
+    const bash = win32.join(gitShell.slice(0, -GIT_FOR_WINDOWS_SHELL_SUFFIX.length), "bin", "bash.exe");
+    return shellPathExists(bash) ? bash : null;
+}
 /**
  * Resolve shell configuration based on platform and an optional explicit shell path.
  * Resolution order:
  * 1. User-specified shellPath
- * 2. On Windows: Git Bash in known locations, then bash on PATH
+ * 2. On Windows: Git Bash in known locations, then Git Bash of git on PATH, then bash on PATH
  * 3. On Unix: /bin/bash, then bash on PATH, then fallback to sh
  */
 export function getShellConfig(customShellPath) {
@@ -97,7 +120,13 @@ export function getShellConfig(customShellPath) {
                 return getBashShellConfig(path);
             }
         }
-        // 3. Fallback: search bash.exe on PATH (Cygwin, MSYS2, WSL, etc.)
+        // 3. Git Bash installed elsewhere, found through git on PATH. This must precede the generic
+        // bash.exe lookup, which usually finds the WSL launcher in System32 first.
+        const gitBash = findGitBashOfGitOnPath();
+        if (gitBash) {
+            return getBashShellConfig(gitBash);
+        }
+        // 4. Fallback: search bash.exe on PATH (Cygwin, MSYS2, WSL, etc.)
         const bashOnPath = findExecutableOnPath("bash.exe");
         if (bashOnPath) {
             return getBashShellConfig(bashOnPath);
@@ -106,7 +135,8 @@ export function getShellConfig(customShellPath) {
             `  1. Install Git for Windows: https://git-scm.com/download/win\n` +
             `  2. Add your bash to PATH (Cygwin, MSYS2, etc.)\n` +
             "  3. Set shellPath in settings.json\n\n" +
-            `Searched Git Bash in:\n${paths.map((p) => `  ${p}`).join("\n")}`);
+            `Searched Git Bash in:\n${paths.map((p) => `  ${p}`).join("\n")}\n` +
+            "  the Git for Windows installation of git.exe on PATH");
     }
     // Unix: try /bin/bash, then bash on PATH, then fallback to sh
     if (shellPathExists("/bin/bash")) {
@@ -177,20 +207,39 @@ export function trackDetachedChildPid(pid) {
 export function untrackDetachedChildPid(pid) {
     trackedDetachedChildPids.delete(pid);
 }
+/** Kill every tracked shell process tree. On Windows this blocks until taskkill finishes. */
 export function killTrackedDetachedChildren() {
-    for (const pid of trackedDetachedChildPids) {
-        killProcessTree(pid);
+    if (trackedDetachedChildPids.size === 0)
+        return;
+    if (process.platform === "win32") {
+        // Callers exit right after this. Exiting kills the shell (libuv's job object), and taskkill /T
+        // then no longer finds the shell's descendants, so wait for taskkill. windowsHide gives it its own
+        // console, so a console close (SIGHUP) does not end it too.
+        const pidArgs = [...trackedDetachedChildPids].flatMap((pid) => ["/PID", String(pid)]);
+        spawnSync(getTaskkillPath(), ["/F", "/T", ...pidArgs], {
+            stdio: "ignore",
+            timeout: 2000,
+            windowsHide: true,
+        });
+    }
+    else {
+        for (const pid of trackedDetachedChildPids) {
+            killProcessTree(pid);
+        }
     }
     trackedDetachedChildPids.clear();
+}
+// Use the trusted System32 executable so cleanup does not depend on PATH.
+function getTaskkillPath() {
+    return join(process.env.SystemRoot || "C:\\Windows", "System32", "taskkill.exe");
 }
 /**
  * Kill a process and all its children (cross-platform)
  */
 export function killProcessTree(pid) {
     if (process.platform === "win32") {
-        // Use the trusted System32 executable so cleanup does not depend on PATH.
         try {
-            const child = spawn(join(process.env.SystemRoot || "C:\\Windows", "System32", "taskkill.exe"), ["/F", "/T", "/PID", String(pid)], {
+            const child = spawn(getTaskkillPath(), ["/F", "/T", "/PID", String(pid)], {
                 stdio: "ignore",
                 detached: true,
                 windowsHide: true,
@@ -203,6 +252,20 @@ export function killProcessTree(pid) {
         }
     }
     else {
+        if (process.platform === "darwin") {
+            // macOS signals group members individually after releasing the group lock. A killed
+            // child can wake its waiting shell before that shell is signalled, letting `a; b`
+            // start b during cancellation (#11252). Stop the group first to reduce this race;
+            // this is best-effort, not an atomic freeze. SIGKILL also kills stopped processes.
+            // Linux holds tasklist_lock across group signalling; child exit notification needs
+            // its write lock, so the shell is signalled before observing the killed child's exit.
+            try {
+                process.kill(-pid, "SIGSTOP");
+            }
+            catch {
+                // A failed stop must not prevent the kill attempt or its single-process fallback.
+            }
+        }
         // Use SIGKILL on Unix/Linux/Mac
         try {
             process.kill(-pid, "SIGKILL");

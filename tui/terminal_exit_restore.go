@@ -1,6 +1,7 @@
 // 中文导读：终端 UI 库（tui 包：渲染器、组件、输入解析）——terminal_exit_restore；对应上游 packages/tui/src/terminal.ts (Terminal.restoreOnExit, ProcessTerminal.restoreOnExit),。
 package tui
 
+// Ports packages/tui/src/tui-alt-screen.ts (TuiAltScreen.getExitRestorePrefix, getExitRestoreSuffix).
 // Ports packages/tui/src/terminal.ts (Terminal.restoreOnExit, ProcessTerminal.restoreOnExit),
 // packages/tui/src/tui.ts (TuiBase.getExitRestorePrefix, getExitRestoreSuffix, exitRestoreHandler) and
 // packages/tui/src/tui-alt-screen.ts (TuiAltScreen.getExitRestorePrefix, getExitRestoreSuffix) at 9df819de (#11170).
@@ -25,6 +26,8 @@ package tui
 
 import (
 	"sync"
+
+	"github.com/MichaelKinsy/PiG/internal/jsstring"
 )
 
 // exitRestoreRegistry is what Pi's registered 'exit' handlers are: the terminals whose raw mode is on (started and not
@@ -124,8 +127,11 @@ func exitRestoreSuffix(altActive bool) string {
 
 // RestoreOnExit is Terminal.restoreOnExit (ProcessTerminal.restoreOnExit upstream): it writes before, then this terminal's own mode resets, then after.
 // The write is one synchronous write to the output. It skips the output lock when another goroutine holds it, because
-// that goroutine may be the one stuck on a terminal that went away.
+// that goroutine may be the one stuck on a terminal that went away. It seals the terminal against the writes of other goroutines before it writes (a
+// process.exit() runs no callback after its handler) and takes no part in the stop transaction: a stop that holds the gate may be the writer stuck
+// on a terminal that went away.
 func (t *ProcessTerminal) RestoreOnExit(before, after string) {
+	t.sealForeignWrites()
 	sequence := before
 	if t.progressActiveForExit() {
 		sequence += terminalProgressClearSeq
@@ -142,7 +148,7 @@ func (t *ProcessTerminal) RestoreOnExit(before, after string) {
 	if t.outMu.TryLock() {
 		defer t.outMu.Unlock()
 	}
-	t.write(sequence) // The terminal may already be gone.
+	t.write(jsstring.StreamText(sequence)) // The terminal may already be gone.
 	t.exitRestored.Store(true)
 }
 

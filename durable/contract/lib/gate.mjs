@@ -98,7 +98,7 @@ export async function runProgramRow(row, impl, ctx) {
 	}
 	// A diff row names the storage backend's hop profile (S7): `node` runs the reference's own Node SQLite adapter, for Pi and the candidate alike.
 	const rowEnv = row.profile === "node" ? { CONTRACT_STORAGE_PROFILE: "node" } : {}
-	const common = { script, scenario: row.id, tmpKey: row.id }
+	const common = { script, scenario: row.id, tmpKey: row.id, source: piSource() }
 	const ref = await memo(`ref:${row.id}`, async () => runScenario({ ...common, args: await withFixture(join(ctx.out, "ref")), out: join(ctx.out, "ref"), name: row.id, env: rowEnv }))
 	if (ref.code !== 0) return referenceFailed("scenario", ref)
 	const candidate = { impl: impl.name, candidate: impl.control ? undefined : impl.candidateDir }
@@ -129,12 +129,13 @@ const VITEST_TIMEOUT_MS = Number(process.env.CONTRACT_VITEST_TIMEOUT_MS ?? 600_0
  * unchanged: the provider brings the candidate's write encoder). The result maps test files to their statuses; `timedOut` is set
  * when the run was killed.
  */
-export async function vitestRun(impl, ctx, include, label = "sc", isSc = label === "sc", timeoutMs = VITEST_TIMEOUT_MS) {
+export async function vitestRun(impl, ctx, include, label = "sc", isSc = label === "sc", timeoutMs = VITEST_TIMEOUT_MS, testName = undefined) {
 	const outFile = join(ctx.out, impl.name, `vitest-${label}.json`)
 	mkdirSync(join(ctx.out, impl.name), { recursive: true })
 	rmSync(outFile, { force: true })
 	const sc = isSc && impl.scExe
-	const env = { ...process.env, CONTRACT_PI_SOURCE: piSource(), ...(include ? { CONTRACT_TEST_INCLUDE: include } : {}), ...(impl.candidateDir && !sc ? { CONTRACT_CANDIDATE: impl.candidateDir, ...impl.env } : {}), ...(sc ? { CONTRACT_SC_EXE: impl.scExe, CONTRACT_SC_PROVIDER: join(CONTRACT_DIR, "impls", "sc-native-provider.ts") } : {}) }
+	// The run's own cache directory: vitest writes it, and the reference checkout (the working directory of the E rows' `ls`) must not change.
+	const env = { ...process.env, CONTRACT_PI_SOURCE: piSource(), CONTRACT_VITEST_CACHE: resolve(ctx.out, impl.name, `vitest-cache-${label}`), ...(include ? { CONTRACT_TEST_INCLUDE: include } : {}), ...(testName ? { CONTRACT_TEST_NAME: testName } : {}), ...(impl.candidateDir && !sc ? { CONTRACT_CANDIDATE: impl.candidateDir, ...impl.env } : {}), ...(sc ? { CONTRACT_SC_EXE: impl.scExe, CONTRACT_SC_PROVIDER: join(CONTRACT_DIR, "impls", "sc-native-provider.ts") } : {}) }
 	const bin = join(piSource(), "node_modules", ".bin", "vitest")
 	const child = spawnGroup(bin, ["run", "--config", join(CONTRACT_DIR, "scenarios", "vitest.contract.config.mjs"), "--reporter=json", `--outputFile=${outFile}`], { cwd: join(piSource(), "packages", "durable"), env, stdio: ["ignore", "ignore", "pipe"] })
 	let err = ""
@@ -150,9 +151,30 @@ export async function vitestRun(impl, ctx, include, label = "sc", isSc = label =
 	if (timedOut) return files
 	if (!existsSync(outFile)) throw new Error(`vitest did not write a report: ${err.slice(0, 500)}`)
 	const report = JSON.parse(readFileSync(outFile, "utf8"))
-	for (const f of report.testResults) files.set(f.name.split("/test/").pop(), { status: f.status, message: f.message, tests: new Map(f.assertionResults.map(a => [a.fullName, a.status])), failures: new Map(f.assertionResults.filter(a => a.failureMessages?.length).map(a => [a.fullName, `after ${Math.round(a.duration ?? 0)} ms: ${a.failureMessages.join("\n")}`])) })
+	for (const f of report.testResults) files.set(f.name.split("/test/").pop(), { status: f.status, message: f.message, tests: new Map(f.assertionResults.map(a => [a.fullName, a.status])), durations: new Map(f.assertionResults.map(a => [a.fullName, a.duration ?? 0])), failures: new Map(f.assertionResults.filter(a => a.failureMessages?.length).map(a => [a.fullName, `after ${Math.round(a.duration ?? 0)} ms: ${a.failureMessages.join("\n")}`])) })
 	return files
 }
+/**
+ * The recorded cost bound of a U row (corpus `cost_test`, `cost_max_ratio`). A row the gate runs alone (`exclusive`) is not held to its
+ * budget by the load of its neighbours, so a candidate that became several times slower would still pass the upstream test's own limit
+ * until it crossed it. The bound is on the candidate's duration of the named test over the reference's, in the same gate run, one run after
+ * the other on the same host. Each side is measured the same way: the smaller of its run of the file and a second run of the test alone
+ * (`again`, `candAgain`: the files' reports), so a stalled run on either side moves neither the reference down nor the candidate up. A second
+ * run counts only when the test passed in it: a run that failed early has a tiny duration that says nothing. Undefined when the row records none.
+ */
+export function costOf(row, r, c, again, candAgain) {
+	if (!row.cost_test) return undefined
+	const name = [...r.tests.keys()].find(n => n.startsWith(row.cost_test))
+	const sample = (file, second) => name === undefined || (second && file?.tests.get(name) !== "passed") ? undefined : file?.durations?.get(name)
+	const refs = [sample(r), sample(again, true)].filter(ms => ms > 0), cands = [sample(c), sample(candAgain, true)].filter(ms => ms >= 0)
+	if (!refs.length || !cands.length) return { over: { problem: `the cost bound's test ${row.cost_test} has no duration in the reports (reference ${refs}, candidate ${cands})` } }
+	const ref = Math.min(...refs), cand = Math.min(...cands)
+	const ratio = cand / ref
+	const smaller = ms => (ms.length > 1 ? ` (the smaller of ${ms.map(Math.round).join(" and ")})` : "")
+	const text = `${name}: ${Math.round(cand)} ms${smaller(cands)} against the reference's ${Math.round(ref)} ms${smaller(refs)} (${ratio.toFixed(2)}x of at most ${row.cost_max_ratio}x)`
+	return ratio > row.cost_max_ratio ? { text, over: { problem: `the candidate is slower than the recorded bound: ${text}`, ratio, bound: row.cost_max_ratio } } : { text }
+}
+
 /**
  * U rows: one file per row (a hung file must not take the other rows with it), the reference's run of the file started together
  * with the implementation's. Several of the reference's tests have a 5 s budget that host load alone can exceed (reopening a
@@ -160,13 +182,28 @@ export async function vitestRun(impl, ctx, include, label = "sc", isSc = label =
  * itself). A reference run made once, at another moment, judged the candidate's run against a different load: under load ~600
  * the candidate failed tests the earlier reference run had passed. Run together, a test both fail under the load of the moment
  * is not counted against the candidate, and the row names it; a test only the candidate fails still fails the row.
+ *
+ * A row marked `exclusive` (corpus: its upstream test asserts inside a real-time window that the run itself has to fill) is the one
+ * exception: the gate runs it alone (runRows) and its two runs one after the other, so the window is filled by a machine nothing else
+ * of the gate is running on. `ctx.run` replaces vitestRun; a test passes its own to see the order the runs start and end in.
  */
 export async function runVitestRow(row, impl, ctx) {
+	const run = ctx.run ?? vitestRun
 	if (!impl.control && !impl.vitest) return pending(lacks(impl))
 	const file = row.source.split("/test/").pop()
 	const label = `u-${file.replace(/[^\w.-]/g, "_")}`
-	const { ref, cand } = await memo(`vitest:${impl.name}:${file}`, async () => {
-		const [ref, cand] = await Promise.all([vitestRun({ name: "ref" }, ctx, `test/${file}`, label, false), impl.control ? undefined : vitestRun(impl, ctx, `test/${file}`, label, false)])
+	const { ref, cand, refAgain, candAgain } = await memo(`vitest:${impl.name}:${file}`, async () => {
+		const runRef = () => run({ name: "ref" }, ctx, `test/${file}`, label, false)
+		const runCand = () => (impl.control ? undefined : run(impl, ctx, `test/${file}`, label, false))
+		if (row.exclusive) {
+			const ref = await runRef()
+			const cand = (await runCand()) ?? ref
+			// The cost bound's second sample of each side, the test alone (see costOf): a stalled run must not hide a slow candidate or fail a fast one.
+			const again = impl => (row.cost_test && !impl.control ? run(impl, ctx, `test/${file}`, `${label}-cost`, false, VITEST_TIMEOUT_MS, row.cost_test) : undefined)
+			const refAgain = await again({ name: "ref" }), candAgain = await again(impl)
+			return { ref, cand, refAgain, candAgain }
+		}
+		const [ref, cand] = await Promise.all([runRef(), runCand()])
 		return { ref, cand: cand ?? ref }
 	})
 	if (ref.timedOut) return failed({ problem: `the reference did not finish ${file} within ${VITEST_TIMEOUT_MS / 1000} s` })
@@ -176,27 +213,52 @@ export async function runVitestRow(row, impl, ctx) {
 	const r = ref.get(file), c = cand.get(file)
 	if (!r) return failed({ problem: `the reference did not run ${file}` })
 	if (!c) return failed({ problem: "the file did not run", reference: r.status })
-	const bad = [...r.tests].filter(([name, st]) => st === "passed" && c.tests.get(name) !== "passed").map(([name]) => `${name}: ${c.tests.get(name) ?? "missing"}`)
+	let bad = [...r.tests].filter(([name, st]) => st === "passed" && c.tests.get(name) !== "passed").map(([name]) => `${name}: ${c.tests.get(name) ?? "missing"}`)
+	// The measured value of a numbered divergence (corpus measured_*): the candidate fails this test with the stated failure, and only
+	// with it. A pass means the divergence is over, so the entry goes; another failure is a failure of the row like any other.
+	let measured
+	if (row.measured_test && !impl.control) {
+		const name = [...r.tests.keys()].find(n => n.startsWith(row.measured_test))
+		const failure = name === undefined ? undefined : c.failures.get(name)
+		if (name === undefined || r.tests.get(name) !== "passed") return failed({ problem: `the reference does not pass the measured test ${row.measured_test}` })
+		if (c.tests.get(name) === "passed") return failed({ problem: `${row.measured_divergence} (${row.measured_failure}) passes ${name}: the divergence is over; delete the row's measured_* fields and the record` })
+		if (failure?.includes(row.measured_failure)) { bad = bad.filter(b => !b.startsWith(`${name}: `)); measured = `${row.measured_divergence}: ${name} fails with "${row.measured_failure}"` }
+	}
 	if (c.status === "failed" && !c.tests.size) return failed({ problem: "the file failed to load", message: c.message?.slice(0, 400) })
+	// The owner's written exception (corpus `skip_tests`, with the row's `reason`): named tests the candidate cannot run yet. The row
+	// passes when every other test does and these are the only failures; a name the reference no longer passes, or one the candidate
+	// now passes, fails the row, so the exception cannot go stale unseen. The output names the skipped tests.
+	const skipTests = row.skip_tests ?? []
+	if (skipTests.length) {
+		const stale = skipTests.flatMap(name => r.tests.get(name) !== "passed" ? [`${name}: the reference no longer passes it here (${r.tests.get(name) ?? "no longer in the file"}); remove it from skip_tests`]
+			: !impl.control && c.tests.get(name) === "passed" ? [`${name}: the candidate now passes it (stale skip); remove it from skip_tests`] : [])
+		if (stale.length) return failed({ problem: `skip_tests of ${row.id} went stale`, stale })
+		bad = bad.filter(b => !skipTests.some(name => b.startsWith(`${name}: `)))
+	}
 	// A test whose assertion depends on a real-time window the reference shares (corpus `real_time_tests`: a throttle interval
 	// against a setTimeout of the test itself) fails in the reference too when the process stalls for longer than the window
 	// (measured: both fail at an 85 ms stall of an 80 ms window, both pass at 70 ms). Such a test, and only such a test, gets one
 	// rerun of its file, and the row says it was retried.
 	let retried = []
 	if (bad.length && row.real_time_tests?.length && bad.every(b => row.real_time_tests.some(t => b.startsWith(t)))) {
-		const again = await vitestRun(impl, ctx, `test/${file}`, `u-${file.replace(/[^\w.-]/g, "_")}-retry`, false)
+		const again = await run(impl, ctx, `test/${file}`, `u-${file.replace(/[^\w.-]/g, "_")}-retry`, false)
 		const c2 = again.get(file)
 		if (c2 && bad.every(b => c2.tests.get(b.slice(0, b.lastIndexOf(": "))) === "passed")) { retried = bad.map(b => b.slice(0, b.lastIndexOf(": "))); bad.length = 0 }
 	}
 	// The first failure's message and stack go into the row, so a failure that does not reproduce still leaves its cause.
 	const detail = bad.slice(0, 2).map(b => c.failures.get(b.slice(0, b.lastIndexOf(": ")))?.slice(0, 1500)).filter(Boolean)
 	if (bad.length) return failed({ problem: `${bad.length} test(s) the reference passes did not pass`, first: bad.slice(0, 5), ...(detail.length ? { detail } : {}) })
-	const count = [...r.tests.values()].filter(s => s === "passed").length
+	// The recorded cost bound (corpus cost_test, cost_max_ratio): an exclusive row's two runs take turns on an idle host, so the candidate's time
+	// for the test is compared with the reference's.
+	const cost = impl.control ? undefined : costOf(row, r, c, refAgain?.timedOut ? undefined : refAgain?.get(file), candAgain?.timedOut || candAgain?.guard?.length ? undefined : candAgain?.get(file))
+	if (cost?.over) return failed(cost.over)
+	const count = [...r.tests].filter(([name, s]) => s === "passed" && !skipTests.includes(name)).length
 	const refFailed = [...r.tests].filter(([, st]) => st === "failed").map(([name]) => name)
+	const stated = (measured ? `; ${measured}` : "") + (cost ? `; ${cost.text}` : "") + (skipTests.length ? `; skipped by name (${row.reason}): ${skipTests.join("; ")}` : "")
 	const alongside = refFailed.length ? `; the reference failed ${refFailed.length} alongside: ${refFailed.slice(0, 5).join("; ")}` : ""
-	if (retried.length) return passed(`${count} tests${alongside}; retried once (real-time window shared with the reference): ${retried.join("; ")}`)
+	if (retried.length) return passed(`${count} tests${alongside}${stated}; retried once (real-time window shared with the reference): ${retried.join("; ")}`)
 	// A file whose every test the reference skips (a missing key) proves nothing about the candidate.
-	return count ? passed(`${count} tests${alongside}`) : { status: "skipped", detail: `the reference passes no test of ${file} here (${r.tests.size} not passed${alongside})` }
+	return count ? passed(`${count} tests${alongside}${stated}`) : { status: "skipped", detail: `the reference passes no test of ${file} here (${r.tests.size} not passed${alongside})` }
 }
 
 /** W rows: the bench scenario on a copy of the fixture, reference against implementation. */
@@ -275,6 +337,23 @@ export async function runScRow(row, impl, ctx) {
 
 const RUNNERS = { example: runProgramRow, interop: runProgramRow, diff: runProgramRow, vitest: runVitestRow, "storage-conformance": runScRow, bench: runBenchRow, matrix: runMatrixRow }
 
+/**
+ * Run `rows` through `runRow` (it returns a result), `concurrency` at a time, and return the results in completion order. A row marked
+ * `exclusive` runs alone: before any other row starts, one at a time. Such a row's upstream test asserts inside a real-time window that
+ * the run has to fill itself (corpus `exclusive`: `U-codemode` gives a script 300 ms to start the sandbox and reach a tool, which costs
+ * the reference 150-230 ms of CPU). Next to the other rows, whose vitest forks outnumber the CPUs of a gate host several times over,
+ * the wall time of that work doubled and either run, the reference's as often as the candidate's, missed the window.
+ */
+export async function runRows(rows, concurrency, runRow) {
+	const results = []
+	for (const row of rows.filter(r => r.exclusive)) results.push(await runRow(row))
+	const queue = rows.filter(r => !r.exclusive)
+	await Promise.all(Array.from({ length: Math.min(concurrency, queue.length) }, async () => {
+		for (let row = queue.shift(); row; row = queue.shift()) results.push(await runRow(row))
+	}))
+	return results
+}
+
 /** Run the selected rows against one implementation; returns result rows. */
 export async function gate({ impl: implName, ids, lanes, out, concurrency = 8, onResult, rows: given }) {
 	const corpus = loadCorpus()
@@ -285,23 +364,19 @@ export async function gate({ impl: implName, ids, lanes, out, concurrency = 8, o
 	mkdirSync(out, { recursive: true })
 	const ctx = { out, concurrency: Math.max(1, Math.floor(concurrency / 2)) }
 	const rows = given ?? corpus.scenario.filter(r => (!ids || ids.some(id => r.id === id || (id.endsWith("*") && r.id.startsWith(id.slice(0, -1))))) && (!lanes || lanes.includes(r.owner)))
-	const results = []
-	const queue = [...rows]
-	await Promise.all(Array.from({ length: Math.min(concurrency, queue.length) }, async () => {
-		for (let row = queue.shift(); row; row = queue.shift()) {
-			const t0 = Date.now()
-			let result
-			if (row.status === "skipped") result = { status: "skipped", detail: row.reason }
-			else if (row.status === "pending") result = pending(row.reason)
-			else if (!RUNNERS[row.runner]) result = pending(`no runner for ${row.runner} rows yet`)
-			else {
-				try { result = await RUNNERS[row.runner](row, impl, ctx, corpus) } catch (e) { result = failed({ problem: "the gate itself failed", error: String(e?.stack ?? e).slice(0, 800) }) }
-			}
-			const r = { id: row.id, owner: row.owner, family: row.family, impl: implName, ms: Date.now() - t0, ...result }
-			results.push(r)
-			onResult?.(r)
+	const results = await runRows(rows, concurrency, async row => {
+		const t0 = Date.now()
+		let result
+		if (row.status === "skipped") result = { status: "skipped", detail: row.reason }
+		else if (row.status === "pending") result = pending(row.reason)
+		else if (!RUNNERS[row.runner]) result = pending(`no runner for ${row.runner} rows yet`)
+		else {
+			try { result = await RUNNERS[row.runner](row, impl, ctx, corpus) } catch (e) { result = failed({ problem: "the gate itself failed", error: String(e?.stack ?? e).slice(0, 800) }) }
 		}
-	}))
+		const r = { id: row.id, owner: row.owner, family: row.family, impl: implName, ms: Date.now() - t0, ...result }
+		onResult?.(r)
+		return r
+	})
 	const order = new Map(corpus.scenario.map((s, i) => [s.id, i]))
 	return results.sort((a, b) => (order.get(a.id) ?? Infinity) - (order.get(b.id) ?? Infinity) || (a.id < b.id ? -1 : 1))
 }

@@ -30,6 +30,7 @@ import (
 	"github.com/MichaelKinsy/PiG/coding/extension/host/runtimecell"
 	extsource "github.com/MichaelKinsy/PiG/coding/extension/source"
 	"github.com/MichaelKinsy/PiG/internal/buildprogress"
+	"github.com/MichaelKinsy/PiG/internal/execfile"
 	"github.com/MichaelKinsy/PiG/internal/pigsdklock"
 	"github.com/MichaelKinsy/PiG/internal/toolchain"
 )
@@ -290,7 +291,10 @@ func detectBuildType(src string) (string, error) {
 	if hasNodeSource(src) {
 		return "node", nil
 	}
-	return "", fmt.Errorf("cannot detect build type in %s: need go.mod, Cargo.toml, package.json, or a .ts/.js entrypoint", src)
+	if lisp.hasSource != nil && lisp.hasSource(src) {
+		return "lisp", nil
+	}
+	return "", fmt.Errorf("cannot detect build type in %s: need go.mod, Cargo.toml, package.json, a .ts/.js entrypoint, or an ASDF .asd/.lisp factory", src)
 }
 
 // sourceUnchanged reports an error when the source files of srcDir no longer hash to the stamp read before the build. Nothing is
@@ -358,6 +362,8 @@ func hashSourceDirStamped(src, buildType string) (digest, stamp string, err erro
 		exts = []string{".rs", ".toml", ".lock"}
 	case "node":
 		exts = []string{".ts", ".js", ".mjs", ".cjs", ".json"}
+	case "lisp":
+		exts = []string{".lisp", ".asd"}
 	}
 
 	info, err := os.Stat(src)
@@ -419,15 +425,19 @@ func hashDirSources(h hash.Hash, root string, exts []string) error {
 // hashDirSourcesStamped is hashDirSources that mixes the same files into stamp too, except the lock files a compiler writes into the
 // source directory. A nil stamp is skipped.
 func hashDirSourcesStamped(h, stamp hash.Hash, root string, exts []string) error {
+	// relBytes carries each relative path to the hashes. Writing []byte(rel) to a hash.Hash allocates a copy per call, two per source
+	// file; the walk of an extension that replaces the pig SDK visits every SDK source file, so the copies were about a sixth of its allocations.
+	var relBytes []byte
 	return walkDirSources(root, exts, func(path, rel string) error {
 		data, err := os.ReadFile(path)
 		if err != nil {
 			return err
 		}
-		h.Write([]byte(rel))
+		relBytes = append(relBytes[:0], rel...)
+		h.Write(relBytes)
 		h.Write(data)
 		if stamp != nil && !strings.HasSuffix(path, ".lock") {
-			stamp.Write([]byte(rel))
+			stamp.Write(relBytes)
 			stamp.Write(data)
 		}
 		return nil
@@ -445,11 +455,11 @@ func walkDirSources(root string, exts []string, visit func(path, rel string) err
 	if err != nil {
 		return err
 	}
-	// WalkDir does not traverse a symlink used as its root. Resolve only the
-	// admitted root; nested symlink entries remain excluded by WalkDir.
+	// WalkDirShared, like filepath.WalkDir, does not traverse a symlink used as its root. Resolve only the
+	// admitted root; nested symlink entries remain excluded by the walk.
 	root = physicalRoot
 	vanish := runtimecell.NewVanishTracker()
-	if err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+	if err := runtimecell.WalkDirShared(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			// A directory deleted after its parent listed it held no source of this build, as in runtimecell's hashGoModuleDir
 			// (on Windows one still being deleted fails to open instead of reporting not-exist; see VanishTracker). A directory
@@ -742,6 +752,8 @@ func sdkSourceExts(buildType string) []string {
 		return []string{".rs", ".toml", ".lock"}
 	case "python":
 		return []string{".py", ".toml", ".lock"}
+	case "lisp":
+		return []string{".lisp", ".asd"}
 	case "node":
 		return []string{".js", ".mjs", ".cjs", ".ts", ".json"}
 	}
@@ -847,6 +859,12 @@ func ensureBuildToolchain(ctx context.Context, buildType string) error {
 		_, err := ensureNodeRuntime(ctx)
 		return err
 	}
+	return missingCompiler(buildType)
+}
+
+// missingCompiler is ensureBuildToolchain's check of a compiled build type: the readiness error, with its remedy, when the compiler
+// is not on PATH.
+func missingCompiler(buildType string) error {
 	tool := map[string]string{"go": "go", "rust": "cargo"}[buildType]
 	if tool == "" {
 		return nil
@@ -951,7 +969,7 @@ func rejectNonExecutableArtifact(path, srcDir string) error {
 		"%s compiled to a library archive, not a program: its package is not `main`.\n"+
 			"An extension built this way cannot be executed. Either give the package "+
 			"`package main` with a `func main()`, or expose "+
-			"`func Extension() *sdk.Extension` so Pig builds it through the factory path",
+			"`func Extension() *sdk.Extension` so PiG builds it through the factory path",
 		srcDir)
 }
 
@@ -1014,14 +1032,20 @@ func buildRust(ctx context.Context, cacheRoot, srcDir, outPath, stagedSDK string
 
 	// Copy to temp, then rename (atomic).
 	tmpPath := outPath + ".tmp"
-	data, err := os.ReadFile(builtBin)
-	if err != nil {
-		return err
-	}
-	if err := os.WriteFile(tmpPath, data, 0o755); err != nil {
+	if err := copyBuiltBinary(builtBin, tmpPath); err != nil {
 		return err
 	}
 	return os.Rename(tmpPath, outPath)
+}
+
+// copyBuiltBinary copies the binary cargo built to dst, the program the host executes once the build is published. execfile writes the copy: a concurrent fork must not leave a child that holds its write descriptor, which makes the exec fail with ETXTBSY.
+func copyBuiltBinary(src, dst string) error {
+	input, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = input.Close() }() // Read-only: close cannot lose data.
+	return execfile.Write(dst, os.O_CREATE|os.O_TRUNC, 0o755, input)
 }
 
 func cargoBuildTargetDirectory(workingDirectory string) string {
@@ -1222,4 +1246,22 @@ func (b *Builder) CurrentCacheEntry(name, srcDir string) (string, bool, error) {
 	entry := filepath.Join(b.cacheDir, fileNameComponent(name)+"-"+hash)
 	_, valid := runtimecell.ValidEntry(entry, runtimecell.EntryIdentity{InputDigest: hash, Artifact: extensionArtifactName(runtime.GOOS, buildType), Language: buildType})
 	return entry, valid, nil
+}
+
+// hasLispSource reports whether dir holds an ASDF system definition or a Lisp source file.
+func hasLispSource(dir string) bool {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
+			continue
+		}
+		switch strings.ToLower(filepath.Ext(entry.Name())) {
+		case ".lisp", ".asd":
+			return true
+		}
+	}
+	return false
 }

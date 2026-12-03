@@ -145,6 +145,7 @@ func resolveEnvConfigValue(name string, env map[string]string) (string, bool) {
 			return v, true
 		}
 	}
+	// pig divergence (D645): the environment is asked for the variable, so `$constructor`, `$toString` or `$__proto__` is unset unless a variable of that name is set; Pi's `process.env[name]` finds the member process.env inherits and resolves the value to its text.
 	v := os.Getenv(name)
 	if v == "" {
 		return "", false
@@ -306,6 +307,30 @@ func ResolveHeaders(in map[string]string, env map[string]string) map[string]stri
 		return nil
 	}
 	return out
+}
+
+// LookupCachedCommand returns a previously cached !command result without
+// executing the command. The bool reports whether the command has already been
+// evaluated and cached (even if it failed and cached an empty value).
+func LookupCachedCommand(config string) (string, bool) {
+	cacheMu.Lock()
+	defer cacheMu.Unlock()
+	entry, hit := cache[config]
+	if !hit {
+		return "", false
+	}
+	if !entry.ok {
+		return "", true
+	}
+	return entry.value, true
+}
+
+// ClearCacheEntry forgets the cached result of one config value, so its next
+// resolution runs the command again.
+func ClearCacheEntry(config string) {
+	cacheMu.Lock()
+	defer cacheMu.Unlock()
+	delete(cache, config)
 }
 
 // ClearCache wipes the !cmd cache. Test-only.

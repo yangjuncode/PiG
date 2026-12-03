@@ -3,19 +3,18 @@ package cellpack
 
 import (
 	"archive/tar"
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
-	"path"
 	"path/filepath"
-	"strings"
 
 	"github.com/MichaelKinsy/PiG/coding/extension/host/runtimecell"
+	"github.com/MichaelKinsy/PiG/internal/archivepath"
 )
 
 // pig additive (D18): a Piglet Binary carries its TypeScript and JavaScript
@@ -37,35 +36,99 @@ func nodeSourcesDir(dest, digest string) string {
 	return filepath.Join(dest, nodeLanguage, digest, nodeSourcesName)
 }
 
+// archiveSource is a Node cell's archive read where it lies: positioned reads and its length. The Binary's embedded file is
+// one (its bytes are the executable's read-only data), so a start copies none of the archive: not to take its digest, not to
+// compare the extracted entry with it, not to extract it again.
+type archiveSource interface {
+	io.ReaderAt
+	Size() int64
+}
+
+// archiveStream reads source from its first byte.
+func archiveStream(source archiveSource) *io.SectionReader {
+	return io.NewSectionReader(source, 0, source.Size())
+}
+
+// archiveDigestChunk is the size of the pieces the archive is hashed in: small enough that a cell of a few files allocates less
+// than the copy of its archive a start used to make, large enough that a 29 MB archive is read in 3,600 calls.
+const archiveDigestChunk = 8 << 10
+
+// archiveDigest is the SHA-256 of the archive, read in chunks.
+func archiveDigest(source archiveSource) (string, error) {
+	hash := sha256.New()
+	if _, err := io.CopyBuffer(hash, archiveStream(source), make([]byte, archiveDigestChunk)); err != nil {
+		return "", fmt.Errorf("read the Node cell archive: %w", err)
+	}
+	return hex.EncodeToString(hash.Sum(nil)), nil
+}
+
 // extractNodeCell verifies a Node cell archive against its manifest digest and
 // publishes its sources once per digest. Publication is the content-addressed,
 // atomic cache entry Stock PiG uses for its own Node runtime, so concurrent
 // Binaries share one complete extraction and never observe a partial one.
-func extractNodeCell(data []byte, c CellEntry, dest string) error {
-	sum := sha256.Sum256(data)
-	digest := hex.EncodeToString(sum[:])
+//
+// Every start compares the published entry with the archive (verifyNodeEntry), as
+// every start compares an embedded Go, Rust or Python cell binary with its
+// embedded bytes. A clean entry is left alone. One that differs, whatever its
+// ready.json says, is replaced from the verified archive under the entry's lock
+// and one line on warn names its folder and the first difference. A module-lookup
+// name in either folder above the entry cannot be replaced away, so the start
+// fails.
+// The archive is read where it lies (archiveSource): its digest, the comparison and an extraction stream from it and copy none of it.
+// pig additive (D18): the extracted Node sources are re-checked at every start.
+func extractNodeCell(archive archiveSource, c CellEntry, dest string, warn io.Writer) error {
+	digest, err := archiveDigest(archive)
+	if err != nil {
+		return err
+	}
 	if c.Digest != digest {
 		return fmt.Errorf("archive digest %s does not match its manifest digest %q", digest, c.Digest)
 	}
+	if err := refuseModuleLookupNames(filepath.Join(dest, nodeLanguage), dest); err != nil {
+		return err
+	}
 	entryDir := filepath.Dir(nodeSourcesDir(dest, digest))
-	_, err := runtimecell.PublishArtifact(context.Background(), entryDir, nodeArchiveMarker, digest, nodeLanguage, func(scratch string) (string, error) {
-		if err := untarNodeSources(data, filepath.Join(scratch, nodeSourcesName)); err != nil {
+	//portlint:allow ctxbackground extraction runs in Register at startup, before any session or context exists (cli.Main has none until after it); the work is bounded by the verification and one extraction
+	entry, err := runtimecell.PublishVerifiedArtifact(context.Background(), entryDir, nodeArchiveMarker, digest, nodeLanguage, func(dir string) error {
+		return verifyNodeEntry(archive, dir)
+	}, func(scratch string) (string, error) {
+		if err := untarNodeSources(archive, filepath.Join(scratch, nodeSourcesName)); err != nil {
 			return "", err
 		}
 		marker := filepath.Join(scratch, nodeArchiveMarker)
 		return marker, os.WriteFile(marker, []byte(digest), 0o644)
 	}, nodeSourcesName)
-	return err
+	if err != nil {
+		return err
+	}
+	if entry.Replaced != nil {
+		_, _ = fmt.Fprintf(warn, "pig: warning: the extracted Node sources in %s differ from the Binary's archive (%v); extracted them again\n", entryDir, entry.Replaced)
+	}
+	return nil
 }
 
 // untarNodeSources unpacks a Node cell archive into root. It accepts only
 // directories, regular files, and relative symbolic links that stay inside
 // root, so an archive cannot write or point outside its own tree.
-func untarNodeSources(data []byte, root string) error {
+//
+// Link names are text, but the kernel resolves them against the tree being
+// written: "z/.." climbs one directory more than it reads when z is a link to
+// ".". So no entry may be located through a link the archive wrote, judged on
+// disk (requireRealFolders) because a file system may fold one name onto
+// another (case, Unicode normalization), a link target climbs only before it
+// names anything (archivepath.CheckLink), and every write goes through an
+// os.Root, which refuses any resolution that leaves root.
+func untarNodeSources(archive archiveSource, root string) error {
 	if err := os.MkdirAll(root, 0o755); err != nil {
 		return err
 	}
-	reader := tar.NewReader(bytes.NewReader(data))
+	tree, err := os.OpenRoot(root)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tree.Close() }()
+	real := map[string]struct{}{}
+	reader := tar.NewReader(archiveStream(archive))
 	for {
 		header, err := reader.Next()
 		if errors.Is(err, io.EOF) {
@@ -74,25 +137,28 @@ func untarNodeSources(data []byte, root string) error {
 		if err != nil {
 			return err
 		}
-		name, err := archiveMemberPath(header.Name)
+		name, err := archivepath.Member(header.Name)
 		if err != nil {
 			return err
 		}
-		target := filepath.Join(root, filepath.FromSlash(name))
+		if err := requireRealFolders(tree, real, name, header.Typeflag == tar.TypeDir); err != nil {
+			return fmt.Errorf("archive entry %s: %w", header.Name, err)
+		}
+		local := filepath.FromSlash(name)
 		switch header.Typeflag {
 		case tar.TypeDir:
-			if err := os.MkdirAll(target, 0o755); err != nil {
+			if err := tree.MkdirAll(local, 0o755); err != nil {
 				return err
 			}
 		case tar.TypeReg:
-			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			if err := tree.MkdirAll(filepath.Dir(local), 0o755); err != nil {
 				return err
 			}
 			mode := os.FileMode(0o644)
 			if header.Mode&0o111 != 0 {
 				mode = 0o755
 			}
-			file, err := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
+			file, err := tree.OpenFile(local, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
 			if err != nil {
 				return err
 			}
@@ -101,18 +167,13 @@ func untarNodeSources(data []byte, root string) error {
 				return err
 			}
 		case tar.TypeSymlink:
-			//portlint:allow pathseparators tar member and link names are slash paths by the tar format, not host paths
-			if path.IsAbs(header.Linkname) || strings.Contains(header.Linkname, `\`) {
-				return fmt.Errorf("archive link %s has a non-relative target %q", header.Name, header.Linkname)
-			}
-			//portlint:allow pathseparators tar member and link names are slash paths by the tar format, not host paths
-			if _, err := archiveMemberPath(path.Join(path.Dir(name), header.Linkname)); err != nil {
-				return fmt.Errorf("archive link %s points outside its sources: %w", header.Name, err)
-			}
-			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			if err := archivepath.CheckLink(name, header.Linkname); err != nil {
 				return err
 			}
-			if err := os.Symlink(filepath.FromSlash(header.Linkname), target); err != nil {
+			if err := tree.MkdirAll(filepath.Dir(local), 0o755); err != nil {
+				return err
+			}
+			if err := tree.Symlink(filepath.FromSlash(header.Linkname), local); err != nil {
 				return err
 			}
 		default:
@@ -121,14 +182,37 @@ func untarNodeSources(data []byte, root string) error {
 	}
 }
 
-// archiveMemberPath returns name as a clean relative slash path inside the
-// archive root, or an error when it is absolute or escapes the root.
-func archiveMemberPath(name string) (string, error) {
-	//portlint:allow pathseparators tar member and link names are slash paths by the tar format, not host paths
-	clean := path.Clean(name)
-	//portlint:allow pathseparators tar member and link names are slash paths by the tar format, not host paths
-	if name == "" || path.IsAbs(name) || strings.Contains(name, `\`) || clean == "." || clean == ".." || strings.HasPrefix(clean, "../") {
-		return "", fmt.Errorf("archive path %q is not inside the archive", name)
+// requireRealFolders refuses an entry located through a symbolic link: it
+// Lstats each folder on the way to name (and name itself for a folder entry,
+// which MkdirAll would accept as an existing link to a folder), nearest to the
+// root first so each Lstat resolves through folders already confirmed real.
+// Folders that do not exist yet are the extraction's to create. real holds the
+// folders confirmed so far, which stay real: a folder cannot become a link.
+func requireRealFolders(tree *os.Root, real map[string]struct{}, name string, includeName bool) error {
+	for end := 0; end <= len(name); end++ {
+		atSeparator := end < len(name) && name[end] == '/'
+		atName := end == len(name) && includeName
+		if !atSeparator && !atName {
+			continue
+		}
+		folder := name[:end]
+		if _, ok := real[folder]; ok {
+			continue
+		}
+		info, err := tree.Lstat(filepath.FromSlash(folder)) //perf:ok once per distinct folder of a Node cell archive being unpacked at install, memoised in real
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		switch {
+		case info.Mode()&fs.ModeSymlink != 0:
+			return fmt.Errorf("is located through the link %s", folder)
+		case !info.IsDir():
+			return fmt.Errorf("is located under %s, which is not a folder", folder)
+		}
+		real[folder] = struct{}{}
 	}
-	return clean, nil
+	return nil
 }

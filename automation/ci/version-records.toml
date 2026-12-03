@@ -15,6 +15,7 @@ reason = "Investigation reports, performance measurements, release integration l
 paths = [
   "docs/design/rpc33-observation.md",
   "docs/findings/0.3.0-known-gaps.md",
+  "docs/parity/KNOWN-GAPS-0.3.x.md",
   "docs/findings/d35-easter-eggs.md",
   "docs/findings/exit-latency.md",
   "docs/findings/fix-drift-rpc.md",
@@ -44,12 +45,10 @@ paths = [
   "docs/parity/compaction-suite-closure.md",
   "docs/parity/extension-callback-state.md",
   "docs/parity/failed-factory-api.md",
-  "docs/parity/KNOWN-GAPS-0.3.x.md",
   "docs/parity/markdown-autolink-scaling.md",
   "docs/parity/markdown-discovery.md",
   "docs/parity/model-availability-task-ownership.md",
   "docs/parity/native-clipboard-linux.md",
-  "docs/parity/pending-tests-batches.md",
   "docs/parity/pending-tests-triage.md",
   "docs/parity/pt-nonhot-ext-cli-report.md",
   "docs/parity/resource-loader-test-review.md",
@@ -58,7 +57,6 @@ paths = [
   "docs/parity/session-selector-rename.md",
   "docs/parity/session-selector-rename-refresh.md",
   "docs/parity/session-selector-scope-loading.md",
-  "docs/parity/session-selector-search.md",
   "docs/parity/shutdown-input-owner.md",
   "docs/parity/suspend.md",
   "docs/parity/user-message-content.md",
@@ -146,10 +144,9 @@ paths = [
 
 [[record]]
 version = "1.1.0"
-reason = "Observations recorded against Pi 1.1.0: the Node event-loop probe of the print and JSON prompt-end contract and the pi-subagents compatibility run in the extension API parity ledger, the example outputs that Pi 1.1.0 printed the same way, the /session screen compared with Pi 1.1.0, and the sdk-surface exception row that dates the tool render context's durationMs member to Pi 1.1.0."
+reason = "Observations recorded against Pi 1.1.0: the Node event-loop probe of the print and JSON prompt-end contract and the pi-subagents compatibility run in the extension API parity ledger, the example outputs that Pi 1.1.0 printed the same way, and the /session screen compared with Pi 1.1.0."
 paths = [
   "docs/extension-api-parity.md",
-  "docs/extension-sdk-surface.md",
   "docs/site/docs/json.md",
   "docs/site/docs/slash-commands.md",
 ]
@@ -163,6 +160,7 @@ paths = [
   "docs/site/docs/configuration.md",
   "internal/pigdocs/content/compaction.md",
   "internal/pigdocs/content/json.md",
+  "internal/pigdocs/content/mcp.md",
   "internal/pigdocs/content/rpc-commands.md",
   "docs/site/docs/extensions.md",
   "docs/site/docs/keybindings.md",
@@ -232,4 +230,107 @@ paths = [
   "docs/site/docs/rpc-commands.md",
   "docs/site/docs/slash-commands.md",
   "internal/pigdocs/content/rpc-commands.md",
+]
+
+[[record]]
+version = "1.4.0"
+reason = "Entries that record the release a change or a divergence was reviewed or fixed against. A changelog fragment, a bug-ledger entry (generated from the fix commits) and a divergence row name the Pi release the reviewer compared with. Pi 1.5.0 changes three tracked sources (branch-summarization.ts, session-manager.ts, ai/utils/version.ts), none of which a listed divergence describes, so the 1.4.0 comparison stands; rewriting history in them would claim a review that did not happen."
+paths = [
+  "docs/parity/DIVERGENCES.md",
+  "docs/parity/divergences/",
+  "docs/site/docs/bug-ledger.md",
+  "internal/pigdocs/content/divergences.md",
+]
+
+[[record]]
+version = "1.4"
+reason = "Entries that record the release a change was fixed against (see the 1.4.0 record)."
+paths = [
+  "docs/site/docs/bug-ledger.md",
+]
+
+[[record]]
+version = "0.7.0"
+reason = "D198 states what the Pi release it was reviewed against (0.7.0) validated; the bundled divergence page copies that row."
+paths = [
+  "internal/pigdocs/content/divergences.md",
+]
+
+[[record]]
+version = "1.2.0"
+reason = "Pages that date a feature to the Pi release that added it. Pi's CHANGELOG puts the -p truncation warning, the keybindings $schema and the strict theme schema in [1.2.0]; the pages are checked for any other release number against the pin."
+paths = [
+  "docs/site/docs/cli.md",
+  "docs/site/docs/keybindings.md",
+  "docs/site/docs/themes.md",
+]
+
+[[record]]
+version = "1.5.0"
+reason = "Entries that record the release a change was fixed or measured against. A bug-ledger release note (generated from the fix commits) names the Pi release the fix was written against, and the extension-api-parity oracle row quotes the output the pinned Pi 1.5.0 printed; it was not re-measured at 1.5.1, and the code behind it is unchanged between the tags."
+paths = [
+  "docs/site/docs/bug-ledger.md",
+  "docs/extension-api-parity.md",
+]
+
+[[record]]
+version = "1.5.1"
+reason = "A bug-ledger release note and a changelog fragment (generated from or written with the fix commit) name the Pi release the SDK local bash fix of D243 was written against; the fix is the SDK wire reply carrying Pi 06aa6563e's shellExit, which Pi 1.5.2 keeps unchanged."
+paths = [
+  "docs/site/docs/bug-ledger.md",
+]
+
+[[record]]
+version = "1.5.2"
+reason = "Historical release records, changelog fragments, bug-ledger entries, divergence probes, and parity design notes written and measured against Pi 1.5.2 before the pin advanced to Pi 1.6.0."
+paths = [
+  "docs/additive-features.md",
+  "docs/extension-api-parity.md",
+  "docs/parity/DIVERGENCES.md",
+  "docs/parity/PORT_MAP.md",
+  "docs/parity/divergences/D146.md",
+  "docs/parity/divergences/D151.md",
+  "docs/parity/divergences/D186.md",
+  "docs/parity/divergences/D198.md",
+  "docs/parity/divergences/D226.md",
+  "docs/parity/divergences/D228.md",
+  "docs/parity/divergences/D230.md",
+  "docs/parity/divergences/D266.md",
+  "docs/parity/divergences/D462.md",
+  "docs/parity/divergences/D615.md",
+  "docs/parity/divergences/D619.md",
+  "docs/parity/divergences/D629.md",
+  "docs/parity/divergences/D630.md",
+  "docs/parity/divergences/D631.md",
+  "docs/parity/divergences/D645.md",
+  "docs/parity/divergences/D647.md",
+  "docs/parity/divergences/D649.md",
+  "docs/parity/divergences/D650.md",
+  "docs/parity/divergences/D651.md",
+  "docs/parity/divergences/D93.md",
+  "docs/parity/gap-closure/ledger-coding-agent-pi-issue-drafts.md",
+  "docs/parity/session-runtime-helper.md",
+  "docs/release/0.8.0-release-notes-draft.md",
+  "docs/site/docs/bug-ledger.md",
+]
+
+[[record]]
+version = "1.6.0"
+reason = "Historical release records, changelog fragments, bug-ledger entries, and divergence records written and measured against Pi 1.6.0 before the pin advanced to Pi 1.6.1."
+paths = [
+  "docs/parity/DIVERGENCES.md",
+  "docs/parity/divergences/D661.md",
+  "docs/release/0.8.0-release-notes-draft.md",
+  "docs/site/docs/bug-ledger.md",
+]
+
+[[record]]
+version = "1.6.1"
+reason = "Historical changelog fragments, equivalence reports, bug-ledger entries, and divergence records written and measured against Pi 1.6.1 before the pin advanced to Pi 1.7.0."
+paths = [
+  "docs/parity/DIVERGENCES.md",
+  "docs/parity/divergences/D88.md",
+  "docs/parity/equivalence/lw-ai2-e46b7b04e7.md",
+  "docs/parity/equivalence/lw-body-4cfaf24153.md",
+  "docs/site/docs/bug-ledger.md",
 ]

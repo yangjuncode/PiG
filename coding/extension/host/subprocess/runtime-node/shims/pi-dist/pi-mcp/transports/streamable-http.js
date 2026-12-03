@@ -1,4 +1,4 @@
-import { isJsonRpcRequest, isJsonRpcResponse, JSON_RPC_ERROR_CODES, McpAbortError, McpConnectionClosedError, parseJsonRpcMessage, toError, } from "../protocol/jsonrpc.js";
+import { isJsonRpcRequest, isJsonRpcResponse, JSON_RPC_ERROR_CODES, McpAbortError, McpConnectionClosedError, normalizeOwnRequestId, parseJsonRpcMessage, toError, } from "../protocol/jsonrpc.js";
 import { DEFAULT_MAX_MESSAGE_BYTES, TransportEvents, } from "./transport.js";
 const MAX_ERROR_BODY_BYTES = 8 * 1024;
 const ERROR_MESSAGE_BODY_CHARS = 500;
@@ -8,7 +8,10 @@ const DEFAULT_RECONNECT_MAX_RETRIES = 5;
 export async function consumeSseStream(stream, options) {
     const reader = stream.getReader();
     const decoder = new TextDecoder();
-    let buffered = "";
+    // The incomplete last line. Only new text is scanned and the line is read once when it ends, so a large
+    // line arriving in many chunks costs time linear in its size.
+    let pendingLine = "";
+    let pendingLineBytes = 0;
     let eventName;
     let eventId;
     let dataLines = [];
@@ -29,8 +32,7 @@ export async function consumeSseStream(stream, options) {
         dataLines = [];
         dataBytes = 0;
     };
-    const processLine = (rawLine) => {
-        const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+    const processLine = (line) => {
         if (line === "") {
             dispatch();
             return;
@@ -57,25 +59,60 @@ export async function consumeSseStream(stream, options) {
         else if (field === "retry" && /^\d+$/.test(value))
             options.onRetry?.(Number(value));
     };
+    // SSE lines end with CRLF, LF, or a lone CR.
+    let skipLeadingLf = false;
+    const consumeLines = (text) => {
+        let start = 0;
+        for (let i = 0; i < text.length; i++) {
+            const char = text[i];
+            if (char !== "\r" && char !== "\n")
+                continue;
+            processLine(pendingLine + text.slice(start, i));
+            pendingLine = "";
+            pendingLineBytes = 0;
+            if (char === "\r") {
+                if (i + 1 < text.length) {
+                    if (text[i + 1] === "\n")
+                        i++;
+                }
+                else {
+                    skipLeadingLf = true;
+                }
+            }
+            start = i + 1;
+        }
+        const rest = text.slice(start);
+        pendingLine += rest;
+        pendingLineBytes += Buffer.byteLength(rest);
+    };
     try {
         while (true) {
             const { done, value } = await reader.read();
             if (done)
                 break;
-            buffered += decoder.decode(value, { stream: true });
-            let newline = buffered.indexOf("\n");
-            while (newline >= 0) {
-                processLine(buffered.slice(0, newline));
-                buffered = buffered.slice(newline + 1);
-                newline = buffered.indexOf("\n");
+            let text = decoder.decode(value, { stream: true });
+            // A CRLF split across chunks: the CR already ended the line, so drop the LF.
+            if (skipLeadingLf && text.length > 0) {
+                if (text.startsWith("\n"))
+                    text = text.slice(1);
+                skipLeadingLf = false;
             }
-            if (Buffer.byteLength(buffered) > maxEventBytes)
+            consumeLines(text);
+            if (pendingLineBytes > maxEventBytes)
                 throw new Error(`MCP SSE event exceeds ${maxEventBytes} bytes`);
         }
-        buffered += decoder.decode();
-        if (buffered)
-            processLine(buffered);
+        let tail = decoder.decode();
+        if (skipLeadingLf && tail.startsWith("\n"))
+            tail = tail.slice(1);
+        consumeLines(tail);
+        if (pendingLine)
+            processLine(pendingLine);
         dispatch();
+    }
+    catch (error) {
+        // Releasing the lock alone leaves the response open; the original error wins over a failed cancel.
+        await reader.cancel().catch(() => { });
+        throw error;
     }
     finally {
         reader.releaseLock();
@@ -122,6 +159,35 @@ function isTransientStatus(status) {
 }
 function discard(response) {
     return response.body?.cancel().catch(() => { }) ?? Promise.resolve();
+}
+/**
+ * Reads a response body as text, decoding chunks as they arrive. Once the body exceeds `maxBytes`, the rest is
+ * cancelled and the text holds only the first `maxBytes` bytes.
+ */
+async function readBodyText(response, maxBytes) {
+    if (!response.body)
+        return { text: "", truncated: false };
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let text = "";
+    let remaining = maxBytes;
+    try {
+        while (true) {
+            const { done, value } = await reader.read();
+            if (done)
+                return { text: text + decoder.decode(), truncated: false };
+            if (value.byteLength > remaining) {
+                await reader.cancel().catch(() => { });
+                // Decoding a subarray copies only the kept bytes, so the result never references the dropped rest.
+                return { text: text + decoder.decode(value.subarray(0, remaining), { stream: true }), truncated: true };
+            }
+            remaining -= value.byteLength;
+            text += decoder.decode(value, { stream: true });
+        }
+    }
+    finally {
+        reader.releaseLock();
+    }
 }
 function describeHttpFailure(status, body) {
     const text = body.trim();
@@ -184,7 +250,11 @@ export class StreamableHttpTransport extends TransportEvents {
         }
         const type = contentType(response);
         if (type === "application/json") {
-            const body = await response.json();
+            const maxBytes = this.options.maxMessageBytes ?? DEFAULT_MAX_MESSAGE_BYTES;
+            const { text, truncated } = await readBodyText(response, maxBytes);
+            if (truncated)
+                throw new Error(`MCP JSON response exceeds ${maxBytes} bytes`);
+            const body = JSON.parse(text);
             for (const item of Array.isArray(body) ? body : [body])
                 this.emitMessage(parseJsonRpcMessage(item));
             return;
@@ -271,7 +341,8 @@ export class StreamableHttpTransport extends TransportEvents {
     async checkResponse(response) {
         if (response.ok)
             return;
-        const body = (await response.text().catch(() => "")).slice(0, MAX_ERROR_BODY_BYTES);
+        // Reads only the excerpt the error keeps and cancels the rest, so a huge error body is never buffered.
+        const body = (await readBodyText(response, MAX_ERROR_BODY_BYTES).catch(() => ({ text: "" }))).text;
         if (response.status === 401)
             throw new McpAuthRequiredError(response, body);
         if (response.status === 404 && this.sessionIdValue)
@@ -314,7 +385,7 @@ export class StreamableHttpTransport extends TransportEvents {
         const cursor = { lastEventId: undefined, retryMs: undefined, received: false };
         let answered = false;
         const onMessage = (message) => {
-            if (isJsonRpcResponse(message) && message.id === requestId)
+            if (isJsonRpcResponse(message) && normalizeOwnRequestId(message.id) === requestId)
                 answered = true;
         };
         let stream = body;

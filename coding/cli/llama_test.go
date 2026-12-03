@@ -30,7 +30,7 @@ func TestRPCCatalogListsBuiltInLlamaCommandInLoadOrder(t *testing.T) {
 		return codingagent.PiSourceInfo{Path: "builtin:" + name, Source: "builtin", Scope: "temporary", Origin: "top-level"}
 	}
 	resolved := func(name, description string, info codingagent.PiSourceInfo) extension.ResolvedCommand {
-		return extension.ResolvedCommand{RegisteredCommand: extension.RegisteredCommand{Name: name, Description: description, SourceInfo: info}, InvocationName: name}
+		return extension.ResolvedCommand{Name: name, Description: description, SourceInfo: info, InvocationName: name}
 	}
 	runner := &fakeRPCCommandRunner{commands: []extension.ResolvedCommand{
 		resolved("other", "", codingagent.PiSourceInfo{Path: "/x/other.ts", Source: "local", Scope: "user", Origin: "top-level"}),
@@ -50,6 +50,18 @@ func TestRPCCatalogListsBuiltInLlamaCommandInLoadOrder(t *testing.T) {
 func llamaLoads(t *testing.T, cwd, agentDir string, args ...string) bool {
 	t.Helper()
 	return slices.Contains(loadProductionExtensionSetIn(t, cwd, agentDir, args).paths(), codingagent.BuiltinPathPrefix+llamaBuiltinName)
+}
+
+// llamaBuiltInEntry is the production llama.cpp entry of builtInExtensions, the first entry of extensions/index.ts.
+func llamaBuiltInEntry(t *testing.T) extension.NamedInlineExtension {
+	t.Helper()
+	for _, input := range builtInExtensions {
+		if named, ok := input.(extension.NamedInlineExtension); ok && named.Builtin && named.Name == llamaBuiltinName {
+			return named
+		}
+	}
+	t.Fatalf("builtInExtensions has no %q entry; extensions/index.ts lists llama.cpp first", llamaBuiltinName)
+	return extension.NamedInlineExtension{}
 }
 
 // startBuiltInLlama loads the built-in llama.cpp extension through the production extension set and binds its registrations to the

@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MichaelKinsy/PiG/coding"
 	"github.com/MichaelKinsy/PiG/internal/testenv"
 )
 
@@ -28,6 +29,11 @@ var fixtureRoot, fixtureSourceRoot string
 
 // TestMain isolates the config root and points the SDK roots at this tree.
 func TestMain(m *testing.M) {
+	testenv.GrabTerminalIfRequested()
+	if mode := os.Getenv(processExitHelperEnv); mode != "" {
+		runProcessExitHelper(mode)
+	}
+	coding.EnableTestFauxProvider()
 	switch os.Getenv(execEchoHelperEnv) {
 	case "1":
 		fmt.Println(strings.Join(os.Args[1:], " "))
@@ -43,6 +49,11 @@ func TestMain(m *testing.M) {
 	}
 	if log := os.Getenv(managerLogEnv); log != "" {
 		os.Exit(runLoggingManager(log))
+	}
+	if record := os.Getenv(selfUpdateFixtureEnv); record != "" {
+		if code, ok := runSelfUpdateFixture(record); ok {
+			os.Exit(code)
+		}
 	}
 	if root := os.Getenv(npmUpdateFixtureRootEnv); root != "" {
 		if code, ok := runNpmUpdateFixture(root); ok {
@@ -60,7 +71,7 @@ func TestMain(m *testing.M) {
 		})
 		stopStallDump = func() { stall.Stop() }
 	}
-	testRoot, err := os.MkdirTemp("", "pig-cmd-")
+	testRoot, err := testenv.MkdirShortTemp("pig-cmd-")
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "create isolated test home:", err)
 		os.Exit(2)

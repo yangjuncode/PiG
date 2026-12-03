@@ -1,10 +1,10 @@
 # Windows setup
 
-PiG supports source builds on Windows. Do not treat Windows as release-supported until native release verification passes for the published artifact. The command environment follows Pi 1.4.0 ([Pi's Windows guide](https://github.com/earendil-works/pi/blob/v1.2.0/packages/coding-agent/docs/windows.md)).
+PiG supports source builds on Windows. Do not treat Windows as release-supported until native release verification passes for the published artifact. The command environment follows Pi 1.7.0 ([Pi's Windows guide](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/windows.md)).
 
 ## Build from source
 
-Install Git and Go 1.27.3. Then run:
+Install Git and Go 1.27.4. Then run:
 
 ```powershell
 git clone git@github.com:MichaelKinsy/PiG.git
@@ -70,7 +70,8 @@ PiG resolves Bash in this order:
 1. `shellPath` from `~/.pig/agent/settings.json`.
 2. Git Bash at `%ProgramFiles%\Git\bin\bash.exe`.
 3. Git Bash at `%ProgramFiles(x86)%\Git\bin\bash.exe`.
-4. `bash.exe` on `PATH`, including Cygwin, MSYS2, or legacy WSL Bash.
+4. Git Bash of the Git for Windows installation whose `git.exe` is on `PATH`, wherever it is installed (Git 2.47 or later).
+5. `bash.exe` on `PATH`, including Cygwin, MSYS2, or legacy WSL Bash.
 
 Type this command in PiG to check the shell:
 
@@ -121,6 +122,22 @@ JSON uses backslashes for escape sequences. When you write a Windows path with b
 
 See [Shell aliases](/docs/latest/shell-aliases) for a command prefix and the complete shell-resolution behavior.
 
+## Choose a terminal
+
+Windows terminals run PiG through a console host (conhost). Some bundle an up-to-date copy; others use the older one built into Windows, which has bugs that affect PiG.
+
+We recommend [Windows Terminal](https://aka.ms/terminal). It always ships an up-to-date conhost, and PiG is best tested with it.
+
+Last updated: October 2026.
+
+| Terminal | Conhost | Status |
+|---|---|---|
+| [Windows Terminal](https://aka.ms/terminal) | Bundled, current | Recommended |
+| [VS Code](https://code.visualstudio.com), [Tabby](https://tabby.sh), [WezTerm](https://wezterm.org) nightly | Bundled, current | Works |
+| [Alacritty](https://alacritty.org) | Built-in, unless `conpty.dll` and `OpenConsole.exe` from Windows Terminal are next to `alacritty.exe` | Works only with those files |
+| WezTerm 20240203 and older | Bundled, old | [Known issues](#known-issues) |
+| Classic console (`cmd.exe` or PowerShell without Windows Terminal), mintty (Git Bash), ConEmu, Cmder, [Hyper](https://hyper.is), Windows OpenSSH | Built-in | [Known issues](#known-issues) |
+
 ## Configure Windows Terminal
 
 Use Windows Terminal or another terminal that supports the required input and ANSI behavior.
@@ -157,3 +174,15 @@ Run the Windows-native unit and integration gates before claiming support for an
 ## Upstream Pi
 
 See [upstream Pi's Windows documentation](https://pi.dev/docs/latest/windows) when you need the TypeScript reference implementation.
+
+## Known issues
+
+These issues come from conhost. Microsoft has fixed them in its source, but has not said when the built-in conhost will get the fixes.
+
+| Issue | Affects | Remedy |
+|---|---|---|
+| Switching from fullscreen to regular mode, or `Ctrl+G` from fullscreen, crashes the session ([#9186](https://github.com/earendil-works/pi/issues/9186), [microsoft/terminal#17515](https://github.com/microsoft/terminal/issues/17515)) | Built-in conhost | Use a terminal with a current conhost, or start PiG with `--tui-mode regular` |
+| Text such as `;0;rgb:0000/0000/0000` appears in the prompt, and BEL opens the external editor ([#10256](https://github.com/earendil-works/pi/issues/10256)) | Built-in conhost behind another terminal: mintty, Windows OpenSSH | Use a terminal with a current conhost |
+| Fragments such as `79` or `55` appear in the prompt ([#10717](https://github.com/earendil-works/pi/issues/10717)) | WezTerm 20240203 | Use WezTerm nightly |
+| In regular mode, each keystroke redraws the input line on a new row ([#6300](https://github.com/earendil-works/pi/issues/6300)) | Built-in conhost, classic console | Use fullscreen mode (the default), or a terminal with a current conhost |
+| In fullscreen mode PiG scrolls the rows that only moved inside a scroll region (D205); Windows Terminal itself was not run with scroll regions | A shell that sets `TERM`: Git Bash (mintty), or a Windows Terminal tab that runs one | Set `PIG_TUI_SCROLL_ROWS=0` to get Pi's bytes |

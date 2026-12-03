@@ -1,5 +1,7 @@
 package sdk
 
+// pi: packages/coding-agent/src/core/extensions/pi-ai-extension-view.ts (Type and StringEnum against the pinned extension view)
+
 import (
 	"context"
 	"encoding/json"
@@ -262,6 +264,117 @@ func runGoldenCase(t *testing.T, c goldenCase) string {
 }
 
 // envApiKeyAuth resolves and logs in as Pi's does.
+// Pi d3398f82 (#11492): LiteLLM's pre-call check ContextWindowExceededError is a context overflow. The pattern is pinned by hand.
+func TestLiteLLMContextWindowExceededIsOverflow(t *testing.T) {
+	message := func(stop, text string) map[string]any {
+		return map[string]any{"role": "assistant", "stopReason": stop, "errorMessage": text}
+	}
+	const litellm = "400: litellm.ContextWindowExceededError: litellm.BadRequestError: litellm._pre_call_checks: Context Window exceeded for given call."
+	if !IsContextOverflow(message("error", litellm), 0) {
+		t.Error("the LiteLLM pre-call ContextWindowExceededError is not a context overflow")
+	}
+	if IsContextOverflow(message("stop", litellm), 0) {
+		t.Error("a message that did not fail is not an overflow")
+	}
+	if IsContextOverflow(message("error", "Throttling error: Context Window exceeded for given call"), 0) {
+		t.Error("the Bedrock throttling prefix still excludes the overflow patterns")
+	}
+}
+
+// Pi c719d5b0 (#11572, #11537): Zhipu/Z.ai usage limit code 1308 arrives as HTTP 429 and resets after hours, so it is not retried.
+func TestZhipuUsageLimit1308IsNotRetryable(t *testing.T) {
+	for text, want := range map[string]bool{
+		`429 {"error":{"code":"1308","message":"Usage limit reached for 5 hour."}}`: false,
+		`429 {"error":{"code":1308,"message":"Usage limit reached"}}`:               false,
+		`429 {"error":{"code":"13081","message":"Too many requests"}}`:              true,
+	} {
+		if got := IsRetryableAssistantError(map[string]any{"role": "assistant", "stopReason": "error", "errorMessage": text}); got != want {
+			t.Errorf("IsRetryableAssistantError(%q) = %v, want %v", text, got, want)
+		}
+	}
+}
+
+// Pi 9b88b94e2 packages/ai/test/retry.test.ts:106 (#12064): a gateway ends the stream with an Anthropic-style error event reading "Connection closed." (type changed from api_error to gateway_notice so the row still isolates connection.?closed after Pi a00a5048d).
+func TestConnectionClosedIsRetryable(t *testing.T) {
+	for text, want := range map[string]bool{
+		`{"type":"error","error":{"type":"gateway_notice","message":"Connection closed."}}`:               true,
+		"Connection closed by proxy server before the response completed":                                 true,
+		`{"type":"error","error":{"type":"api_error","message":"Connection closed. insufficient_quota"}}`: false,
+		"The connection was closed by the user":                                                           false,
+	} {
+		if got := IsRetryableAssistantError(map[string]any{"role": "assistant", "stopReason": "error", "errorMessage": text}); got != want {
+			t.Errorf("IsRetryableAssistantError(%q) = %v, want %v", text, got, want)
+		}
+	}
+}
+
+// Pi 4699b5b26 packages/ai/test/retry.test.ts:65,77 (#12128): a provider error that reports only a Node socket error code is retried; a code inside a longer identifier is not.
+func TestNodeSocketErrorCodesAreRetryable(t *testing.T) {
+	for text, want := range map[string]bool{
+		"read ECONNRESET":                    true,
+		"connect ETIMEDOUT 140.82.113.3:443": true,
+		"write EPIPE":                        true,
+		"connect ECONNREFUSED 127.0.0.1:443": true,
+		"ECONNABORTED":                       true,
+		"Connection reset by peer":           true,
+		"Invalid value EXECONNRESET":         false,
+		"Unknown field ETIMEDOUTX":           false,
+		"Invalid key ERR_EPIPE_ID":           false,
+	} {
+		if got := IsRetryableAssistantError(map[string]any{"role": "assistant", "stopReason": "error", "errorMessage": text}); got != want {
+			t.Errorf("IsRetryableAssistantError(%q) = %v, want %v", text, got, want)
+		}
+	}
+}
+
+// Pi bb1a2b3542b5 packages/ai/test/retry.test.ts (#12124): the Codex WebSocket lifetime limit, as text or as the error code, is retried; a generic connection limit is not.
+func TestCodexWebSocketConnectionLimitIsRetryable(t *testing.T) {
+	for text, want := range map[string]bool{
+		"Codex error: Responses websocket connection limit reached (60 minutes). Create a new websocket connection to continue.": true,
+		"Codex error: websocket_connection_limit_reached":                                                                        true,
+		"WEBSOCKET CONNECTION LIMIT REACHED":                                                                                     true,
+		"websocket-connection-limit-reached":                                                                                     true,
+		"connection limit reached":                                                                                               false,
+		"websocket connection limit":                                                                                             false,
+		"connection limit reached on the websocket":                                                                              false,
+		"websocket connection limit reached: insufficient_quota":                                                                 false,
+	} {
+		if got := IsRetryableAssistantError(map[string]any{"role": "assistant", "stopReason": "error", "errorMessage": text}); got != want {
+			t.Errorf("IsRetryableAssistantError(%q) = %v, want %v", text, got, want)
+		}
+	}
+}
+
+// Pi fb62c069b, 25190b72c, a00a5048d packages/ai/test/retry.test.ts: Cloudflare HTTP 525,
+// gateway provider-unavailable and partial-response errors, and admission ceiling / temporary provider failures.
+func TestPiMainRetryPatternsAreRetryable(t *testing.T) {
+	for text, want := range map[string]bool{
+		"525 <!DOCTYPE html><title>SSL handshake failed</title>":                                              true,
+		"400 payload 5250000 bytes exceeds limit":                                                             false,
+		"The provider is temporarily unavailable. Retry shortly.":                                             true,
+		"The upstream provider is temporarily unavailable. Try again shortly.":                                true,
+		"The provider ended the response before it was complete.":                                             true,
+		"The connection to the provider was reset. Retry shortly.":                                            true,
+		"The provider reported a failure while generating the response.":                                      true,
+		"Provider unavailable for this model":                                                                 false,
+		"The provider is unavailable in your region":                                                          false,
+		"Unable to process request. Repeat the request later.":                                                true,
+		"waited 73.4s in queue, reaching this model's admission ceiling of 60s; retry after the hinted delay": true,
+		`{"type":"error","error":{"details":null,"type":"api_error","message":"Unable to complete this request right now. Please try again."},"request_id":"req_011CgfE1bTgPTDsor4TsApFv"}`: true,
+		"Provider finish_reason: error":                                                 true,
+		"Provider returned an empty response":                                           true,
+		"Upstream error from Relace: The model stopped before completing the response.": true,
+		"The operation was aborted":                                                     false,
+		`{"type":"error","error":{"type":"invalid_request_error","message":"messages: at least one message is required"}}`: false,
+		"Provider finish_reason: content_filter":                                           false,
+		`{"type":"error","error":{"type":"api_error","message":"Monthly quota exceeded"}}`: false,
+	} {
+		if got := IsRetryableAssistantError(map[string]any{"role": "assistant", "stopReason": "error", "errorMessage": text}); got != want {
+			t.Errorf("IsRetryableAssistantError(%q) = %v, want %v", text, got, want)
+		}
+	}
+}
+
 func TestEnvAPIKeyAuthMatchesThePinnedPackage(t *testing.T) {
 	_, golden := loadGolden(t)
 	for _, c := range golden.Cases {
@@ -435,5 +548,67 @@ func TestAssistantMessageEventStreamTimesItsFinalMessage(t *testing.T) {
 		if number, ok := duration.(float64); present && (!ok || number < 0 || number != math.Trunc(number)) {
 			t.Errorf("%+v: durationMs = %v, want a non-negative integer", c, duration)
 		}
+	}
+}
+
+// Pi v1.7.0 packages/ai/src/models.ts:calculateCost: imageOutput prices image output tokens separately from text output tokens.
+func TestCalculateCostImageOutput(t *testing.T) {
+	model := map[string]any{
+		"id": "img", "provider": "p", "api": "x", "reasoning": false,
+		"cost": map[string]any{"input": 3.0, "output": 10.0, "imageOutput": 40.0, "cacheRead": 0.0, "cacheWrite": 0.0},
+	}
+	cases := []struct {
+		name       string
+		usage      map[string]any
+		wantOutput float64
+		wantTotal  float64
+	}{
+		{
+			name: "split image and text output",
+			usage: map[string]any{
+				"input": 1000.0, "output": 1000.0, "imageOutput": 600.0, "cacheRead": 0.0, "cacheWrite": 0.0,
+				"cost": map[string]any{},
+			},
+			wantOutput: 0.028,
+			wantTotal:  0.031,
+		},
+		{
+			name: "omitted imageOutput bills all output at image rate",
+			usage: map[string]any{
+				"input": 1000.0, "output": 1000.0, "cacheRead": 0.0, "cacheWrite": 0.0,
+				"cost": map[string]any{},
+			},
+			wantOutput: 0.04,
+			wantTotal:  0.043000000000000003,
+		},
+		{
+			name: "imageOutput greater than output clamps to output",
+			usage: map[string]any{
+				"input": 0.0, "output": 500.0, "imageOutput": 900.0, "cacheRead": 0.0, "cacheWrite": 0.0,
+				"cost": map[string]any{},
+			},
+			wantOutput: 0.02,
+			wantTotal:  0.02,
+		},
+		{
+			name: "zero imageOutput bills all output at text rate",
+			usage: map[string]any{
+				"input": 0.0, "output": 1000.0, "imageOutput": 0.0, "cacheRead": 0.0, "cacheWrite": 0.0,
+				"cost": map[string]any{},
+			},
+			wantOutput: 0.01,
+			wantTotal:  0.01,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := CalculateCost(model, tc.usage)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got["output"] != tc.wantOutput || got["total"] != tc.wantTotal {
+				t.Errorf("got output=%v total=%v, want output=%v total=%v", got["output"], got["total"], tc.wantOutput, tc.wantTotal)
+			}
+		})
 	}
 }

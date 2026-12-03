@@ -17,7 +17,9 @@ import (
 	"github.com/MichaelKinsy/PiG/internal/coding/pigversion"
 )
 
-// pi: packages/coding-agent/src/core/tools/read.ts, write.ts, ls.ts
+// pi: packages/coding-agent/src/core/tools/read.ts
+// pi: packages/coding-agent/src/core/tools/write.ts
+// pi: packages/coding-agent/src/core/tools/ls.ts
 
 // The read, write and ls tools against pinned Pi over seeded directory trees (text with LF, CRLF and no trailing newline, long lines, many lines,
 // empty files, binary content, directories, hidden and mixed-case names) and arguments (offsets and limits around every boundary, missing and
@@ -112,7 +114,8 @@ func TestFileToolsMatchPi(t *testing.T) {
 		default:
 			p.Tool, p.Args = "ls", map[string]any{"path": target}
 			if rng.Intn(3) == 0 {
-				p.Args["limit"] = float64(rng.Intn(6))
+				// Limit 0 is covered by TestLsLimitEdgeCases7121.
+				p.Args["limit"] = float64(1 + rng.Intn(6))
 			}
 			if rng.Intn(5) == 0 {
 				delete(p.Args, "path")

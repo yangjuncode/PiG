@@ -1,5 +1,7 @@
 package tools
 
+// pi: packages/coding-agent/src/core/bash-executor.ts
+
 import (
 	"bytes"
 	"context"
@@ -123,14 +125,15 @@ func (s scriptedBashOperations) Exec(_ context.Context, _, _ string, options Bas
 	return BashOperationsResult{ExitCode: s.scenario.ExitCode}, nil
 }
 
-// executeBashWithOperations (core/bash-executor.ts) against pinned Pi over 900 seeded scripted runs: chunk boundaries inside multi-byte characters and escape sequences, ANSI and OSC sequences, carriage returns, NUL and other control bytes, invalid UTF-8, a leading byte-order mark, outputs from empty to 260 KB (past the 50 KB spill to a file and the 100 KB rolling window), more than 2000 lines, aborts before, during and after the output, error throws, null and nonzero exit codes. Compared: every onChunk call, the result and the spilled file's content.
-func TestExecuteBashWithOperationsMatchesPi(t *testing.T) {
-	scenarios := bashExecScenarios()
+// runBashOracle runs scenarios through pinned Pi's executeBashWithOperations (testdata/bash_executor.mjs); env is added to the oracle's environment.
+func runBashOracle(t *testing.T, scenarios []bashExecScenario, env ...string) []bashExecOutcome {
+	t.Helper()
 	input, err := json.Marshal(scenarios)
 	if err != nil {
 		t.Fatal(err)
 	}
 	cmd := exec.CommandContext(t.Context(), "node", "testdata/bash_executor.mjs", pigversion.UpstreamPackageVersion)
+	cmd.Env = append(os.Environ(), env...)
 	cmd.Stdin = bytes.NewReader(input)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
@@ -142,6 +145,57 @@ func TestExecuteBashWithOperationsMatchesPi(t *testing.T) {
 	if err := json.Unmarshal(output, &want); err != nil {
 		t.Fatal(err)
 	}
+	return want
+}
+
+// Pi ends the stream of its spill file without waiting for it, so the oracle must read the file only once Pi's stream has closed. libuv on Windows writes the buffers of one writev one WriteFile at a time, and a write thread that is descheduled between two of them leaves a prefix of the file standing: CI read 29397 of 55385 bytes for scenario 133 of the test below. testdata/slow_spill_writev.cjs forces that schedule: the first two buffers of Pi's writev land at once and the rest 300 ms later.
+func TestBashOracleReadsPiSpillFileOnlyOnceItsStreamHasClosed(t *testing.T) {
+	line := strings.Repeat("a", 19999) + "\n"
+	var chunks []string
+	for range 4 {
+		chunks = append(chunks, hex.EncodeToString([]byte(line)))
+	}
+	code := 0
+	preload := strings.TrimSpace(os.Getenv("NODE_OPTIONS") + " --require=./testdata/slow_spill_writev.cjs")
+	got := runBashOracle(t, []bashExecScenario{{Chunks: chunks, AbortAfter: -2, UseSignal: true, ExitCode: &code}}, "NODE_OPTIONS="+preload)
+	if len(got) != 1 || got[0].File == nil {
+		t.Fatalf("oracle outcome %+v: no spill file", got)
+	}
+	if want := strings.Repeat(line, 4); *got[0].File != want {
+		t.Fatalf("oracle read %d bytes of Pi's spill file, want all %d", len(*got[0].File), len(want))
+	}
+}
+
+// Pi's executor ends its output stream without awaiting it (bash-executor.ts tempFileStream?.end() on both the finished and the aborted path), so Pi returns while the file may still be flushing. PiG flushes and closes the file before it returns: a reader that opens FullOutputPath at once, with no wait, finds all of it, for a finished run and for one cancelled partway.
+func TestExecuteBashWithOperationsFileIsCompleteWhenItReturns(t *testing.T) {
+	text := strings.Repeat("x", 59999) + "\n"
+	var chunks []string
+	for rest := []byte(text); len(rest) > 0; rest = rest[min(20000, len(rest)):] {
+		chunks = append(chunks, hex.EncodeToString(rest[:min(20000, len(rest))]))
+	}
+	code := 0
+	for _, abortAfter := range []int{-2, len(chunks) - 1} {
+		ctx, cancel := context.WithCancel(t.Context())
+		result, err := ExecuteBashWithOperations(ctx, "cmd", "/cwd", scriptedBashOperations{bashExecScenario{Chunks: chunks, AbortAfter: abortAfter, UseSignal: true, ExitCode: &code}, cancel}, BashExecOptions{})
+		cancel()
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, readErr := os.ReadFile(result.FullOutputPath)
+		_ = os.Remove(result.FullOutputPath)
+		if readErr != nil {
+			t.Fatalf("abortAfter %d: %v", abortAfter, readErr)
+		}
+		if string(data) != text {
+			t.Errorf("abortAfter %d: file has %d bytes at return, want all %d", abortAfter, len(data), len(text))
+		}
+	}
+}
+
+// executeBashWithOperations (core/bash-executor.ts) against pinned Pi over 900 seeded scripted runs: chunk boundaries inside multi-byte characters and escape sequences, ANSI and OSC sequences, carriage returns, NUL and other control bytes, invalid UTF-8, a leading byte-order mark, outputs from empty to 260 KB (past the 50 KB spill to a file and the 100 KB rolling window), more than 2000 lines, aborts before, during and after the output, error throws, null and nonzero exit codes. Compared: every onChunk call, the result and the spilled file's content.
+func TestExecuteBashWithOperationsMatchesPi(t *testing.T) {
+	scenarios := bashExecScenarios()
+	want := runBashOracle(t, scenarios)
 	mismatches, spilled, truncated, cancelled, thrown := 0, 0, 0, 0, 0
 	for i, scenario := range scenarios {
 		ctx, cancel := context.WithCancel(t.Context())

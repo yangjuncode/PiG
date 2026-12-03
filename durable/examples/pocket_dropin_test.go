@@ -9,6 +9,7 @@ package examples_test
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -19,6 +20,7 @@ import (
 	"github.com/MichaelKinsy/PiG/ai"
 	"github.com/MichaelKinsy/PiG/durable"
 	"github.com/MichaelKinsy/PiG/durable/harness"
+	"github.com/MichaelKinsy/PiG/durable/session/sessiontest"
 	"github.com/MichaelKinsy/PiG/durable/storage"
 	sqlitenode "github.com/MichaelKinsy/PiG/durable/storage/sqlite/node"
 )
@@ -42,25 +44,25 @@ type pocketArtifact struct {
 var (
 	// SessionsDoc: scope "session", read as harness.snapshot(SessionsDoc, context).
 	pocketSessionsDoc = durable.DefineDoc(durable.DocDefinition[pocketSessions]{
-		CommonDocDefinition: durable.CommonDocDefinition[pocketSessions]{Kind: "pocket.sessions", Version: 1, Initial: func() pocketSessions { return pocketSessions{Items: map[string]map[string]any{}} }, CheckpointWhen: func(pocketSessions, []durable.Op, durable.CheckpointInfo) bool { return false }},
-		DocumentSemantics:   durable.DocumentSemantics{Scope: durable.ScopeSession},
+		Kind: "pocket.sessions", Version: 1, Initial: func() pocketSessions { return pocketSessions{Items: map[string]map[string]any{}} }, CheckpointWhen: func(pocketSessions, []durable.Op, durable.CheckpointInfo) bool { return false },
+		Scope: durable.ScopeSession,
 	})
 	// PlanDoc and ChatDoc: conversation scope, latest history, a fork keeps the parent's current value.
 	pocketPlanDoc = durable.DefineDoc(durable.DocDefinition[pocketPlan]{
-		CommonDocDefinition: durable.CommonDocDefinition[pocketPlan]{Kind: "pocket.plan", Version: 1, Initial: func() pocketPlan { return pocketPlan{} }, CheckpointWhen: func(pocketPlan, []durable.Op, durable.CheckpointInfo) bool { return false }},
-		DocumentSemantics:   durable.DocumentSemantics{Scope: durable.ScopeConversation, History: durable.HistoryLatest, Fork: durable.ForkCurrent},
+		Kind: "pocket.plan", Version: 1, Initial: func() pocketPlan { return pocketPlan{} }, CheckpointWhen: func(pocketPlan, []durable.Op, durable.CheckpointInfo) bool { return false },
+		Scope: durable.ScopeConversation, History: durable.HistoryLatest, Fork: durable.ForkCurrent,
 	})
 	pocketChatDoc = durable.DefineDoc(durable.DocDefinition[pocketChat]{
-		CommonDocDefinition: durable.CommonDocDefinition[pocketChat]{Kind: "pocket.chat", Version: 1, Initial: func() pocketChat { return pocketChat{Messages: []string{}} }, CheckpointWhen: func(pocketChat, []durable.Op, durable.CheckpointInfo) bool { return false }},
-		DocumentSemantics:   durable.DocumentSemantics{Scope: durable.ScopeConversation, History: durable.HistoryLatest, Fork: durable.ForkCurrent},
+		Kind: "pocket.chat", Version: 1, Initial: func() pocketChat { return pocketChat{Messages: []string{}} }, CheckpointWhen: func(pocketChat, []durable.Op, durable.CheckpointInfo) bool { return false },
+		Scope: durable.ScopeConversation, History: durable.HistoryLatest, Fork: durable.ForkCurrent,
 	})
 	// ArtifactBodyDoc: a family keyed by artifact id with a seed.
 	pocketBodyDoc = durable.DefineDocFamily(durable.DocFamilyDefinition[pocketArtifact, pocketArtifact]{
 		Family: true,
 		Kind:   "pocket.artifact-body", Version: 1,
-		DocumentSemantics: durable.DocumentSemantics{Scope: durable.ScopeConversation, History: durable.HistoryLatest, Fork: durable.ForkCurrent},
-		Initial:           func(seed pocketArtifact) pocketArtifact { return seed },
-		CheckpointWhen:    func(pocketArtifact, []durable.Op, durable.CheckpointInfo) bool { return false },
+		Scope: durable.ScopeConversation, History: durable.HistoryLatest, Fork: durable.ForkCurrent,
+		Initial:        func(seed pocketArtifact) pocketArtifact { return seed },
+		CheckpointWhen: func(pocketArtifact, []durable.Op, durable.CheckpointInfo) bool { return false },
 	})
 )
 
@@ -84,7 +86,7 @@ func TestPocketOpenCreatesDocumentsAndSurvivesReopen(t *testing.T) {
 				_, err := durable.TxDoc[pocketChat](tx, pocketChatDoc, conversation.Id)
 				return err
 			},
-			OnReport: func(err error, _ durable.ReportInfo) { reports = append(reports, err) },
+			OnReport: func(report durable.Report) { reports = append(reports, report.Error) },
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -148,7 +150,7 @@ func TestPocketOpenCreatesDocumentsAndSurvivesReopen(t *testing.T) {
 	closeSession(t, opened)
 }
 
-// 2. subscribeCommits: busy state from pi.live document changes, spend from pi.usage, submissions from table changes.
+// 2. observeCommits: busy state from pi.live document changes, spend from pi.usage, submissions from table changes.
 func TestPocketCommitSubscriberTracksBusySpendAndSubmissions(t *testing.T) {
 	opened, err := harness.OpenHarness(background, storage.NewMemoryStorage(), harness.HarnessOptions{Models: fauxModels(fauxAnswer("Done.")), Registry: harness.CreateRegistry()})
 	if err != nil {
@@ -158,7 +160,7 @@ func TestPocketCommitSubscriberTracksBusySpendAndSubmissions(t *testing.T) {
 	busyChanges := []bool{}
 	var usageSeen, submissionsSeen int
 	var busy bool
-	unsubscribe := opened.SubscribeCommits(func(_ context.Context, publication durable.CommitPublication) {
+	unsubscribe := sessiontest.ObserveCommitsFunc(opened, func(_ context.Context, publication durable.CommitPublication) {
 		mu.Lock()
 		defer mu.Unlock()
 		for _, change := range publication.Changes {
@@ -283,7 +285,7 @@ func TestPocketToolHooksAreIntrospectableAndCallableFromATool(t *testing.T) {
 			},
 		})},
 		Tools: []*durable.ToolRegistration{
-			{ToolSchema: ai.ToolSchema{Name: "write_file", Description: "writes", Parameters: emptyParameters}, Execute: func(context.Context, any, durable.ToolExecutionApi) (durable.ToolExecutionResult, error) {
+			{Name: "write_file", Description: "writes", Parameters: emptyParameters, Execute: func(context.Context, any, durable.ToolExecutionApi) (durable.ToolExecutionResult, error) {
 				return textResult("written"), nil
 			}},
 		},
@@ -291,8 +293,8 @@ func TestPocketToolHooksAreIntrospectableAndCallableFromATool(t *testing.T) {
 	var memoNames []string
 	var nestedDecision *harness.BeforeToolResult
 	runner := new(durable.Extension{Name: "runner", Tools: []*durable.ToolRegistration{{
-		ToolSchema: ai.ToolSchema{Name: "run", Description: "runs a nested call through the hooks", Parameters: emptyParameters},
-		Replay:     durable.ReplayUnsafe,
+		Name: "run", Description: "runs a nested call through the hooks", Parameters: emptyParameters,
+		Replay: durable.ReplayUnsafe,
 		Execute: func(ctx context.Context, _ any, api durable.ToolExecutionApi) (durable.ToolExecutionResult, error) {
 			agent, err := api.Agent(ctx)
 			if err != nil {
@@ -359,4 +361,13 @@ func (api memoPrefixed) Memo(ctx context.Context, name string) (durable.JsonValu
 
 func (api memoPrefixed) MemoCandidate(ctx context.Context, name string, candidate durable.JsonValue) (durable.JsonValue, error) {
 	return api.ToolExecutionApi.MemoCandidate(ctx, api.prefix+name, candidate)
+}
+
+// Entry and Entries complete harness.HookApi, which `{ ...api, memo }` stands in for: a ToolExecutionApi reads no entries.
+func (memoPrefixed) Entry(context.Context, durable.EntryId) (*durable.EntryRecord, error) {
+	return nil, errors.New("a tool execution api reads no entries")
+}
+
+func (memoPrefixed) Entries(context.Context, durable.EntryQuery, int, durable.Cursor) (durable.Page[durable.EntryRecord, durable.Cursor], error) {
+	return durable.Page[durable.EntryRecord, durable.Cursor]{}, errors.New("a tool execution api reads no entries")
 }

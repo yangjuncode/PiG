@@ -94,7 +94,9 @@ type ExtensionOAuthConfig struct {
 	Login          func(context.Context, ai.OAuthLoginCallbacks) (ai.Credential, error)
 	RefreshToken   func(context.Context, ai.Credential) (ai.Credential, error)
 	GetAPIKey      func(ai.Credential) string
-	ModifyModels   func([]*ai.Model, ai.Credential) []*ai.Model
+	// GetAPIKeyContext is the error-returning form of GetAPIKey for callbacks that cross a process boundary and may fail. When set, it takes precedence over GetAPIKey.
+	GetAPIKeyContext func(context.Context, ai.Credential) (string, error)
+	ModifyModels     func([]*ai.Model, ai.Credential) ([]*ai.Model, error)
 }
 
 // ProviderConfigInput is the core registration input of ModelRegistry.RegisterProvider (provider-composer.ts:91); Models nil preserves the base catalog and an empty slice replaces it.
@@ -116,4 +118,17 @@ type ProviderConfigInput struct {
 	// Insecure skips TLS certificate verification for this provider's endpoint.
 	// pig additive (D36): carries ProviderConfig.Insecure through a registration composed in the native collection.
 	Insecure bool
+	// insecureOff is an explicit false: a registration that sets it turns an earlier opt-in off, where the zero Insecure is the omitted value that keeps it.
+	insecureOff bool
+}
+
+// InsecureSetting is the TLS opt-in the registration states: nil when it leaves insecure out, otherwise true or false (D36).
+func (input ProviderConfigInput) InsecureSetting() *bool {
+	return insecureSetting(input.Insecure, input.insecureOff)
+}
+
+// SetInsecureSetting states the TLS opt-in: nil leaves it out, true opts in and false turns an earlier opt-in off when the registration is merged.
+func (input *ProviderConfigInput) SetInsecureSetting(setting *bool) {
+	input.Insecure = setting != nil && *setting
+	input.insecureOff = setting != nil && !*setting
 }

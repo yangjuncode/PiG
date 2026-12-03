@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/MichaelKinsy/PiG/internal/tui/termsim"
+	"github.com/MichaelKinsy/PiG/tui/widthx"
 )
 
 type upstreamRenderHarness struct {
@@ -130,6 +131,40 @@ func TestUpstreamTUIBoundedRender(t *testing.T) {
 			}
 		}
 	}
+	// packages/tui/test/tui-render.test.ts "does not write duplicate cursor markers to the terminal" (#9257, Pi 25490ea49)
+	t.Run("does not write duplicate cursor markers to the terminal", func(t *testing.T) {
+		w := &upstreamBoundedWriteTerminal{}
+		ui := NewWithOutput(w, 80, 24)
+		ui.Add(&recordingComponent{lines: []string{"\x1b[31m界🙂\x1b[0m" + widthx.CursorMarker + " world" + widthx.CursorMarker}})
+		ui.Render()
+		output := strings.Join(w.writes, "")
+		if !strings.Contains(output, "\x1b[31m界🙂\x1b[0m world") {
+			t.Fatalf("visible styled text should be preserved: %q", output)
+		}
+		if strings.Contains(output, widthx.CursorMarker) {
+			t.Fatalf("internal cursor markers must not reach the terminal: %q", output)
+		}
+		if !strings.Contains(output, "\x1b[5G") {
+			t.Fatalf("the first marker should keep the cursor at visible column 4: %q", output)
+		}
+	})
+	// packages/tui/test/tui-render.test.ts "does not write cursor markers from other visible or scrollback lines" (#9257, Pi 25490ea49)
+	t.Run("does not write cursor markers from other visible or scrollback lines", func(t *testing.T) {
+		w := &upstreamBoundedWriteTerminal{}
+		ui := NewWithOutput(w, 80, 2)
+		ui.Add(&recordingComponent{lines: []string{"offscreen" + widthx.CursorMarker, "a" + widthx.CursorMarker, "visible-b" + widthx.CursorMarker}})
+		ui.Render()
+		output := strings.Join(w.writes, "")
+		if !strings.Contains(output, "offscreen") || !strings.Contains(output, "a") {
+			t.Fatalf("full renders should preserve scrollback and other visible lines: %q", output)
+		}
+		if strings.Contains(output, widthx.CursorMarker) {
+			t.Fatalf("internal cursor markers must not reach the terminal: %q", output)
+		}
+		if !strings.Contains(output, "\x1b[10G") {
+			t.Fatalf("the bottom visible marker should determine the cursor column: %q", output)
+		}
+	})
 	// .upstream/v0.87.1/packages/tui/test/tui-render.test.ts:165
 	t.Run("splits a large full render without changing its output", func(t *testing.T) {
 		w := &upstreamBoundedWriteTerminal{}
@@ -160,6 +195,41 @@ func TestUpstreamTUIBoundedRender(t *testing.T) {
 	})
 }
 
+func TestUpstreamTUIOSC133Markers(t *testing.T) {
+	// packages/tui/test/tui-render.test.ts "TUI OSC 133 markers"
+	// Terminals read 133;A as a new shell prompt and drop the OSC 7501 program status.
+	run := func(t *testing.T, overlay bool) {
+		w := &upstreamBoundedWriteTerminal{}
+		ui := NewWithOutput(w, 80, 24)
+		c := &recordingComponent{lines: []string{"\x1b]133;A\x07prompt", "\x1b]133;B\x07\x1b]133;C\x07output"}}
+		ui.Add(c)
+		if overlay {
+			ui.ShowOverlay(&recordingComponent{lines: []string{"ov"}}, OverlayOptions{})
+		}
+		ui.Render()
+		c.lines = append(slices.Clone(c.lines), "\x1b]133;A\x1b\\reply", "\x1b]133;B\x1b\\\x1b]133;C\x1b\\done")
+		ui.Render()
+		output := strings.Join(w.writes, "")
+		upstreamExcludes(t, output, "\x1b]133;")
+		for _, text := range []string{"prompt", "output", "reply", "done"} {
+			upstreamContains(t, output, text)
+		}
+	}
+	t.Run("does not write OSC 133 prompt markers to the terminal", func(t *testing.T) { run(t, false) })
+	t.Run("does not write OSC 133 prompt markers under an overlay", func(t *testing.T) { run(t, true) })
+	t.Run("keeps a stripped line unchanged across frames", func(t *testing.T) {
+		w := &upstreamBoundedWriteTerminal{}
+		ui := NewWithOutput(w, 80, 24)
+		c := &recordingComponent{lines: []string{"\x1b]133;A\x07prompt"}}
+		ui.Add(c)
+		ui.Render()
+		w.writes = nil
+		c.lines = []string{"\x1b]133;A\x1b\\prompt"}
+		ui.Render()
+		upstreamExcludes(t, strings.Join(w.writes, ""), "prompt")
+	})
+}
+
 func TestUpstreamTUIResize(t *testing.T) {
 	// .upstream/v0.87.1/packages/tui/test/tui-render.test.ts:510
 	t.Run("triggers full re-render when terminal height changes", func(t *testing.T) {
@@ -167,7 +237,7 @@ func TestUpstreamTUIResize(t *testing.T) {
 		h := newUpstreamRenderHarness(t, 40, 10)
 		lines := upstreamNumberedLines("Line", 3)
 		h.render(lines)
-		h.ui.height = 15
+		h.ui.SetFixedSize(h.ui.Width(), 15)
 		h.vt.resize(40, 15)
 		writes := h.render(lines)
 		upstreamContains(t, writes, "\x1b[2J")
@@ -180,7 +250,7 @@ func TestUpstreamTUIResize(t *testing.T) {
 		lines := upstreamNumberedLines("Line", 20)
 		h.render(lines)
 		for _, height := range []int{15, 8, 14, 11} {
-			h.ui.height = height
+			h.ui.SetFixedSize(h.ui.Width(), height)
 			h.vt.resize(40, height)
 			writes := h.render(lines)
 			upstreamExcludes(t, writes, "\x1b[2J")
@@ -193,7 +263,7 @@ func TestUpstreamTUIResize(t *testing.T) {
 		h := newUpstreamRenderHarness(t, 40, 10)
 		lines := upstreamNumberedLines("Line", 3)
 		h.render(lines)
-		h.ui.width = 60
+		h.ui.SetFixedSize(60, h.ui.Height())
 		h.vt.resize(60, 10)
 		upstreamContains(t, h.render(lines), "\x1b[2J")
 	})

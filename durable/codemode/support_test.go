@@ -23,6 +23,8 @@ import (
 	"github.com/MichaelKinsy/PiG/durable/harness"
 	"github.com/MichaelKinsy/PiG/durable/storage"
 	sqlitenode "github.com/MichaelKinsy/PiG/durable/storage/sqlite/node"
+	sdkjson "github.com/MichaelKinsy/PiG/extensions/sdk/json"
+	"github.com/MichaelKinsy/PiG/internal/jsstring"
 	"github.com/MichaelKinsy/PiG/telemetry"
 )
 
@@ -161,6 +163,15 @@ func addTool(t *testing.T, registry harness.Registry, tool *durable.ToolRegistra
 	}
 }
 
+// addNamespaced installs an extension that brings tools in a code mode namespace (Pi's `defineExtension({ name, namespace,
+// tools })`); without tools it is a namespace waiting for them (an MCP server not signed in yet).
+func addNamespaced(t *testing.T, registry harness.Registry, name string, namespace durable.ToolNamespace, tools ...*durable.ToolRegistration) {
+	t.Helper()
+	if err := registry.Install(&durable.Extension{Name: name, Namespace: &namespace, Tools: tools}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 const parametersSchema = `{"type":"object","properties":{"text":{"type":"string"},"id":{"type":"number"}}}`
 
 // tool is the test tools' shape: Parameters {text?, id?}.
@@ -170,8 +181,8 @@ func tool(name string, execute func(ctx context.Context, args toolArgs, api dura
 		panic(err)
 	}
 	return harness.DefineTool(durable.ToolRegistration{
-		ToolSchema: ai.ToolSchema{Name: name, Description: name, Parameters: parameters},
-		Replay:     replay,
+		Name: name, Description: name, Parameters: parameters,
+		Replay: replay,
 		Execute: func(ctx context.Context, args any, api durable.ToolExecutionApi) (durable.ToolExecutionResult, error) {
 			decoded, err := durable.FromJsonValue[toolArgs](args)
 			if err != nil {
@@ -580,20 +591,20 @@ func (s *heldStorage) holdCommits() *gate {
 	return g
 }
 
-func (s *heldStorage) Commit(ctx context.Context, writes []durable.StorageWrite, adopt func(durable.Seq)) (durable.Seq, error) {
+func (s *heldStorage) Commit(ctx context.Context, batches [][]durable.StorageWrite, receive func(index int, seq durable.Seq)) (durable.CommitResult, error) {
 	s.mu.Lock()
 	held, fail := s.held, s.fail
 	s.fail = nil
 	s.mu.Unlock()
 	if fail != nil {
-		return 0, fail
+		return durable.CommitResult{}, fail
 	}
 	if held != nil {
 		if err := held.wait(ctx); err != nil {
-			return 0, err
+			return durable.CommitResult{}, err
 		}
 	}
-	return s.MemoryStorage.Commit(ctx, writes, adopt)
+	return s.MemoryStorage.Commit(ctx, batches, receive)
 }
 
 // detailsOf is the details of the code mode call's result entry.
@@ -601,12 +612,12 @@ func detailsOf(t *testing.T, root harness.Conversation) ToolDetails {
 	t.Helper()
 	for _, entry := range allEntries(t, root) {
 		if durable.ToolResultEntry.Is(&entry) {
-			encoded, err := json.Marshal(entry.Model[0].(ai.ToolResultMessage).Details)
+			encoded, err := jsstring.MarshalJSON(entry.Model[0].(ai.ToolResultMessage).Details)
 			if err != nil {
 				t.Fatal(err)
 			}
 			var details ToolDetails
-			if err := json.Unmarshal(encoded, &details); err != nil {
+			if err := sdkjson.Unmarshal(encoded, &details); err != nil {
 				t.Fatal(err)
 			}
 			return details

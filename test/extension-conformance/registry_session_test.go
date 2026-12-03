@@ -161,6 +161,7 @@ func TestRegistrySessionFacadesAcrossSDKs(t *testing.T) {
 				b.ForgetProviderRegistration("conformance-oauth")
 				b.ForgetProviderRegistration("conformance-oauth-object")
 				b.ForgetProviderRegistration("conformance-oauth-large")
+				b.ForgetProviderRegistration("conformance-oauth-callbacks")
 				b.SetHostAction("getModelRegistryState", registryProbeState)
 				b.SetHostAction("getProviderAuth", func(_ context.Context, provider string) (map[string]any, error) {
 					if provider == "missing" {
@@ -181,16 +182,16 @@ func TestRegistrySessionFacadesAcrossSDKs(t *testing.T) {
 			if !ok {
 				t.Fatal("missing registry-session command")
 			}
-			*h.notify = nil
+			h.ui.ClearRecorded()
 			if err := command.Handler(t.Context(), ""); err != nil {
 				t.Fatal(err)
 			}
-			if len(*h.notify) != 1 {
-				t.Fatalf("notifications: %v", *h.notify)
+			if len(h.ui.Recorded()) != 1 {
+				t.Fatalf("notifications: %v", h.ui.Recorded())
 			}
 			var got any
 			// recordingUI appends the notification level.
-			text := strings.TrimSuffix((*h.notify)[0], ":info")
+			text := strings.TrimSuffix(h.ui.Recorded()[0], ":info")
 			if err := json.Unmarshal([]byte(text), &got); err != nil {
 				t.Fatalf("decode %q: %v", text, err)
 			}

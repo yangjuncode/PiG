@@ -10,28 +10,16 @@
 // (findPythonSDKRoot's staged-source strategy).
 package pysdk
 
-import (
-	"embed"
-	"io/fs"
-	"slices"
-)
+import "slices"
 
-//go:embed LICENSE pig_sdk/*.py pig_sdk/tui/*.py pyproject.toml
-var Source embed.FS
+// The bundle is one file, sdk.zst: the package's modules, its license and pyproject.toml as one zstd frame, in the layout internal/sdkpack documents. bundle_pack.go (go generate, automation/gen/packsdk) embeds it as Source and lists its files and their staging hash; coding/extension/pigsdk decodes it only when it stages the SDK. pig_sdk/__init__.py imports pig_sdk.tui at load, so the subpackage is staged with the package. TestEveryPackageSourceIsBundled fails when the list and the source tree disagree.
+//
+//go:generate go run ../../automation/gen/packsdk -pkg pysdk LICENSE pyproject.toml pig_sdk/*.py pig_sdk/tui/*.py
 
-// BundledFiles lists the embedded files, relative to the SDK root, in a stable
-// order. Paths use forward slashes; a stager recreates subdirectories.
-func BundledFiles() []string {
-	var files []string
-	// pig_sdk/__init__.py imports pig_sdk.tui at load, so the subpackage is staged with the package.
-	for _, pattern := range []string{"pig_sdk/*.py", "pig_sdk/tui/*.py"} {
-		matches, err := fs.Glob(Source, pattern)
-		if err != nil {
-			panic(err)
-		}
-		files = append(files, matches...)
-	}
-	files = append(files, "LICENSE", "pyproject.toml")
-	slices.Sort(files)
-	return files
-}
+// BundledFiles lists the bundled files, relative to the SDK root, in a stable
+// order. Paths use forward slashes; a stager recreates subdirectories. The
+// returned slice is the caller's to modify.
+func BundledFiles() []string { return slices.Clone(bundledFiles) }
+
+// StagedHash is the hash a staged copy is named and marked by: what coding/extension/pigsdk computes from the bundled files' names, sizes and contents.
+func StagedHash() string { return stagedHash }

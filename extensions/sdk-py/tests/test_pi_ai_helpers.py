@@ -29,7 +29,7 @@ def _load_golden():
     cases = []
     for path in sorted((VECTORS / "pi-ai").glob("*.json")):
         export = path.stem
-        if export in ("envApiKeyAuth", "createAssistantMessageEventStream"):
+        if export in ("envApiKeyAuth", "createAssistantMessageEventStream", "Type", "validateToolArguments"):  # Type has its own vectors (test_pi_ai_type_vectors.py); validateToolArguments is the host's (the Type.Refine conformance rows read its vectors)
             continue
         for case in _read_vectors("pi-ai", export):
             entry = {"fn": export, "args": [None if _is_undefined(arg) else arg for arg in case["args"]]}
@@ -90,6 +90,92 @@ CALLS = {
 
 def test_the_default_retry_delay_cap_is_pis():
     assert helpers.DEFAULT_MAX_AGENT_RETRY_DELAY_MS == 60_000
+
+
+def test_litellm_context_window_exceeded_is_overflow():
+    # Pi d3398f82 (#11492): the pattern is pinned by hand.
+    litellm = "400: litellm.ContextWindowExceededError: litellm.BadRequestError: litellm._pre_call_checks: Context Window exceeded for given call."
+    assert helpers.is_context_overflow({"role": "assistant", "stopReason": "error", "errorMessage": litellm})
+    assert not helpers.is_context_overflow({"role": "assistant", "stopReason": "stop", "errorMessage": litellm})
+    assert not helpers.is_context_overflow({"role": "assistant", "stopReason": "error", "errorMessage": "Throttling error: Context Window exceeded for given call"})
+
+
+def test_zhipu_usage_limit_1308_is_not_retryable():
+    # Pi c719d5b0 (#11572, #11537): the pattern is pinned by hand.
+    for text, want in (
+        ('429 {"error":{"code":"1308","message":"Usage limit reached for 5 hour."}}', False),
+        ('429 {"error":{"code":1308,"message":"Usage limit reached"}}', False),
+        ('429 {"error":{"code":"13081","message":"Too many requests"}}', True),
+    ):
+        assert helpers.is_retryable_assistant_error({"role": "assistant", "stopReason": "error", "errorMessage": text}) is want, text
+
+
+def test_connection_closed_is_retryable():
+    # Pi 9b88b94e2 packages/ai/test/retry.test.ts:106 (#12064): a gateway ends the stream with an Anthropic-style error event reading "Connection closed." (type changed from api_error to gateway_notice so the row still isolates connection.?closed after Pi a00a5048d).
+    for text, want in (
+        ('{"type":"error","error":{"type":"gateway_notice","message":"Connection closed."}}', True),
+        ("Connection closed by proxy server before the response completed", True),
+        ('{"type":"error","error":{"type":"api_error","message":"Connection closed. insufficient_quota"}}', False),
+        ("The connection was closed by the user", False),
+    ):
+        assert helpers.is_retryable_assistant_error({"role": "assistant", "stopReason": "error", "errorMessage": text}) is want, text
+
+
+def test_node_socket_error_codes_are_retryable():
+    # Pi 4699b5b26 packages/ai/test/retry.test.ts:65,77 (#12128): a provider error that reports only a Node socket error code is retried; a code inside a longer identifier is not.
+    for text, want in (
+        ("read ECONNRESET", True),
+        ("connect ETIMEDOUT 140.82.113.3:443", True),
+        ("write EPIPE", True),
+        ("connect ECONNREFUSED 127.0.0.1:443", True),
+        ("ECONNABORTED", True),
+        ("Connection reset by peer", True),
+        ("Invalid value EXECONNRESET", False),
+        ("Unknown field ETIMEDOUTX", False),
+        ("Invalid key ERR_EPIPE_ID", False),
+    ):
+        assert helpers.is_retryable_assistant_error({"role": "assistant", "stopReason": "error", "errorMessage": text}) is want, text
+
+
+def test_codex_websocket_connection_limit_is_retryable():
+    # Pi bb1a2b3542b5 packages/ai/test/retry.test.ts (#12124): the Codex WebSocket lifetime limit, as text or as the error code, is retried; a generic connection limit is not.
+    for text, want in (
+        ("Codex error: Responses websocket connection limit reached (60 minutes). Create a new websocket connection to continue.", True),
+        ("Codex error: websocket_connection_limit_reached", True),
+        ("WEBSOCKET CONNECTION LIMIT REACHED", True),
+        ("websocket-connection-limit-reached", True),
+        ("connection limit reached", False),
+        ("websocket connection limit", False),
+        ("connection limit reached on the websocket", False),
+        ("websocket connection limit reached: insufficient_quota", False),
+    ):
+        assert helpers.is_retryable_assistant_error({"role": "assistant", "stopReason": "error", "errorMessage": text}) is want, text
+
+
+def test_pimain_retry_patterns_are_retryable():
+    # Pi fb62c069b, 25190b72c, a00a5048d packages/ai/test/retry.test.ts: Cloudflare HTTP 525, gateway provider-unavailable/partial-response, and admission ceiling / temporary provider failures.
+    for text, want in (
+        ("525 <!DOCTYPE html><title>SSL handshake failed</title>", True),
+        ("400 payload 5250000 bytes exceeds limit", False),
+        ("The provider is temporarily unavailable. Retry shortly.", True),
+        ("The upstream provider is temporarily unavailable. Try again shortly.", True),
+        ("The provider ended the response before it was complete.", True),
+        ("The connection to the provider was reset. Retry shortly.", True),
+        ("The provider reported a failure while generating the response.", True),
+        ("Provider unavailable for this model", False),
+        ("The provider is unavailable in your region", False),
+        ("Unable to process request. Repeat the request later.", True),
+        ("waited 73.4s in queue, reaching this model's admission ceiling of 60s; retry after the hinted delay", True),
+        ('''{"type":"error","error":{"details":null,"type":"api_error","message":"Unable to complete this request right now. Please try again."},"request_id":"req_011CgfE1bTgPTDsor4TsApFv"}''', True),
+        ("Provider finish_reason: error", True),
+        ("Provider returned an empty response", True),
+        ("Upstream error from Relace: The model stopped before completing the response.", True),
+        ("The operation was aborted", False),
+        ('''{"type":"error","error":{"type":"invalid_request_error","message":"messages: at least one message is required"}}''', False),
+        ("Provider finish_reason: content_filter", False),
+        ('''{"type":"error","error":{"type":"api_error","message":"Monthly quota exceeded"}}''', False),
+    ):
+        assert helpers.is_retryable_assistant_error({"role": "assistant", "stopReason": "error", "errorMessage": text}) is want, text
 
 
 def test_the_golden_file_covers_every_helper():
@@ -205,3 +291,23 @@ def test_read_stored_credential_matches_the_pinned_package(tmp_path):
             path.write_text(text, encoding="utf-8")
         got = pig_sdk.read_stored_credential(provider, str(path))
         assert _json_stringify(got) == _json_stringify(case["result"]["credential"]), case["name"]
+
+
+def test_calculate_cost_image_output():
+    # Pi v1.7.0 packages/ai/src/models.ts:calculateCost: imageOutput prices image output tokens separately from text output tokens.
+    model = {
+        "id": "img",
+        "provider": "p",
+        "api": "x",
+        "reasoning": False,
+        "cost": {"input": 3, "output": 10, "imageOutput": 40, "cacheRead": 0, "cacheWrite": 0},
+    }
+    for usage, want_output, want_total in (
+        ({"input": 1000, "output": 1000, "imageOutput": 600, "cacheRead": 0, "cacheWrite": 0, "cost": {}}, 0.028, 0.031),
+        ({"input": 1000, "output": 1000, "cacheRead": 0, "cacheWrite": 0, "cost": {}}, 0.04, 0.043000000000000003),
+        ({"input": 0, "output": 500, "imageOutput": 900, "cacheRead": 0, "cacheWrite": 0, "cost": {}}, 0.02, 0.02),
+        ({"input": 0, "output": 1000, "imageOutput": 0, "cacheRead": 0, "cacheWrite": 0, "cost": {}}, 0.01, 0.01),
+    ):
+        got = helpers.calculate_cost(model, usage)
+        assert got["output"] == want_output and got["total"] == want_total, (usage, got)
+

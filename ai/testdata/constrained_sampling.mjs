@@ -1,5 +1,5 @@
-// Run Pi's constrained-sampling.ts (imported as-is, types stripped) over probes from stdin.
-// usage: node constrained_sampling.mjs <constrained-sampling.ts>
+// Run Pi's constrained-sampling module (the installed oracle's compiled constrained-sampling.js) over probes from stdin.
+// usage: node constrained_sampling.mjs <constrained-sampling.js>
 // {op: "strict"|"resolveStrict"|"grammar"|"input"|"delta", tool, supports, check, args, steps}. Results: {ok: value} or {err: message}; undefined is {ok: null, undef: true}.
 import { pathToFileURL } from "node:url";
 const sampling = await import(pathToFileURL(process.argv[2]).href);
@@ -29,7 +29,15 @@ process.stdout.write(
 					return settle(() => sampling.getGrammarToolInput(p.tool.name, p.args, p.property));
 				default: {
 					const buffer = { input: "", started: false, closed: false };
-					return { steps: p.steps.map((step) => settle(() => sampling.appendGrammarToolInputJsonDelta(buffer, p.property, step.next, step.close))) };
+					return {
+						steps: p.steps.map((step) =>
+							settle(() =>
+								step.kind === "append"
+									? sampling.appendGrammarToolInputJsonDelta(buffer, p.property, step.text)
+									: sampling.closeGrammarToolInputJson(buffer, p.property, step.kind === "closeNone" ? undefined : step.text),
+							),
+						),
+					};
 				}
 			}
 		}),

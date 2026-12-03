@@ -618,7 +618,7 @@ func TestTranscriptToolChangesOpenAIResponsesPoisonedHistory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	assertShapeJSON(t, encoded, `[{"role":"developer","tools":[{"description":"base_tool tool","name":"base_tool","parameters":{"properties":{},"type":"object"},"type":"function"}],"type":"additional_tools"},{"content":"base prompt","role":"developer"},{"content":[{"text":"before","type":"input_text"}],"role":"user"},{"content":"`+incrementalToolsNotice+`","role":"developer"},{"role":"developer","tools":[{"description":"late_tool tool","name":"late_tool","parameters":{"properties":{},"type":"object"},"type":"function"}],"type":"additional_tools"},{"content":"load late tool","role":"developer"},{"content":[{"text":"retry","type":"input_text"}],"role":"user"},{"arguments":"{}","call_id":"call_1","name":"late_tool","type":"function_call"},{"call_id":"call_1","output":"done","type":"function_call_output"},{"content":"between call and result","role":"developer"},{"content":[{"text":"go on","type":"input_text"}],"role":"user"}]`)
+	assertShapeJSON(t, encoded, `[{"role":"developer","tools":[{"description":"base_tool tool","name":"base_tool","parameters":{"properties":{},"type":"object"},"type":"function"}],"type":"additional_tools"},{"content":"base prompt","role":"developer"},{"content":[{"text":"before","type":"input_text"}],"role":"user"},{"content":"`+incrementalToolsNotice+`","role":"developer"},{"role":"developer","tools":[{"description":"late_tool tool","name":"late_tool","parameters":{"properties":{},"type":"object"},"type":"function"}],"type":"additional_tools"},{"content":"load late tool","role":"developer"},{"content":[{"text":"retry","type":"input_text"}],"role":"user"},{"arguments":"{}","call_id":"call_1","name":"late_tool","status":"completed","type":"function_call"},{"call_id":"call_1","output":"done","type":"function_call_output"},{"content":"between call and result","role":"developer"},{"content":[{"text":"go on","type":"input_text"}],"role":"user"}]`)
 	if got := responsesInputShape(input); !slices.Equal(got, want) {
 		t.Errorf("input = %v, want %v", got, want)
 	}
@@ -740,7 +740,7 @@ func TestTranscriptToolChangesOpenAICompletionsRequests(t *testing.T) {
 		{
 			name: "folds OpenAI-compatible updates into the system prompt without native support", providerID: "custom-provider", transcript: foldContext(),
 			tools:  []string{"late_tool"},
-			shape:  []string{"developer", "user"},
+			shape:  []string{"system", "user"},
 			system: []string{foldedPrompt},
 		},
 	} {

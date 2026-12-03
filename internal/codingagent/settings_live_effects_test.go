@@ -45,7 +45,7 @@ func TestSettingsLiveEffectsClosureTrace(t *testing.T) {
 	t.Run("hide thinking", TestOnSettingAppliedTogglesThinkingVisibility)
 	writeSettingsClosureTrace(t,
 		settingsClosureTraceEvent{kind: "update", subject: "autocomplete-max-visible", value: "15"},
-		settingsClosureTraceEvent{kind: "update", subject: "cache-miss-notices", value: "visible"},
+		settingsClosureTraceEvent{kind: "update", subject: "notices", value: "visible"},
 		settingsClosureTraceEvent{kind: "update", subject: "clear-on-shrink", value: "idle-cleared"},
 		settingsClosureTraceEvent{kind: "update", subject: "editor-padding", value: "2"},
 		settingsClosureTraceEvent{kind: "update", subject: "hide-thinking", value: "true"},
@@ -109,7 +109,7 @@ func TestOnSettingAppliedUpdatesAgentTransport(t *testing.T) {
 func TestOnSettingAppliedRebuildsCacheMissNotices(t *testing.T) {
 	dir := t.TempDir()
 	sm := NewSettingsManager(dir, dir)
-	if err := sm.SetShowCacheMissNotices(false); err != nil {
+	if err := sm.SetNotice(NoticeCacheMisses, false); err != nil {
 		t.Fatal(err)
 	}
 	session := NewSession("cache-miss", dir)
@@ -138,10 +138,10 @@ func TestOnSettingAppliedRebuildsCacheMissNotices(t *testing.T) {
 		t.Fatalf("cache miss notice rendered while disabled:\n%s", got)
 	}
 
-	if err := sm.SetShowCacheMissNotices(true); err != nil {
+	if err := sm.SetNotice(NoticeCacheMisses, true); err != nil {
 		t.Fatal(err)
 	}
-	mode.buildSlashContext(t.Context()).OnSettingApplied("cache-miss-notices", "true")
+	mode.buildSlashContext(t.Context()).OnSettingApplied("notices", "cacheMisses=true")
 	if got := strings.Join(mode.chatContainer.Render(100), "\n"); !strings.Contains(got, "Cache miss: 50k tokens re-billed") {
 		t.Fatalf("cache miss notice missing after live enable:\n%s", got)
 	}
@@ -167,7 +167,7 @@ func TestOnSettingAppliedUpdatesEditorAndOutputLayout(t *testing.T) {
 	if mode.outputPad != 0 {
 		t.Fatalf("output padding = %d, want 0", mode.outputPad)
 	}
-	block := mode.newAssistantMessageBlock()
+	block := mode.newAssistantMessageBlock(messageMeta{})
 	block.SetTextDelta("hello")
 	if got := block.Render(20)[1]; !strings.HasPrefix(got, "\x1b]133;B\x07\x1b]133;C\x07hello") {
 		t.Fatalf("new assistant block retained old padding: %q", got)
@@ -180,7 +180,7 @@ func TestOnSettingAppliedUpdatesEditorAndOutputLayout(t *testing.T) {
 // (toggleThinkingVisibility), and persists the preference. Mirrors upstream
 // settings-selector.ts's hide-thinking callback (interactive-mode.ts:3340-3355).
 func TestOnSettingAppliedTogglesThinkingVisibility(t *testing.T) {
-	block := tui.NewAssistantMessageComponent(nil, false, nil, "", nil, nil)
+	block := tui.NewAssistantMessageComponent(nil, false, nil, "", nil, nil, "", "")
 	block.SetThinkingDelta("reasoning about the answer")
 	mode := &InteractiveMode{
 		tuiInst:         tui.NewWithOutput(io.Discard, 100, 30),
@@ -231,8 +231,8 @@ func TestOnSettingAppliedClearsIdleStatusAfterDisablingClearOnShrink(t *testing.
 func TestOnSettingAppliedOutputPaddingReachesEveryChatAndPendingChild(t *testing.T) {
 	bash := tui.NewBashExecutionComponent("make", nil, false, 1)
 	bash.AppendOutput("live output\n")
-	compaction := tui.NewCompactionSummaryMessageComponent(tui.CompactionSummaryMessage{Summary: "s", TokensBefore: 10}, nil, 1)
-	pendingUser := tui.NewUserMessageComponent("queued", nil, 1, nil)
+	compaction := tui.NewCompactionSummaryMessageComponent(tui.CompactionSummaryMessage{Summary: "s", TokensBefore: 10}, nil, 1, nil, "", "")
+	pendingUser := tui.NewUserMessageComponent("queued", nil, 1, nil, "", "")
 	chat, pending := tui.NewContainer(), tui.NewContainer()
 	chat.Add(bash)
 	chat.Add(compaction)

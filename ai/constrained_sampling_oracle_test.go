@@ -12,13 +12,12 @@ import (
 	"reflect"
 	"strings"
 	"testing"
-
-	"github.com/MichaelKinsy/PiG/internal/testenv"
 )
 
+// samplingStep is one call on a grammar input buffer: kind "append" adds Text as a delta, "close" closes with Text as the complete input, and "closeNone" closes with none.
 type samplingStep struct {
-	Next  string `json:"next"`
-	Close bool   `json:"close"`
+	Kind string `json:"kind"`
+	Text string `json:"text"`
 }
 
 type samplingProbe struct {
@@ -120,18 +119,23 @@ func samplingProbes() []samplingProbe {
 	for range 1500 {
 		var steps []samplingStep
 		current := ""
-		for range 1 + g.random.Intn(5) {
-			next := current
-			switch g.random.Intn(6) {
+		for range 1 + g.random.Intn(6) {
+			text := inputs[g.random.Intn(len(inputs))]
+			switch g.random.Intn(8) {
 			case 0:
-				next = inputs[g.random.Intn(len(inputs))]
+				// A complete input that continues the input so far.
+				steps = append(steps, samplingStep{Kind: "close", Text: current + text})
+				current += text
 			case 1:
-				next = ""
+				// A complete input that need not continue it.
+				steps = append(steps, samplingStep{Kind: "close", Text: text})
+				current = text
+			case 2:
+				steps = append(steps, samplingStep{Kind: "closeNone"})
 			default:
-				next += inputs[g.random.Intn(len(inputs))]
+				steps = append(steps, samplingStep{Kind: "append", Text: text})
+				current += text
 			}
-			steps = append(steps, samplingStep{Next: next, Close: g.random.Intn(4) == 0})
-			current = next
 		}
 		probes = append(probes, samplingProbe{Op: "delta", Property: g.pick("input", "we\"ird", "é"), Steps: steps})
 	}
@@ -172,16 +176,17 @@ func sameSampling(t *testing.T, label string, got json.RawMessage, gotUndef bool
 	return reflect.DeepEqual(a, b)
 }
 
-// Pi's constrained-sampling.ts runs unchanged in Node on the same tools: the strict conversion (value and rejection message), the strict/grammar resolution for each support and strictness combination, and the streamed
-// grammar-input deltas.
+// Pi's constrained-sampling.js runs unchanged in Node on the same tools: the strict conversion (value and rejection message), the strict/grammar resolution for each support and strictness combination, and the streamed
+// grammar-input deltas. The module is the installed oracle's compiled file, Pi v1.5.2 plus the post-release fixes the release line carries
+// (automation/gen/pi-post-release-backports.mjs): the source mirror stays the pinned release, whose makeJsonSchemaNodeStrict still accepts a node without a type (Pi 406e719a6bff, #12049).
 func TestConstrainedSamplingMatchesPi(t *testing.T) {
 	probes := samplingProbes()
 	payload, err := json.Marshal(probes)
 	if err != nil {
 		t.Fatal(err)
 	}
-	src := filepath.Join(testenv.ModuleRoot(t), ".upstream", "current", "packages", "ai", "src", "api", "constrained-sampling.ts")
-	cmd := exec.CommandContext(t.Context(), "node", "--disable-warning=ExperimentalWarning", "testdata/constrained_sampling.mjs", src)
+	src := filepath.Join(piCodingAgentPackage(t), "node_modules", "@earendil-works", "pi-ai", "dist", "api", "constrained-sampling.js")
+	cmd := exec.CommandContext(t.Context(), "node", "testdata/constrained_sampling.mjs", src)
 	cmd.Stdin = bytes.NewReader(payload)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
@@ -260,7 +265,17 @@ func TestConstrainedSamplingMatchesPi(t *testing.T) {
 			buffer := &grammarToolInputJSONBuffer{}
 			ok, label = len(want.Steps) == len(probe.Steps), "delta"
 			for j, step := range probe.Steps {
-				delta, present, err := appendGrammarToolInputJSONDelta(buffer, probe.Property, step.Next, step.Close)
+				var delta string
+				var present bool
+				var err error
+				switch step.Kind {
+				case "append":
+					delta, present, err = appendGrammarToolInputJSONDelta(buffer, probe.Property, step.Text)
+				case "close":
+					delta, present, err = closeGrammarToolInputJSON(buffer, probe.Property, &step.Text)
+				default:
+					delta, present, err = closeGrammarToolInputJSON(buffer, probe.Property, nil)
+				}
 				encoded, undef, message := settleSampling(delta, err, present)
 				if j < len(want.Steps) && !sameSampling(t, "delta", encoded, undef, message, want.Steps[j]) {
 					ok = false

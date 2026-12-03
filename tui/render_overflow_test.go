@@ -8,7 +8,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
+	"github.com/MichaelKinsy/PiG/internal/jsstring"
 	"github.com/MichaelKinsy/PiG/tui/widthx"
 )
 
@@ -34,6 +36,7 @@ func newOverflowTUI(t *testing.T, out *bytes.Buffer, width, height int, lines *[
 	t.Helper()
 	dir := t.TempDir()
 	ui := NewWithOutput(out, width, height)
+	ownFrames(ui)
 	ui.SetLogDirectory(dir)
 	ui.now = func() time.Time { return time.Date(2026, 9, 25, 14, 30, 0, 123_000_000, time.UTC) }
 	ui.Add(renderFuncComponent(func(int) []string { return *lines }))
@@ -57,8 +60,8 @@ func TestOverflowFullRenderPathsEmitRowUnchanged(t *testing.T) {
 	}{
 		{name: "initial", prefix: "\x1b[?2026h"},
 		{name: "forced", setup: func(ui *TuiMainScreen, _ *[]string) { ui.ForceFullRender() }, prefix: "\x1b[?2026h\x1b[2J\x1b[H\x1b[3J"},
-		{name: "width-change", setup: func(ui *TuiMainScreen, _ *[]string) { ui.width = 20 }, prefix: "\x1b[?2026h\x1b[2J\x1b[H\x1b[3J"},
-		{name: "height-change", setup: func(ui *TuiMainScreen, _ *[]string) { ui.height = 12 }, prefix: "\x1b[?2026h\x1b[2J\x1b[H\x1b[3J"},
+		{name: "width-change", setup: func(ui *TuiMainScreen, _ *[]string) { ui.SetFixedSize(20, ui.Height()) }, prefix: "\x1b[?2026h\x1b[2J\x1b[H\x1b[3J"},
+		{name: "height-change", setup: func(ui *TuiMainScreen, _ *[]string) { ui.SetFixedSize(ui.Width(), 12) }, prefix: "\x1b[?2026h\x1b[2J\x1b[H\x1b[3J"},
 		{name: "clear-on-shrink", setup: func(ui *TuiMainScreen, lines *[]string) {
 			ui.SetClearOnShrink(true)
 			*lines = []string{"fits", "ok", "extra"}
@@ -71,7 +74,7 @@ func TestOverflowFullRenderPathsEmitRowUnchanged(t *testing.T) {
 			lines := []string{"fits", "ok"}
 			ui, dir := newOverflowTUI(t, &out, 20, 10, &lines)
 			if tc.name == "width-change" {
-				ui.width = 60
+				ui.SetFixedSize(60, ui.Height())
 			}
 			if tc.setup != nil {
 				ui.Render()
@@ -87,7 +90,7 @@ func TestOverflowFullRenderPathsEmitRowUnchanged(t *testing.T) {
 			if got := out.String(); got != want {
 				t.Fatalf("bytes = %q, want %q", got, want)
 			}
-			if ui.stopped {
+			if ui.stopped.Load() {
 				t.Fatal("full render stopped the renderer")
 			}
 			requireNoCrashLog(t, dir)
@@ -156,7 +159,7 @@ func TestOverflowDifferentialTerminatesWithCrashLog(t *testing.T) {
 	if got, want := out.String(), " \x1b[1B\r\n\x1b[?25h"; got != want {
 		t.Fatalf("terminal bytes = %q, want %q", got, want)
 	}
-	if !ui.stopped {
+	if !ui.stopped.Load() {
 		t.Fatal("renderer not stopped")
 	}
 	out.Reset()
@@ -334,5 +337,88 @@ func TestReviewOverflowAfterEmptyFrameDoesNotTerminate(t *testing.T) {
 			}
 			requireNoCrashLog(t, dir)
 		})
+	}
+}
+
+// Upstream measures a row as a UTF-16 string, where an unpaired surrogate is nonprinting, and the terminal write encodes it as U+FFFD.
+// A row that fills the terminal and ends in one therefore does not overflow, and the bytes written carry the replacement character.
+func TestOverflowMeasuresRowsBeforeUnpairedSurrogatesAreEncoded(t *testing.T) {
+	high := jsstring.FromUTF16([]uint16{0xd83d})
+	row := strings.Repeat("a", 20) + high
+	for _, tc := range []struct {
+		name   string
+		before []string
+		after  []string
+	}{
+		{name: "differential", before: []string{"fits"}, after: []string{"fits", row}},
+		{name: "full", before: nil, after: []string{"fits", row}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			lines := tc.before
+			ui, dir := newOverflowTUI(t, &out, 20, 10, &lines)
+			if lines != nil {
+				ui.Render()
+			}
+			out.Reset()
+			lines = tc.after
+			if value := renderRecover(ui); value != nil {
+				t.Fatalf("render terminated: %v", value)
+			}
+			if !strings.Contains(out.String(), strings.Repeat("a", 20)+"\ufffd"+widthx.SegmentReset) || !utf8.ValidString(out.String()) {
+				t.Fatalf("terminal bytes = %q, want the row with U+FFFD and valid UTF-8", out.String())
+			}
+			requireNoCrashLog(t, dir)
+		})
+	}
+}
+
+// The crash log is a UTF-8 file write in Pi, so an unpaired surrogate in a rendered row is U+FFFD there.
+func TestOverflowCrashLogEncodesUnpairedSurrogates(t *testing.T) {
+	var out bytes.Buffer
+	lines := []string{"fits"}
+	ui, dir := newOverflowTUI(t, &out, 20, 10, &lines)
+	ui.Render()
+	lines = []string{"fits", overflowRow + jsstring.FromUTF16([]uint16{0xd83d})}
+	if _, ok := renderRecover(ui).(*RenderOverflowError); !ok {
+		t.Fatal("render did not terminate with the overflow error")
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "pi-tui-crash.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !utf8.Valid(data) || !strings.Contains(string(data), overflowRow+"\ufffd") {
+		t.Fatalf("crash log = %q, want valid UTF-8 with U+FFFD", data)
+	}
+}
+
+// Port of Pi main 943a99e3c2e1f119fcd633741363a200e0677999 & 8209929fb553e7a8c91dc0894569f9ec43dd201f:
+// an unwritable crash log directory must still restore the terminal and report the width error.
+func TestOverflowUnwritableCrashLogStillStopsTerminalAndReportsWidthError(t *testing.T) {
+	var out bytes.Buffer
+	lines := []string{"fits", "ok"}
+	ui, dir := newOverflowTUI(t, &out, 20, 10, &lines)
+	blockingFile := filepath.Join(dir, "not-a-dir")
+	if err := os.WriteFile(blockingFile, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ui.SetLogDirectory(blockingFile)
+	ui.Render()
+	out.Reset()
+	lines = []string{"fits", overflowRow}
+
+	value := renderRecover(ui)
+	overflow, ok := value.(*RenderOverflowError)
+	if !ok {
+		t.Fatalf("recovered %T (%v), want *RenderOverflowError", value, value)
+	}
+	if !strings.Contains(overflow.Error(), "Rendered line 1 exceeds terminal width (43 > 20).") {
+		t.Fatalf("message = %q", overflow.Error())
+	}
+	if !strings.Contains(overflow.Error(), "Could not write debug log to "+filepath.Join(blockingFile, TUICrashLogName)+":") {
+		t.Fatalf("message = %q, want crash log error status", overflow.Error())
+	}
+	if !ui.stopped.Load() {
+		t.Fatal("renderer did not stop before propagating width error")
 	}
 }

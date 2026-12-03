@@ -176,14 +176,12 @@ func userText(m ai.UserMessage) string {
 }
 
 var lookup = &durable.ToolRegistration{
-	ToolSchema: ai.ToolSchema{
-		Name:        "lookup",
-		Description: "Look up record number n",
-		Parameters: map[string]any{
-			"type":       "object",
-			"properties": map[string]any{"n": map[string]any{"type": "number"}},
-			"required":   []any{"n"},
-		},
+	Name:        "lookup",
+	Description: "Look up record number n",
+	Parameters: map[string]any{
+		"type":       "object",
+		"properties": map[string]any{"n": map[string]any{"type": "number"}},
+		"required":   []any{"n"},
 	},
 	Execute: func(_ context.Context, args any, _ durable.ToolExecutionApi) (durable.ToolExecutionResult, error) {
 		n, _ := args.(map[string]any)["n"].(float64)
@@ -808,6 +806,7 @@ func run(args []string) error {
 		var cold, warm, opens, rss, cpu, bytes []float64
 		var all []float64
 		for i := range *samples {
+			//nolint:gosec // G204 (class b): program is self from os.Executable; args are fixed sample plus flag values (-model, -provider, fixture path from -dir and size, counts).
 			command := exec.Command(self, "sample", "-model", modelVariant, "-provider", providerKind, "-fixture", fixturePath(*dir, size), "-turns", strconv.Itoa(size), "-sample", strconv.Itoa(i))
 			command.Stderr = os.Stderr
 			output, err := command.Output()

@@ -14,6 +14,7 @@ import (
 	"github.com/MichaelKinsy/PiG/chord/delta"
 	"github.com/MichaelKinsy/PiG/durable"
 	"github.com/MichaelKinsy/PiG/internal/jsstring"
+	"github.com/MichaelKinsy/PiG/internal/lineadmission"
 	"github.com/MichaelKinsy/PiG/telemetry"
 )
 
@@ -25,9 +26,12 @@ import (
 // scan.
 const madeNestedCalls = "pi.tool.madeNestedCalls"
 
-// NestedCallState is one nested call of a running tool: its task, and once it ended, its result.
+// NestedCallState is one key of a running tool: a nested call, its task and once it ended its result, or a task created
+// under the key (CreateTaskErased with a Key). A member without Kind, written before keyed tasks, is a nested call's.
 type NestedCallState struct {
-	// TaskId is absent only inside the commit that creates the call; a creation that fails leaves no member.
+	// Kind is "nested" or "task"; absent in members written before keyed tasks.
+	Kind string `json:"kind,omitempty"`
+	// TaskId is absent only inside the commit that creates the member; a creation that fails leaves no member.
 	TaskId *durable.TaskId `json:"taskId,omitempty"`
 	// Result is exactly what ExecuteTool returns; absent while running, and for a call the scheduler faulted or orphaned.
 	Result *durable.NestedToolExecutionResult `json:"result,omitempty"`
@@ -40,11 +44,11 @@ const nestedCallKind = "pi.tool.nested-call"
 // finds the calls it already made, and the caller reads each result. Created with the nested task; the nested call's
 // terminal commit adds its result. One document per call, so no commit rewrites the others. It retires with the caller.
 var NestedCallDoc = durable.DefineDocFamily(durable.DocFamilyDefinition[NestedCallState, any]{
-	Kind:              nestedCallKind,
-	Version:           1,
-	DocumentSemantics: durable.DocumentSemantics{Scope: durable.ScopeTask},
-	Family:            true,
-	Initial:           func(any) NestedCallState { return NestedCallState{} },
+	Kind:    nestedCallKind,
+	Version: 1,
+	Scope:   durable.ScopeTask,
+	Family:  true,
+	Initial: func(any) NestedCallState { return NestedCallState{} },
 	// The document retires with its task.
 	CheckpointWhen: func(NestedCallState, []durable.Op, durable.CheckpointInfo) bool { return false },
 })
@@ -155,13 +159,18 @@ func (caller runtimeCaller) CommitFenced(ctx context.Context, change func(tx dur
 // NestedCalls is the nested-call state of one running tool call: the default key sequence and the admissions its cleanup
 // awaits. A call's admissions are awaited at cleanup, and none starts after it.
 type NestedCalls struct {
-	callId   string
-	resumes  bool
-	mu       sync.Mutex
-	sequence int
-	ended    bool
+	callId  string
+	resumes bool
+	// afterWake is set for a run after a wake: a position may then mean another call, so a call needs an explicit key.
+	afterWake bool
+	mu        sync.Mutex
+	sequence  int
+	ended     bool
 	// admissions counts the nested calls being admitted.
 	admissions sync.WaitGroup
+	// last is closed once the previous call's admission has reached the Session line (or that call ended): the next call
+	// enqueues its creation commit after it.
+	last chan struct{}
 	// made is whether this attempt committed the madeNestedCalls memo; a failed commit is tried again by the next call.
 	madeMu sync.Mutex
 	made   bool
@@ -196,8 +205,18 @@ func (n *NestedCalls) End() {
 	n.admissions.Wait()
 }
 
-// Execute calls another tool as a nested call (tool.ts executeTool).
+// Execute calls another tool as a nested call and waits for its result (tool.ts executeTool).
 func (n *NestedCalls) Execute(ctx context.Context, caller NestedCaller, name string, args map[string]any, options ...durable.NestedCallOptions) (durable.NestedToolExecutionResult, error) {
+	nested, err := n.ExecuteNoWait(ctx, caller, name, args, options...)
+	if err != nil {
+		return durable.NestedToolExecutionResult{}, err
+	}
+	return nested.Result(ctx)
+}
+
+// ExecuteNoWait is Execute with wait false (tool.ts executeTool): it returns once the nested call is started or found,
+// with a handle to its task and its result.
+func (n *NestedCalls) ExecuteNoWait(ctx context.Context, caller NestedCaller, name string, args map[string]any, options ...durable.NestedCallOptions) (durable.NestedToolCall, error) {
 	var option durable.NestedCallOptions
 	if len(options) > 0 {
 		option = options[0]
@@ -206,44 +225,73 @@ func (n *NestedCalls) Execute(ctx context.Context, caller NestedCaller, name str
 	if n.ended {
 		n.mu.Unlock()
 		// executeTool is async upstream: assertLive is a rejection of the returned promise, not a synchronous throw.
-		return durable.NestedToolExecutionResult{}, fmt.Errorf("Tool call %s has settled", n.callId)
+		return durable.NestedToolCall{}, fmt.Errorf("Tool call %s has settled", n.callId)
 	}
 	var key string
-	if option.Key != nil {
+	switch {
+	case option.Key != nil:
 		key = *option.Key
 		if err := checkNestedKey(key); err != nil {
 			n.mu.Unlock()
-			return durable.NestedToolExecutionResult{}, err
+			return durable.NestedToolCall{}, err
 		}
-	} else {
+	case n.afterWake:
+		n.mu.Unlock()
+		return durable.NestedToolCall{}, fmt.Errorf("Tool call %s needs explicit keys after a wake", n.callId)
+	default:
 		n.sequence++
 		key = strconv.Itoa(n.sequence)
 	}
 	// Registered now, so cleanup waits for it, including the memo.
 	n.admissions.Add(1)
+	// Calls reach the Session line in call order: upstream's executeTool runs synchronously to its first await and its
+	// continuations run in order, while goroutines that waited on the same memo wake in no order.
+	previous := n.last
+	turn := make(chan struct{})
+	n.last = turn
 	n.mu.Unlock()
+	var release sync.Once
+	defer release.Do(func() { close(turn) })
 	var id durable.TaskId
 	err := n.markMade(ctx, caller)
-	if err == nil {
-		id, err = startNestedCall(ctx, caller, n.callId, name, args, key, option, !n.resumes)
+	if err == nil && previous != nil {
+		select {
+		case <-previous:
+		case <-ctx.Done():
+		}
 	}
+	if err == nil {
+		prior := lineadmission.From(ctx)
+		admitted := lineadmission.With(ctx, func() {
+			if prior != nil {
+				prior()
+			}
+			release.Do(func() { close(turn) })
+		})
+		id, err = startNestedCall(admitted, caller, n.callId, name, args, key, option, !n.resumes)
+	}
+	// A caller whose commit does not report the Session line's admission (the core driver's) releases the next call once the
+	// creation commit settled; the call's own wait below must not hold it.
+	release.Do(func() { close(turn) })
 	n.admissions.Done()
 	if err != nil {
-		return durable.NestedToolExecutionResult{}, err
+		return durable.NestedToolCall{}, err
 	}
-	settled, err := caller.WaitForTask(ctx, id)
-	if err != nil {
-		return durable.NestedToolExecutionResult{}, err
-	}
-	stored, err := durable.Snapshot[NestedCallState](ctx, caller, NestedCallDoc, caller.TaskId(), key)
-	if err != nil {
-		return durable.NestedToolExecutionResult{}, err
-	}
-	// A copy the tool may change; a nested call the scheduler faulted or orphaned stored none.
-	if stored == nil || stored.Result == nil {
-		return fallbackResult(id, name, settled.State.Outcome), nil
-	}
-	return *stored.Result, nil
+	return durable.NestedToolCall{TaskId: id, Result: func(resultCtx context.Context) (durable.NestedToolExecutionResult, error) {
+		settled, err := caller.WaitForTask(resultCtx, id)
+		if err != nil {
+			return durable.NestedToolExecutionResult{}, err
+		}
+		stored, err := durable.Snapshot[NestedCallState](resultCtx, caller, NestedCallDoc, caller.TaskId(), key)
+		if err != nil {
+			return durable.NestedToolExecutionResult{}, err
+		}
+		// A copy the tool may change; a nested call the scheduler faulted or orphaned stored none.
+		if stored == nil || stored.Result == nil {
+			return fallbackResult(id, name, settled.State.Outcome), nil
+		}
+		return *stored.Result, nil
+	}}, nil
 }
 
 // ExecuteTool calls another tool as a nested call.
@@ -251,11 +299,17 @@ func (api *toolApi) ExecuteTool(ctx context.Context, name string, args map[strin
 	return api.nested.Execute(ctx, runtimeCaller{api.runtime}, name, args, options...)
 }
 
+// ExecuteToolNoWait is ExecuteTool with wait false: it returns once the nested call is started or found, with a handle
+// to its result.
+func (api *toolApi) ExecuteToolNoWait(ctx context.Context, name string, args map[string]any, options ...durable.NestedCallOptions) (durable.NestedToolCall, error) {
+	return api.nested.ExecuteNoWait(ctx, runtimeCaller{api.runtime}, name, args, options...)
+}
+
 // checkNestedKey rejects explicit keys that are empty, have a slash, are "__proto__", or are positive integers: keys are
 // path segments of the call ID, so IDs of different nested calls never collide, and default keys are positive integers.
 func checkNestedKey(key string) error {
 	if key == "" || strings.Contains(key, "/") || key == "__proto__" || isPositiveInteger(key) {
-		encoded, _ := json.Marshal(key)
+		encoded, _ := jsstring.MarshalJSON(key)
 		return fmt.Errorf(`Nested call key %s must be non-empty, without "/", not "__proto__", and not a positive integer`, encoded)
 	}
 	return nil
@@ -302,14 +356,17 @@ func startNestedCall(ctx context.Context, runtime NestedCaller, parentCallId, na
 			return err
 		}
 		if existing, found := state.Get("taskId").(float64); found {
-			record, err := tx.Task(durable.TaskId(existing))
-			if err != nil {
-				return err
-			}
 			same := false
-			if record != nil {
-				if input, err := durable.FromJsonValue[ToolTaskInput](record.Input); err == nil {
-					same = input.Kind == ToolTaskNested && input.Call != nil && input.Call.Name == name && sameArguments(input.Call.Arguments, arguments)
+			// A key a keyed task holds is no nested call's.
+			if state.Get("kind") != "task" {
+				record, err := tx.Task(durable.TaskId(existing))
+				if err != nil {
+					return err
+				}
+				if record != nil {
+					if input, err := durable.FromJsonValue[ToolTaskInput](record.Input); err == nil {
+						same = input.Kind == ToolTaskNested && input.Call != nil && input.Call.Name == name && sameArguments(input.Call.Arguments, arguments)
+					}
 				}
 			}
 			if !same {
@@ -328,6 +385,9 @@ func startNestedCall(ctx context.Context, runtime NestedCaller, parentCallId, na
 			AbandonOnRestart: &abandonOnRestart,
 		})
 		if err != nil {
+			return err
+		}
+		if err := state.Set("kind", "nested"); err != nil {
 			return err
 		}
 		if err := state.Set("taskId", float64(created)); err != nil {
@@ -416,9 +476,6 @@ func sameArguments(left, right map[string]any) bool {
 	encodedRight, err := durable.ToJsonValue(right)
 	return err == nil && jsonEqual(encodedLeft, encodedRight)
 }
-
-// isNestedSlot is whether a slot draft is a nested call's (it names its parent task).
-func isNestedSlot(slot *delta.Object) bool { return slot.Get("parentTaskId") != nil }
 
 // maxSummaryErrorChars is the error text a nested call's summary keeps.
 const maxSummaryErrorChars = 500

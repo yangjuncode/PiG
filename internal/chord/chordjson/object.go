@@ -175,6 +175,27 @@ func (object *Object) Clone() *Object {
 
 // Keys returns the keys in own-key order.
 func (object *Object) Keys() []string {
+	return object.AppendKeys(make([]string, 0, object.Len()))
+}
+
+// AppendKeys appends the keys in own-key order to dst and returns it, so a caller that walks many objects can reuse one buffer.
+func (object *Object) AppendKeys(dst []string) []string {
+	if object == nil {
+		return dst
+	}
+	if !object.indexKeys {
+		for at := range object.entries {
+			if entry := &object.entries[at]; entry.live {
+				dst = append(dst, entry.key)
+			}
+		}
+		return dst
+	}
+	return append(dst, object.indexOrderedKeys()...)
+}
+
+// indexOrderedKeys is Keys for an object with array-index keys, which are ordered first.
+func (object *Object) indexOrderedKeys() []string {
 	keys := make([]string, 0, object.Len())
 	for key := range object.All() {
 		keys = append(keys, key)
@@ -317,6 +338,13 @@ func encodeLoneSurrogates(out *bytes.Buffer, text string) {
 	for at := loneSurrogateAt(text, 0); at >= 0; at = loneSurrogateAt(text, start) {
 		writeStringBody(out, text[start:at])
 		unit := 0xD000 | rune(text[at+1]&0x3F)<<6 | rune(text[at+2]&0x3F)
+		if low := at + 3; unit < 0xDC00 && low+2 < len(text) && text[low] == 0xED && text[low+1] >= 0xB0 && text[low+1] <= 0xBF && text[low+2] >= 0x80 && text[low+2] <= 0xBF {
+			// A high unit directly followed by a low unit is one character in a JavaScript string, which JSON.stringify writes as itself.
+			pair := 0x10000 + (unit-0xD800)<<10 + (0xD000 | rune(text[low+1]&0x3F)<<6 | rune(text[low+2]&0x3F)) - 0xDC00
+			writeStringBody(out, string(pair))
+			start = at + 6
+			continue
+		}
 		fmt.Fprintf(out, "\\u%04x", unit)
 		start = at + 3
 	}

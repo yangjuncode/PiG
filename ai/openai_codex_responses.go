@@ -1,6 +1,8 @@
 // 中文导读：OpenAI Codex Responses provider（providers/openai-codex-responses.ts），strict mode 默认开。
 package ai
 
+// Ports packages/ai/src/api/openai-codex-responses.ts (resolveCodexUrl and the provider construction of stream).
+
 import (
 	"context"
 	"fmt"

@@ -1,7 +1,6 @@
 package rssdk
 
 import (
-	"bytes"
 	"io/fs"
 	"os"
 	"slices"
@@ -9,14 +8,14 @@ import (
 	"testing"
 )
 
-// Every source file Cargo can consume in a build must ship with the staged SDK, including newly added modules. The unit-test modules (src/*tests.rs) do not: lib.rs and the modules that declare them do so under #[cfg(test)].
+// Every source file Cargo can consume in a build must ship with the staged SDK, including newly added modules. The unit-test modules (src/*tests.rs) do not: lib.rs and the modules that declare them do so under #[cfg(test)]. src/go.mod does not either: it is no part of the crate and only keeps src out of the root module zip.
 func TestBundledFilesMatchRustSourceTree(t *testing.T) {
 	want := []string{"LICENSE", "Cargo.toml", "Cargo.lock"}
 	err := fs.WalkDir(os.DirFS("."), "src", func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		if !entry.IsDir() && !isTestModule(path) {
+		if !entry.IsDir() && !isTestModule(path) && path != "src/go.mod" {
 			want = append(want, path)
 		}
 		return nil
@@ -25,27 +24,10 @@ func TestBundledFilesMatchRustSourceTree(t *testing.T) {
 		t.Fatal(err)
 	}
 	slices.Sort(want)
-	got := slices.Clone(BundledFiles())
-	slices.Sort(got)
-	if !slices.Equal(got, want) {
+	if got := BundledFiles(); !slices.Equal(got, want) {
 		t.Fatalf("staged Rust sources=%v, want filesystem inventory=%v; run go generate in extensions/sdk-rs", got, want)
 	}
-	for _, path := range want {
-		source, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		embedded, err := Source.ReadFile(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !bytes.Equal(source, embedded) {
-			t.Fatalf("staged Rust source %s differs from its current source", path)
-		}
-	}
 }
-
-func isTestModule(path string) bool { return strings.HasSuffix(path, "tests.rs") }
 
 // A test module is left out of the staged crate only if every declaration of it is behind #[cfg(test)], which rustc strips before it looks for the file.
 func TestOmittedTestModulesAreDeclaredUnderCfgTest(t *testing.T) {

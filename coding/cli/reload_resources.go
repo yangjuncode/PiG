@@ -6,15 +6,22 @@ import (
 	"github.com/MichaelKinsy/PiG/internal/codingagent"
 	"github.com/MichaelKinsy/PiG/internal/codingagent/prompts"
 	"github.com/MichaelKinsy/PiG/internal/codingagent/tools"
+	"github.com/MichaelKinsy/PiG/internal/packagemanager"
 )
 
+// Ports packages/coding-agent/src/core/resource-loader.ts (DefaultResourceLoader.reload for a CLI build).
 func reloadResourceSnapshotProvider(cwd, agentDir string, sm *codingagent.SettingsManager, flags Args, skillScopes *[]string) func() codingagent.ReloadResourceSnapshot {
 	return func() codingagent.ReloadResourceSnapshot {
 		if err := validateConfiguredResourceEntries(cwd, agentDir, sm, sm.IsProjectTrusted()); err != nil {
 			return codingagent.ReloadResourceSnapshot{Err: err}
 		}
-		resetCLIPackageResolutions()
-		extConfigs := collectExtensionConfigs(cwd, agentDir, sm, flags, nil)
+		// resource-loader.ts reload: resolve() installs each configured Package that is missing before it resolves the -e sources, which refresh. A failure is skipped and warns.
+		installFailures, err := installPackagesForLoad(flags.packages, cwd, agentDir, sm)
+		if err != nil {
+			return codingagent.ReloadResourceSnapshot{Err: err}
+		}
+		cliExtensions := collectCLIExtensionConfigs(cwd, agentDir, sm, flags.packages, flags.Extensions)
+		extConfigs := collectExtensionConfigsWith(cliExtensions, cwd, agentDir, sm, flags, nil)
 		if err := cliPackageSourceError(extConfigs); err != nil {
 			return codingagent.ReloadResourceSnapshot{Err: err}
 		}
@@ -23,7 +30,7 @@ func reloadResourceSnapshotProvider(cwd, agentDir string, sm *codingagent.Settin
 		// One walk of the ancestor .agents/skills directories serves the skills and their source infos, as Pi's resolve() makes one.
 		skillScan := codingagent.NewAgentsSkillScan(cwd)
 		skillPaths := collectSkillInputsIn(skillScan, cwd, agentDir, sm, flags, skillScopes)
-		contextFiles := loadContextFiles(cwd, agentDir, flags.NoContextFiles)
+		contextFiles := loadContextFiles(cwd, agentDir, flags.NoContextFiles, loadsProjectContextFiles(flags, sm.IsProjectTrusted()))
 		infos := resourceSourceInfosIn(skillScan, cwd, agentDir, sm, flags, extConfigs)
 		return codingagent.ReloadResourceSnapshot{
 			PromptPaths:             promptPaths,
@@ -32,6 +39,7 @@ func reloadResourceSnapshotProvider(cwd, agentDir string, sm *codingagent.Settin
 			ContextFiles:            contextFiles,
 			SystemPromptSourcePaths: resolvePromptInputs(cwd, agentDir, flags, sm.IsProjectTrusted()).sourcePaths,
 			ResourceSourceInfo:      infos,
+			ExtensionWarnings:       packagemanager.PackageInstallWarnings(installFailures, packagemanager.MissingLocalPackages(cwd, agentDir, sm), cliExtensions.installFailures),
 		}
 	}
 }

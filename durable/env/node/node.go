@@ -16,11 +16,13 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
+	"unicode/utf8"
 
 	durableenv "github.com/MichaelKinsy/PiG/durable/env"
 
 	"github.com/MichaelKinsy/PiG/internal/jsstring"
 	"github.com/MichaelKinsy/PiG/internal/nodeerrno"
+	"github.com/MichaelKinsy/PiG/internal/nodefs"
 	"github.com/MichaelKinsy/PiG/internal/nodespawn"
 )
 
@@ -138,7 +140,7 @@ func (env *NodeExecutionEnv) OpenTextLineReader(ctx context.Context, path string
 	if err := abortedFileError(ctx, resolved); err != nil {
 		return nil, err
 	}
-	file, err := os.Open(resolved)
+	file, err := nodefs.OpenFile(resolved, os.O_RDONLY, 0)
 	if err != nil {
 		return nil, toFileError(err, fsCall{syscall: "open", path: resolved})
 	}
@@ -193,7 +195,7 @@ func (env *NodeExecutionEnv) ReadBinaryFile(ctx context.Context, path string) ([
 	if err := abortedFileError(ctx, resolved); err != nil {
 		return nil, err
 	}
-	data, err := os.ReadFile(resolved)
+	data, err := nodefs.ReadFile(resolved)
 	if err != nil {
 		return nil, toFileError(err, fsCall{syscall: "open", path: resolved})
 	}
@@ -238,7 +240,7 @@ func (env *NodeExecutionEnv) writeWithParents(ctx context.Context, resolved stri
 	if err := abortedFileError(ctx, resolved); err != nil {
 		return err
 	}
-	file, err := os.OpenFile(resolved, flags, 0o666)
+	file, err := nodefs.OpenFile(resolved, flags, 0o666)
 	if err != nil {
 		return toFileError(err, fsCall{syscall: "open", path: resolved})
 	}
@@ -321,7 +323,7 @@ func (env *NodeExecutionEnv) RenameFile(ctx context.Context, sourcePath, destina
 	if err := abortedFileError(ctx, destination); err != nil {
 		return err
 	}
-	if err := os.Rename(source, destination); err != nil {
+	if err := nodeerrno.Rename(source, destination); err != nil {
 		return toFileError(err, fsCall{syscall: "rename", path: source, dest: destination})
 	}
 	return nil
@@ -361,6 +363,9 @@ func fileInfoFromStats(path string, stats fs.FileInfo) (durableenv.FileInfo, err
 	}, nil
 }
 
+// testHookBeforeListLstat runs before ListDir lstats an entry, so a test can remove the entry as another process would between readdir and lstat.
+var testHookBeforeListLstat func(entryPath string)
+
 // ListDir lists direct children in directory order without following
 // symlinks; unsupported file types are omitted.
 func (env *NodeExecutionEnv) ListDir(ctx context.Context, path string) ([]durableenv.FileInfo, error) {
@@ -377,9 +382,20 @@ func (env *NodeExecutionEnv) ListDir(ctx context.Context, path string) ([]durabl
 		if err := abortedFileError(ctx, resolved); err != nil {
 			return nil, err
 		}
+		// Node decodes names as UTF-8 with U+FFFD; lstat of the decoded path is ENOENT, which Pi (#12055) leaves out.
+		if !utf8.ValidString(name) {
+			continue
+		}
 		entryPath := filepath.Join(resolved, name)
+		if testHookBeforeListLstat != nil {
+			testHookBeforeListLstat(entryPath)
+		}
 		stats, err := os.Lstat(entryPath)
 		if err != nil {
+			// Removed between enumeration and lstat: not part of the listing any more.
+			if errnoCode(err) == "ENOENT" {
+				continue
+			}
 			return nil, toFileError(err, fsCall{syscall: "lstat", path: entryPath})
 		}
 		if info, err := fileInfoFromStats(entryPath, stats); err == nil {

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"slices"
 	"sync"
 	"time"
@@ -60,10 +61,24 @@ func takeStartupInput() []string {
 	return chunks
 }
 
+// StartupTerminal is the terminal surface a startup prompt drives.
+type StartupTerminal interface {
+	StartWithReadError(onInput func([]byte), onResize func(), onReadError func(error)) error
+	Stop()
+	Write(data string)
+}
+
 type StartupUIOptions struct {
-	AgentDir   string
-	Settings   Settings
-	ThemePaths []string
+	AgentDir           string
+	Settings           Settings
+	ThemePaths         []string
+	BundledThemes      []tui.BundledTheme
+	KeybindingDefaults map[string][]KeyID
+	BlockedKind        tui.ProgramStatusKind
+	// Terminal overrides the stdio terminal when non-nil (for tests).
+	Terminal StartupTerminal
+	// Output overrides stdout rendering target when non-nil (for tests).
+	Output io.Writer
 }
 
 // SelectStartupSession is Pi's selectSession(currentSessionsLoader, allSessionsLoader, settingsManager) (cli/session-picker.ts:15-54), the --resume picker. Ports packages/coding-agent/src/cli/session-picker.ts.
@@ -84,10 +99,10 @@ func selectStartupSession(
 	allLoader func(SessionListOptions) ([]SessionInfo, error),
 	opts StartupUIOptions,
 	ui *tui.TuiMainScreen,
-	terminal startupTerminal,
+	terminal StartupTerminal,
 ) (path string, selected bool, err error) {
-	configureStartupTheme(opts.Settings, opts.ThemePaths)
-	selector, outcome := newStartupSessionSelector(currentLoader, allLoader, NewKeybindingsManager(opts.AgentDir))
+	keybindings := configureStartupTui(opts)
+	selector, outcome := newStartupSessionSelector(currentLoader, allLoader, keybindings)
 	completed, err := runStartupComponentWith(selector, opts, false, ui, terminal)
 	if err != nil {
 		return "", false, err
@@ -115,7 +130,8 @@ func newStartupSessionSelector(currentLoader, allLoader func(SessionListOptions)
 // selected=false when the user cancels.
 func ShowStartupSelector(title string, options []string, opts StartupUIOptions) (index int, selected bool, err error) {
 	selector := newStartupSelector(title, options, opts)
-	completed, err := runStartupComponent(selector, opts, true)
+	blocked := DialogBlockedStatus(dialogBlockedKind(opts.BlockedKind, tui.ProgramStatusKindQuestion), title)
+	completed, err := runStartupComponentBlocked(selector, opts, true, &blocked)
 	if err != nil {
 		return -1, false, err
 	}
@@ -130,7 +146,8 @@ func ShowStartupSelector(title string, options []string, opts StartupUIOptions) 
 // services exist. It returns selected=false when the user cancels.
 func ShowStartupInput(title, placeholder string, opts StartupUIOptions) (value string, selected bool, err error) {
 	input := newStartupInput(title, placeholder, opts)
-	completed, err := runStartupComponent(input, opts, true)
+	blocked := DialogBlockedStatus(dialogBlockedKind(opts.BlockedKind, tui.ProgramStatusKindQuestion), title)
+	completed, err := runStartupComponentBlocked(input, opts, true, &blocked)
 	if err != nil {
 		return "", false, err
 	}
@@ -145,36 +162,41 @@ func ShowStartupInput(title, placeholder string, opts StartupUIOptions) (value s
 // component (cli/startup-ui.ts:84-92,185-189), and ExtensionSelectorComponent themes its title and rows when it
 // is constructed (extension-selector.ts:48-84), so they are drawn under the grayscale system theme.
 func newStartupSelector(title string, options []string, opts StartupUIOptions) *tui.ExtensionSelectorComponent {
-	configureStartupTheme(opts.Settings, opts.ThemePaths)
+	configureStartupTui(opts)
 	return tui.NewExtensionSelectorComponent(title, options, nil, nil)
 }
 
 // newStartupInput builds the input after the startup theme is configured, as showStartupInput does (cli/startup-ui.ts:238-262).
 func newStartupInput(title, placeholder string, opts StartupUIOptions) *tui.ExtensionInputComponent {
-	configureStartupTheme(opts.Settings, opts.ThemePaths)
+	configureStartupTui(opts)
 	return tui.NewExtensionInputComponent(title, placeholder, nil, nil)
 }
 
-// startupTerminal is the terminal surface a startup prompt drives.
-type startupTerminal interface {
-	StartWithReadError(onInput func([]byte), onResize func(), onReadError func(error)) error
-	Stop()
-	Write(data string)
-}
-
-// runStartupComponent runs a component built after configureStartupTheme.
-func runStartupComponent(component startupComponent, opts StartupUIOptions, clear bool) (bool, error) {
-	ui := tui.New()
+func runStartupComponentBlocked(component startupComponent, opts StartupUIOptions, clear bool, blocked *BlockedStatus) (bool, error) {
+	var ui *tui.TuiMainScreen
+	if opts.Output != nil {
+		ui = tui.NewWithOutput(opts.Output, 80, 24)
+	} else {
+		ui = tui.New()
+	}
 	ui.SetLogDirectory(opts.AgentDir)
-	return runStartupComponentWith(component, opts, clear, ui, tui.NewStdioProcessTerminal())
+	term := opts.Terminal
+	if term == nil {
+		term = tui.NewStdioProcessTerminal()
+	}
+	return runStartupComponentWithBlocked(component, opts, clear, ui, term, blocked)
 }
 
-// runStartupComponentWith runs a startup prompt on ui and terminal. Mirrors
-// upstream startStartupTui: the prompt renders at once while the terminal's
-// colors are queried; replies, including those after the timeout, retheme the
-// prompt and are never delivered as input.
+// runStartupComponentWith runs a startup prompt on ui and terminal without a blocked program status report.
+func runStartupComponentWith(component startupComponent, opts StartupUIOptions, clear bool, ui *tui.TuiMainScreen, terminal StartupTerminal) (bool, error) {
+	return runStartupComponentWithBlocked(component, opts, clear, ui, terminal, nil)
+}
+
+// runStartupComponentWithBlocked runs a startup prompt on ui and terminal and, when blocked is non-nil,
+// reports blocked program status (OSC 7501) on terminal before starting it. Mirrors upstream showStartupDialog
+// + startStartupTui.
 // Ports packages/tui/src/tui.ts (terminal color reply consumption).
-func runStartupComponentWith(component startupComponent, opts StartupUIOptions, clear bool, ui *tui.TuiMainScreen, terminal startupTerminal) (bool, error) {
+func runStartupComponentWithBlocked(component startupComponent, opts StartupUIOptions, clear bool, ui *tui.TuiMainScreen, terminal StartupTerminal, blocked *BlockedStatus) (bool, error) {
 	asyncSelector, _ := component.(*SessionSelectorComponent)
 	var updates <-chan func()
 	var ready <-chan struct{}
@@ -190,6 +212,16 @@ func runStartupComponentWith(component startupComponent, opts StartupUIOptions, 
 	ui.SetShowHardwareCursor(opts.Settings.GetShowHardwareCursor())
 	ui.SetClearOnShrink(opts.Settings.GetClearOnShrink())
 	ui.Add(component)
+	if blocked != nil {
+		if statusTerm, ok := terminal.(interface{ SetProgramStatus(tui.ProgramStatus) }); ok {
+			statusTerm.SetProgramStatus(tui.ProgramStatus{
+				App:     AppName,
+				State:   tui.ProgramStateBlocked,
+				Kind:    blocked.Kind,
+				Message: blocked.Message,
+			})
+		}
+	}
 
 	inputCh := make(chan []byte, 32)
 	inputErrCh := make(chan error, 1)
@@ -213,15 +245,11 @@ func runStartupComponentWith(component startupComponent, opts StartupUIOptions, 
 
 	// The terminal's colors regenerate the system theme and resolve "" tokens; re-rendering rebuilds the prompt with them.
 	themeSetting := opts.Settings.themeSetting()
-	themed, _ := component.(interface{ startupTheme() string })
 	applyColors := func(colors tui.TerminalColors) {
 		tui.SetTerminalColors(colors)
 		name, ok := tui.ResolveThemeSettingPresence(themeSetting, tui.GetTerminalTheme())
 		if !ok {
 			name = tui.SystemThemeName
-		}
-		if themed != nil {
-			name = themed.startupTheme()
 		}
 		tui.SetThemeByName(name)
 		ui.Invalidate()
@@ -292,6 +320,7 @@ func runStartupComponentWith(component startupComponent, opts StartupUIOptions, 
 	dispatch(takeStartupInput())
 
 	for !component.Done() {
+		//portlint:allow golifetime startup dialog loop exits via component.Done() driven by terminal input, Esc/Ctrl+C, or closed terminal channel
 		select {
 		case <-ready:
 			asyncSelector.drainLoadUpdates()
@@ -326,23 +355,37 @@ func runStartupComponentWith(component startupComponent, opts StartupUIOptions, 
 		return false, asyncSelector.operationError
 	}
 
-	// Stop joins the terminal's decoder before retaining its final events for the next owner.
-	stopAndDrain(true)
-
 	if clear {
 		ui.Clear()
 		ui.Render()
+		// upstream: cli/startup-ui.ts:118-122 clearStartupTui waits 25 ms after the clear for the render requestRender queued; Render here draws before it returns.
 		time.Sleep(25 * time.Millisecond)
 	}
+
+	// upstream: cli/startup-ui.ts:163-164,235-236 stop the terminal once the clear has settled. Stop joins the terminal's decoder before retaining its final
+	// events for the next owner.
+	stopAndDrain(true)
 	return true, nil
 }
 
-// configureStartupTheme mirrors createStartupTui (cli/startup-ui.ts:84-92): it applies the terminal capability
+// configureStartupTui mirrors createStartupTui (cli/startup-ui.ts:84-92): it applies the terminal capability
 // overrides before it creates the theme, so the theme, and every prompt row built under it, uses the overridden
-// color mode.
-func configureStartupTheme(settings Settings, paths []string) {
+// color mode, and it installs the keybindings of the agent directory for the prompt (startup-ui.ts:91
+// setKeybindings(KeybindingsManager.create())), so a prompt answers to the user's keybindings.json and to no binding
+// installed earlier in the process. It returns that manager.
+func configureStartupTui(opts StartupUIOptions) *KeybindingsManager {
+	settings, paths := opts.Settings, opts.ThemePaths
 	tui.SetCapabilityOverrides(settings.GetTerminalCapabilityOverrides())
 	registry := tui.NewThemeRegistry()
+	mode := tui.GetTerminalColorMode(tui.ApplyCapabilityOverrides(tui.DetectCapabilities(func() bool { return false }), settings.GetTerminalCapabilityOverrides()))
+	for _, bt := range opts.BundledThemes {
+		if theme, err := tui.LoadThemeFromBytes(bt.JSON, bt.Name, mode); err == nil {
+			if bt.Name != "" && theme.Name == "" {
+				theme.Name = bt.Name
+			}
+			registry.Add(theme)
+		}
+	}
 	// paths are in upstream precedence order, the first theme of a name
 	// winning; the registry keeps the last one added.
 	for _, path := range slices.Backward(paths) {
@@ -360,7 +403,17 @@ func configureStartupTheme(settings Settings, paths []string) {
 		}
 	}
 	tui.SetThemeRegistry(registry)
+	customThemesDir := ""
+	if opts.AgentDir != "" {
+		customThemesDir = filepath.Join(opts.AgentDir, "themes")
+	}
+	tui.SetCustomThemesDir(customThemesDir)
 	// The system theme starts in grayscale until the terminal reports its colors.
 	tui.MarkTerminalColorsPending()
 	tui.SetThemeSettingPresence(settings.themeSetting())
+	km := NewKeybindingsManager(opts.AgentDir)
+	if len(opts.KeybindingDefaults) > 0 {
+		km.SetPigletDefaults(opts.KeybindingDefaults)
+	}
+	return km
 }

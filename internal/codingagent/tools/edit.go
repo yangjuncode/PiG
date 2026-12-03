@@ -5,15 +5,15 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
 	"strings"
 
 	"github.com/MichaelKinsy/PiG/agent"
 	"github.com/MichaelKinsy/PiG/ai"
-	"github.com/MichaelKinsy/PiG/internal/jsdiff"
 	"github.com/MichaelKinsy/PiG/internal/jsonstringify"
+	"github.com/MichaelKinsy/PiG/internal/nodefs"
 	"github.com/MichaelKinsy/PiG/internal/orderedjson"
 	"github.com/MichaelKinsy/PiG/internal/text"
+	"github.com/MichaelKinsy/PiG/internal/utf8stream"
 )
 
 // ─── Edit Tool ────────────────────────────────────────────────────────────────
@@ -44,26 +44,32 @@ type EditTool struct {
 	Operations *EditOperations
 }
 
+// computeEditDiff is generateEditDiff; tests replace it to fail the diff.
+var computeEditDiff = generateEditDiff
+
 func (t *EditTool) operations() EditOperations {
 	if t.Operations != nil {
 		return *t.Operations
 	}
-	return EditOperations{ReadFile: os.ReadFile, WriteFile: writeFileString, Access: accessReadWrite}
+	return EditOperations{ReadFile: nodefs.ReadFile, WriteFile: writeFileString, Access: accessReadWrite}
 }
 
 func (t *EditTool) Name() string  { return "edit" }
 func (t *EditTool) Label() string { return "" }
 
-func (t *EditTool) Schema() ai.ToolSchema {
+func (t *EditTool) Schema() ai.ToolSchema { return t.schema(false) }
+
+// BorrowedSchema is Schema with the parameters shared, not copied: the caller reads them and never modifies them.
+func (t *EditTool) BorrowedSchema() ai.ToolSchema { return t.schema(true) }
+
+func (t *EditTool) schema(borrow bool) ai.ToolSchema {
 	return toolSchemaWithParameters(ai.ToolSchema{
 		Name:                "edit",
 		Description:         "Edit a single file using exact text replacement. Every edits[].oldText must match a unique, non-overlapping region of the original file. If two changes affect the same block or nearby lines, merge them into one edit instead of emitting overlapping edits. Do not include large unchanged regions just to connect distant changes.",
 		ConstrainedSampling: strictToolSampling(),
 		PromptGuidelines: []string{
-			"Use edit for precise changes (edits[].oldText must match exactly)",
-			"When changing multiple separate locations in one file, use one edit call with multiple entries in edits[] instead of multiple edit calls",
-			"Each edits[].oldText is matched against the original file, not after earlier edits are applied. Do not emit overlapping or nested edits. Merge nearby changes into one edit.",
-			"Keep edits[].oldText as small as possible while still being unique in the file. Do not pad with large unchanged regions.",
+			"Use edit for targeted changes. Batch changes to one file in a single call.",
+			"Each edits[].oldText must exactly and uniquely match the original file. Keep matches short and non-overlapping; merge nearby changes without including large unchanged regions.",
 		},
 	}, `{"type":"object","required":["path","edits"],"properties":{
 		"path":{"type":"string","description":"Path to the file to edit (relative or absolute)"},
@@ -71,7 +77,7 @@ func (t *EditTool) Schema() ai.ToolSchema {
 			"oldText":{"type":"string","description":"Exact text for one targeted replacement. It must be unique in the original file and must not overlap with any other edits[].oldText in the same call."},
 			"newText":{"type":"string","description":"Replacement text for this targeted edit."}
 		}},"description":"One or more targeted replacements. Each edit is matched against the original file, not incrementally. Do not include overlapping or nested edits. If two changes touch the same block or nearby lines, merge them into one edit instead."}
-	}}`)
+	}}`, borrow)
 }
 
 // ExecutionMode is parallel: upstream's edit definition sets no
@@ -322,20 +328,26 @@ func (t *EditTool) editLocked(ctx context.Context, absPath string, p editParams)
 		return editError("Operation aborted")
 	}
 	// 读 → 规范化 → 应用 → 还原行尾：匹配在 LF 规范文本上进行
-	// （CRLF 文件的 oldText 也是 LF 形），写回时恢复 BOM 与原始
-	// 行尾序列，不悄悄改变文件既有格式。
-	var decoder utf8StreamDecoder
-	bom, content := text.SplitBom(decoder.decode(data, false))
-	originalEnding := detectLineEnding(content)
+	// （CRLF 文件的 oldText 也是 LF 形），写回时经 replacements
+	// 映射回原文，未触碰的行保留原始行尾/BOM，不悄悄改变文件格式。
+	var decoder utf8stream.Decoder
+	bom, content := text.SplitBom(decoder.Decode(data, false))
 	normalized := normalizeToLF(content)
 	applied, err := applyEditsToNormalizedContent(normalized, p.Edits, p.Path)
 	if err != nil {
 		return editError(err.Error())
 	}
+	// Diff before writing, so diff computation cannot fail after the write.
+	editDiff := computeEditDiff(p.Path, applied.baseContent, applied.newContent, applied.replacements, 4)
 	if aborted() {
 		return editError("Operation aborted")
 	}
-	final := bom + restoreLineEndings(applied.newContent, originalEnding)
+	// Splice into the original text, so untouched lines keep their line endings. Without any CR the original is the normalized text,
+	// and the normalized result is already final.
+	final := bom + applied.newContent
+	if content != normalized {
+		final = bom + applyReplacementsToOriginal(content, applied.replacements)
+	}
 	if err := ops.WriteFile(absPath, final); err != nil {
 		return editError(NodeFSError(err, "open", absPath))
 	}
@@ -345,11 +357,8 @@ func (t *EditTool) editLocked(ctx context.Context, absPath string, p editParams)
 	// One line diff serves the display diff and the patch, which upstream computes separately over the same pair.
 	// 每个步骤后都检查 abort：队列位置要在写完整后释放，但不能
 	// 让已取消的调用白跑一次完整读写。
-	lineDiff := jsdiff.DiffLineRuns(applied.baseContent, applied.newContent)
-	diff, firstChangedLine := diffStringOf(lineDiff, applied.baseContent, applied.newContent, 4)
-	patch := unifiedPatchOf(p.Path, lineDiff, 4)
 	return agent.AgentToolResult{
 		Content: []ai.ToolResultMessageContent{ai.TextContent{Text: fmt.Sprintf("Successfully replaced %d block(s) in %s.", len(p.Edits), p.Path)}},
-		Details: &EditToolDetails{Diff: diff, Patch: patch, FirstChangedLine: firstChangedLine},
+		Details: &EditToolDetails{Diff: editDiff.diff, Patch: editDiff.patch, FirstChangedLine: editDiff.firstChangedLine},
 	}
 }

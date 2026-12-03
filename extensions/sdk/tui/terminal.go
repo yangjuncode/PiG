@@ -38,8 +38,29 @@ type CapabilityOverrides struct {
 	Hyperlinks *bool
 }
 
+// maxHyperlinkURLLength is the longest URL (in UTF-16 code units) that Hyperlink wraps in an OSC 8 sequence.
+const maxHyperlinkURLLength = 8192
+
+func hyperlinkUTF16Len(s string) int {
+	n := 0
+	for _, r := range s {
+		if r >= 0x10000 {
+			n += 2
+		} else {
+			n++
+		}
+	}
+	return n
+}
+
 // Hyperlink is pi-tui's hyperlink: text wrapped in an OSC 8 link to url.
-func Hyperlink(text, url string) string { return "\x1b]8;;" + url + "\x1b\\" + text + "\x1b]8;;\x1b\\" }
+// URLs longer than 8192 UTF-16 code units return plain text.
+func Hyperlink(text, url string) string {
+	if hyperlinkUTF16Len(url) > maxHyperlinkURLLength {
+		return text
+	}
+	return "\x1b]8;;" + url + "\x1b\\" + text + "\x1b]8;;\x1b\\"
+}
 
 // probeTmuxHyperlinks is pi-tui's probeTmuxHyperlinks: tmux re-emits OSC 8 only when the attached client's client_termfeatures lists
 // hyperlinks. Any error, including the 250 ms timeout, reports false.
@@ -79,7 +100,8 @@ func detectFromEnvironment(env func(string) string, goos string, tmuxForwardsHyp
 		return TerminalCapabilities{Images: ImageProtocolITerm2, TrueColor: true, Hyperlinks: true}
 	case env("WT_SESSION") != "":
 		return TerminalCapabilities{TrueColor: true, Hyperlinks: true}
-	case termProgram == "alacritty" || termProgram == "vscode" || termProgram == "zed":
+	// Alacritty does not set TERM_PROGRAM: it sets TERM=alacritty when its terminfo entry is installed and ALACRITTY_WINDOW_ID on Unix and macOS (Pi 2af8a42f5).
+	case termProgram == "alacritty" || strings.HasPrefix(term, "alacritty") || env("ALACRITTY_WINDOW_ID") != "" || termProgram == "vscode" || termProgram == "zed":
 		return TerminalCapabilities{TrueColor: true, Hyperlinks: true}
 	case terminalEmulator == "jetbrains-jediterm":
 		return TerminalCapabilities{TrueColor: true}

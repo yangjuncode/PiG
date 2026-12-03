@@ -7,11 +7,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"runtime/debug"
+	"slices"
 	"sync"
 
 	"github.com/MichaelKinsy/PiG/ai"
 
 	"github.com/MichaelKinsy/PiG/coding/extension"
+	"github.com/MichaelKinsy/PiG/internal/mcpshared"
 )
 
 type loadState int
@@ -39,7 +43,8 @@ type api struct {
 	pendingFlagOrder   []string
 	pendingChanges     []func()
 	loadingUnsubscribe []func()
-	subscriptions      []func()
+	subscriptions      map[int]func() // live event-bus subscriptions by creation order; an unsubscribe removes its own
+	nextSubscription   int
 	retired            string
 }
 
@@ -112,8 +117,8 @@ func (a *api) retire(message string) {
 	subscriptions := a.subscriptions
 	a.subscriptions = nil
 	a.mu.Unlock()
-	for _, unsubscribe := range subscriptions {
-		unsubscribe()
+	for _, id := range slices.Sorted(maps.Keys(subscriptions)) {
+		subscriptions[id]()
 	}
 }
 
@@ -215,7 +220,7 @@ func (a *api) RegisterCommand(name string, options extension.CommandOptions) {
 
 func (a *api) RegisterShortcut(shortcut extension.KeyID, options extension.ShortcutOptions) {
 	a.assertActive()
-	a.ext.SetRegisteredShortcut(shortcut, extension.ExtensionShortcut{Shortcut: shortcut, Description: options.Description, Handler: options.Handler, ExtensionPath: a.ext.Path})
+	a.ext.SetRegisteredShortcut(shortcut, extension.ExtensionShortcut{Shortcut: shortcut, Description: options.Description, Handler: options.Handler, ExtensionPath: a.ext.Path, Action: options.Action, Global: options.Global})
 }
 
 func (a *api) RegisterFlag(name string, options extension.FlagOptions) {
@@ -294,9 +299,20 @@ func (a *api) RegisterToolRenderer(resolver extension.ToolRendererResolver) {
 	a.ext.ToolRenderers = append(a.ext.ToolRenderers, resolver)
 }
 
-func (a *api) RegisterMarkdownTransformer(transformer extension.MarkdownTransformer) {
+func (a *api) RegisterMarkdownTransformer(transformer extension.MarkdownTransformer, options ...extension.MarkdownTransformerOptions) {
 	a.assertActive()
-	a.ext.MarkdownTransformer = transformer
+	var messageTypes []extension.MarkdownMessageType
+	if len(options) > 0 {
+		messageTypes = options[0].MessageTypes
+	}
+	a.ext.MarkdownTransformer = extension.NewMarkdownTransformerRegistration(transformer, messageTypes)
+}
+
+// OwnThinkingRuns declares or withdraws this extension's ownership of thinking runs; it takes effect at once, also after loading.
+// pig additive (D214)
+func (a *api) OwnThinkingRuns(enabled bool) {
+	a.assertActive()
+	a.ext.SetOwnsThinkingRuns(enabled)
 }
 
 func (a *api) SendMessage(message extension.SendMessagePayload, options *extension.SendMessageOptions) {
@@ -352,18 +368,14 @@ func (a *api) GetSessionName() string {
 	return get()
 }
 
-// SetLabel sets the label of an entry; an empty label clears it, as upstream's `undefined` does.
+// SetLabel sets the label of an entry. The label is handed on as given: an empty one clears the label and its entry holds `"label":""`, as Pi's setLabel(entryId, "") does.
 func (a *api) SetLabel(entryID string, label string) {
 	a.assertActive()
 	set := a.runtime.SetLabel
 	if set == nil {
 		panic(notInitialized())
 	}
-	var value *string
-	if label != "" {
-		value = &label
-	}
-	if err := set(entryID, value); err != nil {
+	if err := set(entryID, &label); err != nil {
 		panic(err)
 	}
 }
@@ -479,7 +491,7 @@ func (a *api) RegisterMcpServer(name string, config extension.McpServerConfig) e
 	}
 	// Names that differ only in `-` and `_` would share a namespace.
 	for _, server := range a.runtime.McpServers().List() {
-		if server.Name != name && extension.McpNamespace(server.Name) == extension.McpNamespace(name) {
+		if server.Name != name && mcpshared.McpNamespace(server.Name) == mcpshared.McpNamespace(name) {
 			return fmt.Errorf(`MCP server "%s" conflicts with registered server "%s"`, name, server.Name)
 		}
 	}
@@ -499,6 +511,13 @@ func (a *api) UnregisterMcpServer(name string) {
 func (a *api) GetMcpServers() []extension.RegisteredMcpServer {
 	a.assertActive()
 	return a.runtime.McpServers().List()
+}
+
+// RegisterMcpResourceClient records client on the shared runtime so host-bound extensions
+// can list and read MCP resources from connected servers.
+func (a *api) RegisterMcpResourceClient(client extension.McpResourceClient) {
+	a.assertActive()
+	a.applyRuntimeChange(func() { a.runtime.SetMcpResourceClient(client) })
 }
 
 func (a *api) RegisterVirtualModel(model extension.ExtensionVirtualModel) {
@@ -528,12 +547,46 @@ func (e apiEvents) Emit(channel string, data any) {
 
 func (e apiEvents) On(channel string, handler func(data any)) func() {
 	e.a.assertActive()
-	unsubscribe := e.a.runtime.TrackEventBusSubscription(e.a.bus.On(channel, handler))
+	// Report a panicking handler like other extension errors: the event bus would print it on stderr, which draws over the interactive TUI (Pi #11264).
+	reporting := func(data any) {
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				e.a.reportEventsError(channel, recovered)
+			}
+		}()
+		handler(data)
+	}
+	unsubscribe := e.a.runtime.TrackEventBusSubscription(e.a.bus.On(channel, reporting))
 	e.a.mu.Lock()
-	e.a.subscriptions = append(e.a.subscriptions, unsubscribe)
+	e.a.nextSubscription++
+	id := e.a.nextSubscription
+	if e.a.subscriptions == nil {
+		e.a.subscriptions = map[int]func(){}
+	}
+	e.a.subscriptions[id] = unsubscribe
 	if e.a.state == stateLoading {
 		e.a.loadingUnsubscribe = append(e.a.loadingUnsubscribe, unsubscribe)
 	}
 	e.a.mu.Unlock()
-	return unsubscribe
+	return func() {
+		unsubscribe()
+		e.a.mu.Lock()
+		delete(e.a.subscriptions, id)
+		e.a.mu.Unlock()
+	}
+}
+
+// reportEventsError sends a pi.events handler's failure to the runtime's error reporter with the extension's path and `events:<channel>`, as Pi's wrapped handler does; the report is dropped before a runner exists or once it is stale. The stack is the panicking goroutine's, after the message line, as upstream formats `err.stack`.
+// upstream: loader.ts:537-549 (on)
+func (a *api) reportEventsError(channel string, recovered any) {
+	message := fmt.Sprint(recovered)
+	if err, ok := recovered.(error); ok {
+		message = err.Error()
+	}
+	a.runtime.ReportRuntimeError(&extension.ExtensionError{
+		ExtensionPath: a.ext.Path,
+		Event:         "events:" + channel,
+		Error:         message,
+		Stack:         message + "\n" + string(debug.Stack()),
+	})
 }

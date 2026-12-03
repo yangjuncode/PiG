@@ -16,7 +16,11 @@ type sessionCompactionData struct {
 	FirstKeptEntryID string
 	TokensBefore     int
 	Usage            *ai.Usage
-	Details          any
+	// UsageNull marks a nil Usage the extension wrote as null (agent-session.ts compact: `usage = extensionCompaction.usage`).
+	UsageNull bool
+	// UsageRaw is the usage object as the extension wrote it, which the entry holds as Pi's does.
+	UsageRaw json.RawMessage
+	Details  any
 }
 
 // extensionCompaction 让 session_before_compact 扩展先裁决压缩：
@@ -36,7 +40,8 @@ func (s *Session) extensionCompaction(
 	}
 	branchEntries := make([]extension.SessionEntry, len(entries))
 	copy(branchEntries, entries)
-	result, err := runner.Emit(ctx, extension.SessionBeforeCompactEvent{
+	// runner.ts emit awaits every handler with event.signal aborted and keeps their results; the abort reaches a handler as that signal, not as the end of its dispatch.
+	result, err := runner.Emit(context.WithoutCancel(ctx), extension.SessionBeforeCompactEvent{
 		Type:               icodingagent.EventSessionBeforeCompact,
 		Preparation:        *preparation,
 		BranchEntries:      branchEntries,
@@ -78,13 +83,19 @@ func (s *Session) extensionCompaction(
 	if err := json.Unmarshal(envelope.Compaction, &wire); err != nil {
 		return nil, false, err
 	}
-	// The details are the value the extension wrote; keep its member order.
-	details := orderedjson.Value(wire.Details)
+	// The details are the value the extension wrote; keep its member order, and a null apart from no member.
+	details := orderedjson.Member(wire.Details)
+	var usageRaw json.RawMessage
+	if wire.Usage != nil {
+		usageRaw = orderedjson.ContainerMember(envelope.Compaction, "usage")
+	}
 	return &sessionCompactionData{
 		Summary:          wire.Summary,
 		FirstKeptEntryID: wire.FirstKeptEntryID,
 		TokensBefore:     wire.TokensBefore,
 		Usage:            wire.Usage,
+		UsageNull:        wire.Usage == nil && orderedjson.IsNullMember(envelope.Compaction, "usage"),
+		UsageRaw:         usageRaw,
 		Details:          details,
 	}, true, nil
 }
@@ -99,6 +110,12 @@ func generatedCompactionData(result compaction.CompactionResult) *sessionCompact
 	}
 }
 
+// emitSessionCompact notifies extensions that a compaction entry was saved
+// (agent-session.ts awaits runner.emit session_compact after appendCompaction).
+// Upstream's emit takes no signal and checks none, so an abort raised after the
+// last check, or by a handler during this dispatch, never skips an extension
+// and never fails the saved compaction: dispatch must not inherit the
+// cancellation that aborts the compaction.
 func (s *Session) emitSessionCompact(ctx context.Context, entry icodingagent.SessionEntry, fromExtension bool, reason string, willRetry bool) {
 	runner := s.currentRunner()
 	if runner == nil || !runner.HasHandlers(icodingagent.EventSessionCompact) {
@@ -108,7 +125,7 @@ func (s *Session) emitSessionCompact(ctx context.Context, entry icodingagent.Ses
 	if raw, err := json.Marshal(entry); err != nil || json.Unmarshal(raw, &compactionEntry) != nil {
 		return
 	}
-	_, _ = runner.Emit(ctx, extension.SessionCompactEvent{
+	_, _ = runner.Emit(context.WithoutCancel(ctx), extension.SessionCompactEvent{
 		Type:            icodingagent.EventSessionCompact,
 		CompactionEntry: compactionEntry,
 		FromExtension:   fromExtension,

@@ -93,18 +93,18 @@ func TestHooksReturnTheResultObjectOfEachHook(t *testing.T) {
 			}}},
 		{"beforeCompact", `{"compaction":{"reason":"overflow","entries":[],"messages":[],"firstKept":1}}`, `{"decline":true}`, &harness.CompactionHooks{
 			BeforeCompact: func(context.Context, harness.CompactionRequest, harness.HookApi) (*harness.CompactionDecision, error) {
-				return &harness.CompactionDecision{Decline: true}, nil
+				return &harness.CompactionDecision{Kind: harness.CompactionDecline}, nil
 			}}},
 		{"onYield", `{"answer":{"role":"assistant","content":[],"stopReason":"stop"}}`, `{"continue":"more"}`, &harness.GenerationHooks{
-			OnYield: func(context.Context, ai.AssistantMessage, harness.HookApi) (*harness.YieldContinue, error) {
+			OnYield: func(context.Context, ai.AssistantMessage, harness.HookApi) (harness.YieldResult, error) {
 				return &harness.YieldContinue{Continue: ai.UserText("more")}, nil
 			}}},
 		{"afterTools", `{"assistant":4,"results":[5,6]}`, `null`, &harness.GenerationHooks{
-			AfterTools: func(_ context.Context, assistant durable.EntryId, results []durable.EntryId, _ harness.HookApi) error {
+			AfterTools: func(_ context.Context, assistant durable.EntryId, results []durable.EntryId, _ harness.HookApi) (*harness.HookTasks, error) {
 				if assistant != 4 || len(results) != 2 || results[1] != 6 {
 					t.Errorf("afterTools %v %v", assistant, results)
 				}
-				return nil
+				return nil, nil
 			}}},
 		{"beforeTool", `{"call":{"id":"c","name":"t","arguments":{"a":1}}}`, `{"block":"no"}`, &harness.ToolHooks{
 			BeforeTool: func(_ context.Context, call harness.ToolHookCall, _ harness.HookApi) (*harness.BeforeToolResult, error) {
@@ -135,7 +135,11 @@ func TestHooksReturnTheResultObjectOfEachHook(t *testing.T) {
 				if r.Reason != durable.CompactionManual || r.FirstKept != 9 {
 					t.Errorf("request %+v", r)
 				}
-				return &harness.CompactionDecision{Summary: &summary}, nil
+				return &harness.CompactionDecision{Kind: harness.CompactionSummary, Summary: summary}, nil
+			}}},
+		{"beforeCompact", `{"compaction":{"reason":"manual","entries":[],"messages":[],"firstKept":9}}`, `{}`, &harness.CompactionHooks{
+			BeforeCompact: func(context.Context, harness.CompactionRequest, harness.HookApi) (*harness.CompactionDecision, error) {
+				return &harness.CompactionDecision{Kind: harness.CompactionDecisionKind("unknown")}, nil
 			}}},
 		{"prepareArguments", `{"arguments":"[1,2]"}`, `[1,2]`, driver.PrepareArguments(func(args any) (any, error) {
 			var out []int
@@ -186,5 +190,32 @@ func TestAPanickingHookIsAThrownOutcome(t *testing.T) {
 	}}, `{"message":{"role":"assistant","content":[],"stopReason":"stop"}}`)
 	if ev.Phase != abi.OutcomeThrown || string(ev.Payload) != `{"name":"Error","message":"hook panicked"}` {
 		t.Fatalf("hook_done = outcome %d %s", ev.Phase, ev.Payload)
+	}
+}
+
+// Pi source: packages/durable/src/harness/generation.ts (finish, the afterRun answer) and durable/core/host/PROTOCOL.md (hook afterRun).
+// The answer carries `rejected` only when a request was rejected, and then as the full list: an empty list is not sent, and a
+// one-element list is not dropped (an always-written `[]` fails the first row, a never-written member the second; an `omitempty` tag
+// writes the same bytes as the conditional encoding, so the portlint emptydrop check is what keeps that tag out).
+// mutation-checked: writing `rejected` always, or never, fails it
+func TestAfterRunAnswersCarryRejectedOnlyWhenARequestWasRejected(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		asked harness.HookTasks
+		want  string
+	}{
+		{"none asked", harness.HookTasks{}, `{"tasks":[]}`},
+		{"a request without a definition", harness.HookTasks{Tasks: []harness.HookTask{{}}},
+			`{"tasks":[],"rejected":[{"name":"Error","message":"A hook asked for a task without a definition"}]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			handler := &harness.GenerationHooks{AfterRun: func(context.Context, harness.RunSummary, harness.HookApi) (*harness.HookTasks, error) {
+				return &tc.asked, nil
+			}}
+			ev := hookRun(t, "afterRun", map[int]any{0: handler}, `{"run":{"reason":"answer","answer":1,"last":1,"first":1}}`)
+			if ev.Phase != abi.OutcomeResult || string(ev.Payload) != tc.want {
+				t.Fatalf("hook_done = outcome %d %s, want %s", ev.Phase, ev.Payload, tc.want)
+			}
+		})
 	}
 }

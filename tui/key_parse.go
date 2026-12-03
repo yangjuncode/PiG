@@ -3,6 +3,7 @@ package tui
 
 import (
 	"os"
+	"strconv"
 	"strings"
 )
 
@@ -117,6 +118,9 @@ func parsedKeyName(codepoint int) (string, bool) {
 	case cpArrowRight:
 		return "right", true
 	}
+	if codepoint <= cpF1 && codepoint >= cpF12 {
+		return "f" + strconv.Itoa(cpF1-codepoint+1), true
+	}
 	if codepoint >= '0' && codepoint <= 'z' && (codepoint <= '9' || codepoint >= 'a') {
 		return string(rune(codepoint)), true
 	}
@@ -173,10 +177,14 @@ func ParseKey(data string) (string, bool) {
 	if modified := parseModifiedFunc(data); modified != nil {
 		return formatParsedKey(modified.codepoint, modified.modifier, 0, false)
 	}
+	if modified := parseBareFKey(data); modified != nil {
+		return formatParsedKey(modified.codepoint, modified.modifier, 0, false)
+	}
 
 	if IsKittyProtocolActive() && (data == "\x1b\r" || data == "\n") {
 		return "shift+enter", true
 	}
+	// pig divergence (D645): the table is a Go map with no inherited members, so an input chunk that spells an Object.prototype member (constructor, toString, __proto__) is no key; Pi's plain LEGACY_SEQUENCE_KEY_IDS object returns the inherited function or object as the key id.
 	if keyID, ok := parsedLegacySequenceKeyIDs[data]; ok {
 		return keyID, true
 	}

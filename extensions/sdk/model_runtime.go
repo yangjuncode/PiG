@@ -10,7 +10,7 @@ import (
 
 // ModelRuntime is Pi's `ModelRuntime` class (core/model-runtime.ts): the configured model collection an extension builds over its own credential and model files, for models, provider auth, completions and the registrations a Session shares. The host owns the object for the extension's connection; this value names it. Models are Pi's Model objects as JSON maps.
 //
-// The Provider objects of Pi's class (GetProviders, GetProvider, GetRegisteredNativeProvider, RegisterNativeProvider) are not on this type: a Provider holds functions the host cannot run on the extension's behalf (the Provider surface D78 records). RegisterProvider takes a configuration without functions. StreamDeferred, FetchDeferred and CancelDeferred are not on it either.
+// The Provider objects of Pi's class (GetProviders, GetProvider, GetRegisteredNativeProvider, RegisterNativeProvider) are in model_runtime_providers.go: the Provider object the extension registered here stays in this process, and a builtin or composed provider has no carrier (the Provider surface D78 records). RegisterProvider takes a configuration without functions. StreamDeferred, FetchDeferred and CancelDeferred are not on this type.
 type ModelRuntime struct{ object *graphObject }
 
 // ModelRuntimeCreateOptions is Pi's CreateModelRuntimeOptions. A zero member is Pi's undefined. The credential store option of Pi (an object of the extension's own) is not served: AuthPath names the file.
@@ -260,6 +260,12 @@ func (r *ModelRuntime) Logout(provider string) error {
 	return err
 }
 
+// SettleCredentialWrites waits until the credential writes already in progress finish, such as an OAuth refresh a background catalog refresh started, so a process that exits next does not lose the rotated token (Pi's ModelRuntime.settleCredentialWrites). It waits only for writes started before the call, takes no cancellation of its own (Pi's takes no signal) and fails only when the host connection does.
+func (r *ModelRuntime) SettleCredentialWrites() error {
+	_, err := graphMethodAsync[graphDone](r.object, "settleCredentialWrites")
+	return err
+}
+
 // Refresh refreshes the model catalogs and availability.
 func (r *ModelRuntime) Refresh(options ModelsRefreshOptions) (ModelsRefreshResult, error) {
 	return graphMethodAsync[ModelsRefreshResult](r.object, "refresh", options)
@@ -349,12 +355,12 @@ func (r *ModelRuntime) registry() ModelRegistry { return ModelRegistry{context: 
 
 // Stream streams a model response through the runtime, with the provider's own options (request and options as for [ModelRegistry.Stream]).
 func (r *ModelRuntime) Stream(model, request, options map[string]any) *ModelEventStream {
-	return r.registry().streamOn(r.Handle(), model, request, options, false)
+	return r.registry().streamOn(r.object, model, request, options, false)
 }
 
 // StreamSimple is Stream with the simple options of Pi's streamSimple.
 func (r *ModelRuntime) StreamSimple(model, request, options map[string]any) *ModelEventStream {
-	return r.registry().streamOn(r.Handle(), model, request, options, true)
+	return r.registry().streamOn(r.object, model, request, options, true)
 }
 
 // Complete is the final message of Stream.

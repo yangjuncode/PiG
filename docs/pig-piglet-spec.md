@@ -143,7 +143,7 @@ External-harness adapters belong to the harness extension and its own namespaced
 
 ## Derivation
 
-`extends` owns source, version constraint, widening intent, and removals. Depth is eight with cycle detection and exact source digests. Every base/child resolves its own paths before merge. Whole fields replace; named collections preserve base order, replace by identity, append new identities, and remove only existing identities. Unsafe widening and dangling Package aliases fail. Release/build/ derivation metadata does not inherit into effective composition.
+`extends` owns source, version constraint, widening intent, and removals. `source` is optional only in an overlay on a Piglet Binary (D202), where it names the Binary. Depth is eight with cycle detection and exact source digests. Every base/child resolves its own paths before merge. Whole fields replace; named collections preserve base order, replace by identity, append new identities, and remove only existing identities. Unsafe widening and dangling Package aliases fail. Release/build/ derivation metadata does not inherit into effective composition.
 
 ## Model and prompt
 
@@ -153,7 +153,7 @@ Omitted `model` means unconstrained consumer selection. Present model is a simpl
 
 ## MCP boundary
 
-Piglet source contains no MCP endpoint, command, args, headers, credentials, or config path. MCP clients and portable definitions are Resources selected through extensions and Packages. A deployment can supply MCP bindings, authorization, and credentials at runtime. MCP tools are scoped through their owning adapter extension's `tools` list.
+Piglet source contains no MCP endpoint, command, args, headers, credentials, or config path. MCP clients and portable definitions are Resources selected through extensions and Packages. A deployment can supply MCP bindings, authorization, and credentials at runtime. MCP tools are scoped through the `pig-mcp-adapter` extension entry's `tools` list, whether the tool comes from the adapter (source `mcp:<server>`) or from the built-in MCP extension (namespace `mcp__<server>`, tool names `mcp__<server>__<tool>`). A Piglet with an `extensions:` section that does not list `pig-mcp-adapter` hides every MCP tool and the MCP resource tools (`list_mcp_resources`, `list_mcp_resource_templates`, `read_mcp_resource`); a listed entry with `tools` keeps the names it lists, resource tools included. A Piglet's tool scope bounds the Session's tool registry, as `--tools` and `--exclude-tools` do: a tool it hides cannot be called from a `codemode` script, found or loaded by `tool_search`, listed by `getAllTools` or activated, whatever its exposure, and `--tools` and the scope intersect. A Piglet without an `extensions:` section keeps every MCP tool. Stock PiG, without a Piglet, scopes nothing.
 
 ## Product bindings
 
@@ -183,6 +183,8 @@ pig piglet add <path|npm:ref|git:ref>
 ```
 
 `piglet add` validates one Piglet and its portable closure, then copies them without replacement into `~/.pig/piglets/`. An npm or Git source is materialized without changing Package settings and retains an adjacent origin record with its exact version or commit. The original source, shell state, Sessions, and artifact inventory remain unchanged. Editing means editing the YAML source directly.
+
+For a local source or an npm or Git source that is not copied as a subdirectory closure, `piglet add` writes `<name>.files.json` next to the registered YAML when it copies a `systemPrompt.file`. It records each copied prompt file by its slash-separated path under `~/.pig/piglets/` and its SHA-256 digest, with no format version. `piglet remove <name> --source` deletes the YAML, the origin record, the copied-file record, and each recorded file that no other registered Piglet lists in its record or references as `systemPrompt.file` and whose content still matches its recorded digest; every other recorded file stays and is reported with the reason. A leftover copied-file record whose YAML is gone lets `piglet add` of the same name replace its digest-matching files under the same rules. A file with no record is never deleted or overwritten: `add` fails and names the next step. A registration made before the record existed gets one when `add` is run again on its unchanged source while it is still registered. Replacing a registered source Piglet is `piglet remove <name> --source` followed by `piglet add`.
 
 A product may register a contributed Piglet source resolver. Catalog refs work only while that product resolver is installed.
 
@@ -234,6 +236,10 @@ pig piglet build reviewer --format binary|image --record <path>
 `--format image`, `--locked`, and `--record` are reserved CLI shapes. They fail without writing output.
 
 Set `build.extensionRealization: fused` when every selected extension must be compiled into the Piglet Binary. A Binary build then rejects every extension that is not a fuse-compatible Go factory. It does not fall back to a subprocess component. This requirement does not change source invocation.
+
+Set `build.fusedReload: source` to make the Piglet Binary run a fused member whose source changed after the build from that source (D31). The build bakes each fused member's source digest; a start or `/reload` that is given the member's source under the member's name (`-e ./member`) and finds another digest runs the member as an isolated subprocess built from the source, until the Piglet is built again. `source` is the only value; absent, the Binary runs the compiled copy and its generated registry is unchanged. Like all of `build`, it is authored on the Piglet that is built and is not inherited through `extends`.
+
+A Piglet Binary accepts a Piglet selected at launch (`--piglet`, `PIG_PIGLET_PATH`, `PIG_PIGLET_NAME`) as an overlay on its baked Piglet, and `--system-prompt` and ambient discovery as stock PiG does (D202). Set `build.closed: true` and the Binary refuses those selectors and `--system-prompt`, discovers no ambient extensions or skills, and refuses `-e`, `pig install`/`remove`/`update --extensions`, `pig mcp add`, `settings.extensions` and `mcp.json` servers. The setting belongs to the built Piglet and is not inherited through `extends`; `Bake` keeps it in the baked Piglet, so the Binary's Piglet digest covers it. The overlay merges as an `extends` child merges onto its base, with the Binary's name kept: `systemPrompt` replaces, `extends.remove` removes members (extensions, skills, Packages, the frontend slot, strip entries) and `extends.allowWiden` widens `tools`, `discovery`, `agentEnv`, an extension's `tools` and the runtime strip lists. An `extends` block without `source` extends the Binary; stock resolution refuses it. Only what is compiled into the Binary is refused: a new `slots.frontend`, re-enabling a strip entry a build tag compiled out (`stripped(binary)`; a `stripped(runtime)` entry can be re-enabled), and naming a fused or embedded extension again with origins. A Binary that sets it takes `--system-prompt` with stock precedence.
 
 ## Records and inventory
 

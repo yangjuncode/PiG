@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"maps"
 	"math"
 	"net/http"
@@ -20,7 +21,7 @@ var llamaServerCount atomic.Int64
 // llamaTestModel returns a fresh server URL per test: label tokens are cached per server and model.
 func llamaTestModel() ClassifierModel {
 	n := llamaServerCount.Add(1)
-	return ClassifierModel{ID: "qwen", Name: "qwen", API: "llama-cpp-classify", Provider: "llama.cpp", BaseURL: fmt.Sprintf("http://llama-%d.test:8080/v1", n), Input: []string{"text"}, ContextWindow: 32768}
+	return ClassifierModel{ID: "qwen", Name: "qwen", API: "llama-cpp-classify", Provider: "llama.cpp", BaseURL: fmt.Sprintf("http://llama-%d.test:9931/v1", n), Input: []string{"text"}, ContextWindow: 32768}
 }
 
 type llamaRecordedRequest struct {
@@ -463,9 +464,9 @@ func TestLlamaCppClassifyUpstream(t *testing.T) {
 	// .upstream/v0.99.1/packages/ai/test/llama-cpp-classify.test.ts:381
 	t.Run("derives the server root from OpenAI-compatible base URLs", func(t *testing.T) {
 		for input, want := range map[string]string{
-			"http://127.0.0.1:8080/v1/":     "http://127.0.0.1:8080",
+			"http://127.0.0.1:9931/v1/":     "http://127.0.0.1:9931",
 			"https://example.com/prefix/v1": "https://example.com/prefix",
-			"http://127.0.0.1:8080":         "http://127.0.0.1:8080",
+			"http://127.0.0.1:9931":         "http://127.0.0.1:9931",
 		} {
 			if got := LlamaCppServerRoot(input); got != want {
 				t.Errorf("LlamaCppServerRoot(%q)=%q want %q", input, got, want)
@@ -509,4 +510,37 @@ func TestLlamaCppClassifyUnderflowBoundary(t *testing.T) {
 			t.Fatalf("result=%+v", result)
 		}
 	})
+}
+
+// Port of Pi main 8a57d42a5de8f3f87ebd0cb40c8ece4aed0fc336 (#12502, #12376):
+// packages/ai/test/llama-cpp-classify.test.ts "reports each failed completion attempt to onResponse"
+func TestLlamaCppClassifyReportsEachFailedCompletionAttemptToOnResponse(t *testing.T) {
+	server := newLlamaFakeServer(t, llamaFakeServerOptions{next: answerByPrompt, tokenize: wordTokens})
+	var statuses []int
+	fetch := clsClient(func(r *http.Request) (*http.Response, error) {
+		if strings.HasSuffix(r.URL.Path, "/completion") {
+			return &http.Response{
+				StatusCode: http.StatusServiceUnavailable,
+				Status:     "503 Service Unavailable",
+				Header:     http.Header{"Retry-After-Ms": {"0"}},
+				Body:       io.NopCloser(strings.NewReader("busy")),
+			}, nil
+		}
+		return server.fetch.Transport.RoundTrip(r)
+	})
+	result := ClassifyLlamaCpp(t.Context(), llamaTestModel(), llamaTestContext(), ClassifierOptions{
+		MaxRetries: new(1),
+		Fetch:      fetch,
+		OnResponse: func(r ProviderResponse, _ ClassifierModel) error {
+			statuses = append(statuses, r.Status)
+			return nil
+		},
+	})
+	if result.StopReason != "error" {
+		t.Fatalf("stopReason = %q, want error", result.StopReason)
+	}
+	// Tokenize and template requests stay unobserved, like their payloads.
+	if !reflect.DeepEqual(statuses, []int{503, 503}) {
+		t.Fatalf("statuses = %v, want [503 503]", statuses)
+	}
 }

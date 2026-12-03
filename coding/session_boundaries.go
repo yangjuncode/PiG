@@ -77,6 +77,8 @@ func (s *Session) handleAgentEvent(ctx context.Context, event agent.AgentEvent) 
 	// Record the calls a tool made through ctx.executeTool() and their usage on its result message.
 	s.recordNestedCalls(event)
 	switch event := event.(type) {
+	case agent.MessageUpdateEvent:
+		s.dispatchPartialToolArgs(event)
 	case agent.MessageStartEvent:
 		if event.Message.User != nil {
 			s.overflowRecoveryAttempted.Store(false)
@@ -84,6 +86,7 @@ func (s *Session) handleAgentEvent(ctx context.Context, event agent.AgentEvent) 
 				s.notifyAgentEventListeners(update)
 				s.publishQueueEvent(update)
 			}
+			s.normalizeDeliveredImages(event)
 		}
 	case agent.AgentStartEvent:
 		s.boundaryTurnIndex = 0
@@ -108,8 +111,8 @@ func (s *Session) handleAgentEvent(ctx context.Context, event agent.AgentEvent) 
 	if end, ok := event.(agent.MessageEndEvent); ok {
 		persistErr = s.persistMessage(end.Message)
 	}
-	// Publish after persistence but before pending custom messages. Later Agent subscribers observe the completed Session transaction.
-	s.emitPublishedEvent(event)
+	// Publish after persistence but before pending custom messages. Later Agent subscribers observe the completed Session transaction. A run that reports its tasks publishes within their bounds (publishAgentEvent).
+	s.publishAgentEvent(event)
 	if persistErr != nil {
 		return persistErr
 	}
@@ -135,6 +138,7 @@ func (s *Session) dispatchTurnEndBoundary(ctx context.Context, event agent.TurnE
 	if runner == nil || !runner.HasHandlers(icodingagent.EventTurnEnd) {
 		return false, nil
 	}
+	s.endEventTask()
 	// 解析 assistant/工具结果各自的磁盘条目 ID 交给扩展（扩展按
 	// entry id 写草稿/编辑）；解析不到 assistant 条目是 bug 级状况，
 	// 记扩展错误并跳过边界。
@@ -162,6 +166,15 @@ func (s *Session) dispatchTurnEndBoundary(ctx context.Context, event agent.TurnE
 	// 扩展看到结局。期间扩展可反复要 buildBoundaryContext 预览草稿
 	// 效果，最后返回 Entries（待提交草稿）+ Continue 裁决。
 	dispatchCtx, wire := boundarywire.WithSessionCache(context.WithoutCancel(ctx), &s.boundaryEncodings)
+	// The turn's message and tool results are the messages message_end carried: an extension process hands its handler the objects it held for them.
+	dispatchCtx = extension.WithMessageSequences(dispatchCtx, func() []uint64 {
+		sequences := make([]uint64, 1+len(event.ToolResults))
+		sequences[0] = s.messageSeqs.Known(event.Message)
+		for i := range event.ToolResults {
+			sequences[1+i] = s.messageSeqs.Known(agent.AgentMessage{ToolResult: &event.ToolResults[i]})
+		}
+		return sequences
+	})
 	result, err := runner.EmitBoundary(dispatchCtx, base, func(drafts []extension.SessionBoundaryDraft) (extension.BoundaryContextPreview, error) {
 		return s.recordedBoundaryContext(wire, drafts, icodingagent.EventTurnEnd)
 	})
@@ -205,7 +218,7 @@ func (s *Session) runBeforeSettleBoundary(ctx context.Context) (bool, error) {
 	s.runState.isBeforeSettle = true
 	s.runState.mu.Unlock()
 	defer func() { s.runState.mu.Lock(); s.runState.isBeforeSettle = false; s.runState.mu.Unlock() }()
-	base := &extension.AgentBeforeSettleEvent{Type: icodingagent.EventAgentBeforeSettle, BoundaryState: extension.BoundaryState{Outcome: s.lastActivityOutcome}}
+	base := &extension.AgentBeforeSettleEvent{Type: icodingagent.EventAgentBeforeSettle, Outcome: s.lastActivityOutcome}
 	dispatchCtx, wire := boundarywire.WithSessionCache(ctx, &s.boundaryEncodings)
 	result, err := runner.EmitBoundary(dispatchCtx, base, func(drafts []extension.SessionBoundaryDraft) (extension.BoundaryContextPreview, error) {
 		return s.recordedBoundaryContext(wire, drafts, icodingagent.EventAgentBeforeSettle)
@@ -242,7 +255,7 @@ func (s *Session) reportInvalidBoundaryContinuation(event string) {
 }
 
 func (s *Session) commitBoundaryDrafts(drafts []extension.SessionBoundaryDraft) error {
-	appended, err := applyBoundaryDrafts(s.inner, drafts)
+	appended, err := applyBoundaryDrafts(s.inner.Load(), drafts)
 	if err != nil {
 		return err
 	}
@@ -257,12 +270,13 @@ func (s *Session) commitBoundaryDrafts(drafts []extension.SessionBoundaryDraft) 
 // Session：扩展在边界回调里预览"这些草稿如果提交了上下文会长成
 // 什么样"，预览完丢弃，不碰真实 JSONL。
 func (s *Session) createBoundaryPreviewManager(drafts []extension.SessionBoundaryDraft) (*icodingagent.Session, error) {
+	in := s.inner.Load()
 	var branch []icodingagent.SessionEntry
-	if leaf := s.inner.GetLeafID(); leaf != nil {
+	if leaf := in.GetLeafID(); leaf != nil {
 		// The preview walks parent links, so it takes the whole branch.
-		branch = s.inner.GetBranch(*leaf)
+		branch = in.GetBranch(*leaf)
 	}
-	preview := icodingagent.NewBranchSession(s.inner.GetHeader(), branch)
+	preview := icodingagent.NewBranchSession(in.GetHeader(), branch)
 	if _, err := applyBoundaryDrafts(preview, drafts); err != nil {
 		return nil, err
 	}
@@ -276,13 +290,23 @@ func (s *Session) createBoundaryPreviewManager(drafts []extension.SessionBoundar
 // 消息就是会话原对象——只读不改。
 func (s *Session) boundaryProjection(drafts []extension.SessionBoundaryDraft) (icodingagent.SessionProjection, error) {
 	if len(drafts) == 0 {
-		return s.inner.BuildSessionProjectionView(), nil
+		return s.inner.Load().BuildSessionProjectionView(), nil
 	}
 	preview, err := s.createBoundaryPreviewManager(drafts)
 	if err != nil {
 		return icodingagent.SessionProjection{}, err
 	}
 	return preview.BuildSessionProjection(), nil
+}
+
+// draftCustomMessage is the members of a custom_message draft as a custom message holds them: a draft written without display or content has no such member
+// (agent-session.ts _applyBoundaryDrafts passes draft.content and draft.display on as they are).
+func draftCustomMessage(draft extension.SessionBoundaryDraft) map[string]any {
+	custom := map[string]any{"customType": draft.CustomType, "content": draft.Content, "details": draft.Details}
+	if display := draft.DisplayMember(); display != nil {
+		custom["display"] = display
+	}
+	return custom
 }
 
 func applyBoundaryDrafts(manager *icodingagent.Session, drafts []extension.SessionBoundaryDraft) ([]icodingagent.SessionEntry, error) {
@@ -294,8 +318,12 @@ func applyBoundaryDrafts(manager *icodingagent.Session, drafts []extension.Sessi
 		case "custom":
 			id, err = manager.AppendCustomEntry(draft.CustomType, draft.Data)
 		case "custom_message":
-			id, err = manager.AppendCustomMessageEntry(draft.CustomType, draft.Content, draft.Display, draft.Details)
+			id, err = manager.AppendCustomMessage(draftCustomMessage(draft))
 		case "context_edit":
+			if draft.ReplacementUndefined {
+				// upstream: session-manager.ts:1371-1379 (appendContextEdit rejects a replacement that is not null and has no content: undefined is one).
+				return nil, icodingagent.ErrContextEditReplacement
+			}
 			var replacement *icodingagent.ContextEditReplacement
 			if raw := bytes.TrimSpace(draft.Replacement); len(raw) > 0 && !bytes.Equal(raw, []byte("null")) {
 				replacement = &icodingagent.ContextEditReplacement{}
@@ -310,7 +338,7 @@ func applyBoundaryDrafts(manager *icodingagent.Session, drafts []extension.Sessi
 				firstKept = *draft.FirstKeptEntryID
 			}
 			tokensBefore := compaction.EstimateProjectedContextTokens(manager.BuildSessionProjection(), manager.GetContextBranch()).Tokens
-			id, err = manager.AppendCompaction(draft.Summary, firstKept, tokensBefore, draft.Details, true, draft.Usage)
+			id, err = manager.AppendCompactionEntry(icodingagent.CompactionEntry{Summary: draft.Summary, FirstKeptEntryID: firstKept, TokensBefore: tokensBefore, Details: draft.Details, Usage: draft.Usage, UsageNull: draft.UsageNull, UsageRaw: draft.UsageRaw, FromHook: true})
 		default:
 			return nil, fmt.Errorf("unsupported session boundary draft type %q", draft.Type)
 		}
@@ -333,7 +361,7 @@ func applyBoundaryDrafts(manager *icodingagent.Session, drafts []extension.Sessi
 // 过最新预览时，下次直接复用投影部分，不重投影——同一会话状态的
 // 投影必然相等。
 func (s *Session) recordedBoundaryContext(wire *boundarywire.Cache, drafts []extension.SessionBoundaryDraft, boundary string) (extension.BoundaryContextPreview, error) {
-	inner := s.inner
+	inner := s.inner.Load()
 	revision := inner.Revision()
 	key := boundarywire.Key{Session: inner, Revision: revision}
 	if len(drafts) == 0 {
@@ -350,7 +378,7 @@ func (s *Session) recordedBoundaryContext(wire *boundarywire.Cache, drafts []ext
 	if err != nil {
 		return preview, err
 	}
-	cacheable := len(drafts) == 0 && inner == s.inner && revision == inner.Revision()
+	cacheable := len(drafts) == 0 && inner == s.inner.Load() && revision == inner.Revision()
 	wire.Built(preview, key, cacheable, sources)
 	if shared {
 		wire.Shared()

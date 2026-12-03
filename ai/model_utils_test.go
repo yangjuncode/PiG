@@ -259,12 +259,40 @@ func TestCalculateCostTierBoundaryMatchesUpstream(t *testing.T) {
 		input int
 		want  UsageCost
 	}{
-		{272_000, UsageCost{Input: 1.36, Output: 0.030000000000000002, Total: 1.3900000000000001, TotalFromProvider: new(false)}},
-		{272_001, UsageCost{Input: 2.7200100000000003, Output: 0.045000000000000005, Total: 2.76501, TotalFromProvider: new(false)}},
+		{272_000, UsageCost{Input: 1.36, Output: 0.03, Total: 1.3900000000000001, TotalFromProvider: new(false)}},
+		{272_001, UsageCost{Input: 2.7200100000000003, Output: 0.045, Total: 2.76501, TotalFromProvider: new(false)}},
 	} {
 		usage := &Usage{Input: tc.input, Output: 1000}
 		if got := CalculateCost(model, usage); !reflect.DeepEqual(got, tc.want) {
 			t.Fatalf("input %d: cost = %#v, want %#v", tc.input, got, tc.want)
 		}
+	}
+}
+
+// pi: packages/coding-agent/src/core/agent-session.ts cycleThinkingLevel (:2594-2604): the next level is levels[(indexOf(current)+1) % levels.length]
+// of the model's supported levels, and a model that does not reason has none.
+func TestNextThinkingLevel(t *testing.T) {
+	noOff := ThinkingLevelMap{ThinkingOff: nil}
+	for _, tc := range []struct {
+		name    string
+		model   *Model
+		current ModelThinkingLevel
+		want    ModelThinkingLevel
+		ok      bool
+	}{
+		{"off steps to minimal", &Model{Capabilities: ModelCapabilities{MaxThinking: ThinkingLevelHigh}}, ThinkingOff, ThinkingMinimal, true},
+		{"the last level wraps to off", &Model{Capabilities: ModelCapabilities{MaxThinking: ThinkingLevelHigh}}, ThinkingHigh, ThinkingOff, true},
+		{"off absent from the model: off goes to the lowest level", &Model{Capabilities: ModelCapabilities{MaxThinking: ThinkingLevelHigh}, ThinkingLevelMap: noOff}, ThinkingOff, ThinkingMinimal, true},
+		{"off absent from the model: the last level wraps to the lowest", &Model{Capabilities: ModelCapabilities{MaxThinking: ThinkingLevelHigh}, ThinkingLevelMap: noOff}, ThinkingHigh, ThinkingMinimal, true},
+		{"reasoning flag without a highest level", &Model{ProviderMeta: ProviderMetadata{Reasoning: true}}, ThinkingMedium, ThinkingHigh, true},
+		{"not a reasoning model", &Model{}, ThinkingOff, "", false},
+		{"no model", nil, ThinkingOff, "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := NextThinkingLevel(tc.model, tc.current)
+			if got != tc.want || ok != tc.ok {
+				t.Fatalf("NextThinkingLevel = %q, %v; want %q, %v", got, ok, tc.want, tc.ok)
+			}
+		})
 	}
 }

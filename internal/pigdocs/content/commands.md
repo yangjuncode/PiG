@@ -21,7 +21,7 @@ pig [options] [prompt]
 | `pig --models <patterns>` | Scope Ctrl+P model cycling to comma-separated model patterns. It is not an allow list. Without `--model`, a new session starts on the saved default model when the scope includes it, and otherwise on the first matching model. |
 | `pig --session-id <id>` | Use an exact session ID; may be combined with `--no-session` for provider cache affinity without disk persistence. |
 | `pig --mode rpc` | Start the JSONL RPC command loop on stdin/stdout. |
-| `pig --version` | Print the composite version `<PiG version>+<pinned Pi version>`. Pi prints only its own version (D63). |
+| `pig --version` | Print the pinned Pi version, exactly as `pi --version` does. `pig version` prints the PiG release and the Pi version in separate fields. |
 | `pig version` | Detailed pig/pi/Go/platform/build banner. |
 | `pig diagnose` | Print resolved config + binary identity. |
 
@@ -40,8 +40,9 @@ Product distributions may contribute additional top-level or nested command path
 | `pig remove <source> [-l]` | Remove a package from settings. `pig uninstall` is an alias. |
 | `pig update [self\|pig\|<source>] [--self\|--extensions\|--models\|--all] [--extension <source>] [--force]` | Bare `pig update` updates the pig binary, as `pi update` does. `<source>` (or `--extension <source>`) updates one package, `--extensions` updates every package, `--models` refreshes the model catalogs, and `--all` updates packages and then pig. `--force` reinstalls pig even when it is the latest version. |
 | `pig install <path> --validate-only [--json]` | Validate without installing; emits structured diagnostics. |
+| `pig install --validate-only [--json]` | With no source, check that every configured local Package path resolves; exit 1 and name each missing one (D216). |
 | `pig install --validate-only --set "<p1>,<p2>"` | Validate a piglet-style extension set. |
-| `pig extension init <path> [--name <matching-name>] [--lang go\|python\|rust] [--login] [--isolated] [--force] [--json]` | Scaffold an extension that resolves the staged SDK offline (Go default). `--login` scaffolds a Go login factory with standard PiG art. |
+| `pig extension init <path> [--name <matching-name>] [--lang go\|python\|rust\|lisp] [--login] [--isolated] [--force] [--json]` | Scaffold an extension that resolves the staged SDK offline (Go default). `--login` scaffolds a Go login factory with standard PiG art. |
 | `pig extension upgrade [<name\|path>...] [--all] [--dry-run] [--summary]` | Rewrite Go extensions written for an older SDK with the SDK's tested rules: back up, show a diff, rebuild, report per extension (D109). See [Upgrade a Go extension](extensions.md). |
 | `pig extension preview-login <path>` | Start exactly one extension and render the login set during `session_start`; no model session starts. |
 | `pig extensions cache stats [--json]` | Inspect extension and runtime-cell cache classifications without changing use metadata. |
@@ -51,7 +52,7 @@ Product distributions may contribute additional top-level or nested command path
 | `pig package list [--json]` | Inspect configured Package state without starting runtimes. |
 | `pig package validate <dir> [--json]` | Validate ordinary Package source and Resource membership without installing. |
 | `pig package publish [<dir>] --to npm [--yes] [--tag <dist-tag>] [--access public\|restricted] [--otp <code>]` | Optional sugar over `npm publish` for a Package: validate it, check the catalog fields and that `name@version` is free, show npm's dry run, and publish only with `--yes`. PiG never handles an npm token. |
-| `pig status [--json]` | Side-effect-free Package/Resource/Piglet health and canonical path overview; invalid state exits non-zero. |
+| `pig status [--json]` | Side-effect-free Package/Resource/Piglet health and canonical path overview; invalid state exits non-zero. It shows the project trust decision, marks resources that a run ignores (`ignored: untrusted` or `ignored: piglet-discovery`), and gives a skill or theme that the loader rejects a `health` text and `enabled: false`. |
 | `pig login --list [--json]` | List generic built-in and contributed authentication targets without reading credentials. |
 | `pig piglet list\|show\|validate\|schema\|add\|pull\|update\|publish\|remove\|prune\|build\|keygen\|verify\|tree\|lineage\|trust` | Current Piglet source, signed release distribution, inspection, build, and Binary-signing surface (D18). Owned verbs use full words. |
 | `pig piglet prune [--keep <n>] [--max-size <size>] [--dry-run]` | Remove old built Piglet Binaries, keeping the newest `n` of each Piglet and target (default 2). Pulled installs always remain. |
@@ -86,7 +87,10 @@ These options apply to `pig [options] [prompt]`. Run `pig --help` for the full l
 | `--session <path\|id>` | Use a session file or a partial session UUID. |
 | `--fork <path\|id>` | Fork a session file or partial UUID into a new session. |
 | `--session-dir <dir>` | Directory for session storage and lookup. |
+| `--agent-dir <dir>` | Config directory for settings, auth, and resources (overrides `PIG_CODING_AGENT_DIR`). |
 | `--no-session` | Do not save the session. |
+| `--listen <path>` | Serve one RPC session per connection on the Unix socket at path; requires `--mode rpc` (D232). Every session has its own extension processes, so no extension process, and none of its module-level state, is shared between sessions (extensions compiled into the host program run in the server process; see the RPC page). |
+| `--listen-share-extensions` | With `--listen`, let the sessions share extension processes (D232). Warning: module-level state (Node module variables, `process.env`, `globalThis`; Go, Rust, Python and Lisp package variables) is then shared between sessions. |
 | `--name`, `-n <name>` | Set the session display name. |
 | `--no-mcp` | Turn off the built-in MCP support for this run: no servers connect, and there are no MCP tools or `/mcp`. It does not affect an extension that replaces the built-in MCP support. |
 | `--no-stdin` | Ignore piped stdin. Use it when the process that starts PiG leaves the stdin pipe open and never closes it. Without it, PiG waits for end of input, as Pi does. |
@@ -104,7 +108,7 @@ These options apply to `pig [options] [prompt]`. Run `pig --help` for the full l
 | `--approve`, `-a` | Trust project-local files for this run. |
 | `--no-approve`, `-na` | Ignore project-local files for this run. |
 | `--offline` | Turn off startup network operations, as `PI_OFFLINE=1` does. |
-| `--piglet <name\|path>` | Run a named Piglet or the Piglet file at a path. See [Piglets](piglets.md). |
+| `--piglet <name\|path>` | Run a named Piglet or the Piglet file at a path. A Piglet Binary refuses it unless its Piglet set `build.allowOverlays`, which lays the selected Piglet over the Binary's own. See [Piglets](piglets.md). |
 
 Extensions can register their own options, such as `--plan` from a plan-mode extension.
 
@@ -135,6 +139,8 @@ Without these options, PiG enables `read`, `bash`, `edit`, and `write`, unless t
 | `grep` | Search file contents | no |
 | `find` | Find paths by glob pattern | no |
 | `ls` | List directory contents | no |
+
+A command that the `bash` tool runs writes to a pipe. Pi gives the command a socket pair. On Linux a command that opens `/dev/stdout` or `/dev/stderr` again, such as `echo x > /dev/stdout` or `tee /dev/stderr`, works under PiG and fails under Pi with `No such device or address` (D631).
 
 <a id="mcp-tools"></a>
 

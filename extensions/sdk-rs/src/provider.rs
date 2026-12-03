@@ -23,15 +23,28 @@ pub type ProviderStreamFn = Arc<
 pub type ProviderOperationFn = Arc<
     dyn Fn(ProviderModel, Value, ProviderOperationOptions) -> ProviderResult<Value> + Send + Sync,
 >;
+/// The legacy `refreshModels` of a provider config: it refreshes the provider's models and returns the model definitions that replace the extension-provided ones, or `None` to leave them.
+pub type ProviderRefreshModelsFn =
+    Arc<dyn Fn(RefreshModelsContext) -> ProviderResult<Option<Vec<Value>>> + Send + Sync>;
 /// The legacy `streamSimple` of a provider config: it runs in the extension with the request's context and returns the provider's event stream.
 pub type ProviderStreamSimpleFn = Arc<
-    dyn Fn(&crate::Context, Value, Value, Value) -> ProviderResult<Arc<ModelEventStream>> + Send + Sync,
+    dyn Fn(&crate::Context, Value, Value, Value) -> ProviderResult<Arc<ModelEventStream>>
+        + Send
+        + Sync,
 >;
 pub type ProviderFilterFn = Arc<
     dyn Fn(&[ProviderModel], Option<Value>) -> ProviderResult<Vec<ProviderModel>> + Send + Sync,
 >;
 type Callback = Arc<dyn Fn(Value) -> ProviderResult<Value> + Send + Sync>;
 type Callbacks = HashMap<String, Callback>;
+type APIKeyCheckFn =
+    Arc<dyn Fn(APIKeyAuthInput) -> ProviderResult<Option<AuthCheck>> + Send + Sync>;
+type ProviderPayloadHook = Arc<dyn Fn(Value, ProviderModel) -> ProviderResult<Value> + Send + Sync>;
+type ProviderEventHook = Arc<dyn Fn(Value, ProviderModel) -> ProviderResult<()> + Send + Sync>;
+type CancelDeferredFn =
+    Arc<dyn Fn(ProviderModel, Value, ProviderStreamOptions) -> ProviderResult<()> + Send + Sync>;
+type UpdateFn = Arc<dyn Fn() -> ProviderResult<()> + Send + Sync>;
+type MethodCallback = Arc<dyn Fn(&str, Value) -> ProviderResult<Value> + Send + Sync>;
 
 #[derive(Default)]
 struct SignalState {
@@ -51,7 +64,9 @@ impl PartialEq for ProviderSignal {
 }
 impl std::fmt::Debug for ProviderSignal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ProviderSignal").field("cancelled", &self.is_cancelled()).finish()
+        f.debug_struct("ProviderSignal")
+            .field("cancelled", &self.is_cancelled())
+            .finish()
     }
 }
 pub struct ProviderSignalSubscription {
@@ -66,6 +81,11 @@ impl Drop for ProviderSignalSubscription {
     }
 }
 impl ProviderSignal {
+    /// How many handles share this signal, for the tests that show a holder keeps it alive.
+    #[cfg(test)]
+    pub(crate) fn holders(&self) -> usize {
+        Arc::strong_count(&self.inner)
+    }
     pub fn new() -> Self {
         Self::default()
     }
@@ -170,8 +190,7 @@ pub struct LoginOptions {
 }
 pub struct APIKeyAuth {
     pub name: String,
-    pub check:
-        Option<Arc<dyn Fn(APIKeyAuthInput) -> ProviderResult<Option<AuthCheck>> + Send + Sync>>,
+    pub check: Option<APIKeyCheckFn>,
     pub resolve: Arc<dyn Fn(APIKeyAuthInput) -> ProviderResult<Option<AuthResult>> + Send + Sync>,
     pub login: Option<Arc<dyn Fn(AuthInteraction) -> ProviderResult<Value> + Send + Sync>>,
 }
@@ -192,12 +211,10 @@ pub struct ProviderAuth {
 pub struct ProviderStreamOptions {
     pub signal: ProviderSignal,
     pub values: Value,
-    pub on_payload:
-        Option<Arc<dyn Fn(Value, ProviderModel) -> ProviderResult<Value> + Send + Sync>>,
-    pub on_response: Option<Arc<dyn Fn(Value, ProviderModel) -> ProviderResult<()> + Send + Sync>>,
+    pub on_payload: Option<ProviderPayloadHook>,
+    pub on_response: Option<ProviderEventHook>,
     /// The caller's onProviderStreamEvent (upstream types.ts StreamOptions.onProviderStreamEvent). Pi's Models strips transformHeaders before Provider.stream (model-runtime.ts:671), so the options carry no transformHeaders.
-    pub on_provider_stream_event:
-        Option<Arc<dyn Fn(Value, ProviderModel) -> ProviderResult<()> + Send + Sync>>,
+    pub on_provider_stream_event: Option<ProviderEventHook>,
 }
 /// What an image or classifier implementation receives besides the model and the request: the resolved request options, and the request's cancellation.
 #[derive(Clone, Default)]
@@ -211,23 +228,55 @@ pub struct ProviderOperations {
     pub images: Vec<(String, ProviderOperationFn)>,
     pub classifiers: Vec<(String, ProviderOperationFn)>,
     pub stream_simple: Option<ProviderStreamSimpleFn>,
+    pub refresh_models: Option<ProviderRefreshModelsFn>,
 }
 impl ProviderOperations {
     pub fn new() -> Self {
         Self::default()
     }
     /// Adds the implementation of one image API.
-    pub fn images(mut self, api: impl Into<String>, generate: impl Fn(ProviderModel, Value, ProviderOperationOptions) -> ProviderResult<Value> + Send + Sync + 'static) -> Self {
+    pub fn images(
+        mut self,
+        api: impl Into<String>,
+        generate: impl Fn(ProviderModel, Value, ProviderOperationOptions) -> ProviderResult<Value>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
         self.images.push((api.into(), Arc::new(generate)));
         self
     }
+    /// Sets the config's `refreshModels` (upstream `ProviderConfig.refreshModels`, types.ts:1930): the callback refreshes the provider's model list and returns the model definitions that replace the extension-provided models (`None` leaves them as they are). A catalog that should persist is published through `context.publish` while the callback runs.
+    pub fn refresh_models(
+        mut self,
+        handler: impl Fn(RefreshModelsContext) -> ProviderResult<Option<Vec<Value>>>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.refresh_models = Some(Arc::new(handler));
+        self
+    }
     /// Sets the config's `streamSimple`.
-    pub fn stream_simple(mut self, handler: impl Fn(&crate::Context, Value, Value, Value) -> ProviderResult<Arc<ModelEventStream>> + Send + Sync + 'static) -> Self {
+    pub fn stream_simple(
+        mut self,
+        handler: impl Fn(&crate::Context, Value, Value, Value) -> ProviderResult<Arc<ModelEventStream>>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
         self.stream_simple = Some(Arc::new(handler));
         self
     }
     /// Adds the implementation of one classifier API.
-    pub fn classifier(mut self, api: impl Into<String>, classify: impl Fn(ProviderModel, Value, ProviderOperationOptions) -> ProviderResult<Value> + Send + Sync + 'static) -> Self {
+    pub fn classifier(
+        mut self,
+        api: impl Into<String>,
+        classify: impl Fn(ProviderModel, Value, ProviderOperationOptions) -> ProviderResult<Value>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
         self.classifiers.push((api.into(), Arc::new(classify)));
         self
     }
@@ -240,16 +289,34 @@ pub(crate) struct ProviderCallbacks {
 
 impl ProviderCallbacks {
     /// Keeps the implementations of a registration and returns the declaration the host receives. A re-registration replaces only the kinds it defines, as registerProvider merges defined values (model-runtime.ts registerProvider) and the host keeps the APIs it wired.
-    pub(crate) fn declare(&self, name: String, config: Value, operations: ProviderOperations) -> ProviderDef {
-        let mut image_apis: Vec<String> = operations.images.iter().map(|(api, _)| api.clone()).collect();
-        let mut classifier_apis: Vec<String> = operations.classifiers.iter().map(|(api, _)| api.clone()).collect();
+    pub(crate) fn declare(
+        &self,
+        name: String,
+        config: Value,
+        operations: ProviderOperations,
+    ) -> ProviderDef {
+        let mut image_apis: Vec<String> = operations
+            .images
+            .iter()
+            .map(|(api, _)| api.clone())
+            .collect();
+        let mut classifier_apis: Vec<String> = operations
+            .classifiers
+            .iter()
+            .map(|(api, _)| api.clone())
+            .collect();
         image_apis.sort();
         image_apis.dedup();
         classifier_apis.sort();
         classifier_apis.dedup();
         let stream_simple = operations.stream_simple.is_some();
+        let refresh_models = operations.refresh_models.is_some();
         let mut held = self.held.lock().unwrap();
-        if !(operations.images.is_empty() && operations.classifiers.is_empty() && !stream_simple) {
+        if !(operations.images.is_empty()
+            && operations.classifiers.is_empty()
+            && !stream_simple
+            && !refresh_models)
+        {
             let kept = held.entry(name.clone()).or_default();
             if !operations.images.is_empty() {
                 kept.images = operations.images;
@@ -260,8 +327,19 @@ impl ProviderCallbacks {
             if operations.stream_simple.is_some() {
                 kept.stream_simple = operations.stream_simple;
             }
+            if operations.refresh_models.is_some() {
+                kept.refresh_models = operations.refresh_models;
+            }
         }
-        ProviderDef { name, config, native: None, stream_simple, image_apis, classifier_apis }
+        ProviderDef {
+            name,
+            config,
+            native: None,
+            stream_simple,
+            image_apis,
+            classifier_apis,
+            refresh_models,
+        }
     }
 
     /// What the extension holds for a provider, to restore it when the host refuses a registration.
@@ -282,16 +360,43 @@ impl ProviderCallbacks {
         }
     }
 
-    pub(crate) fn operation(&self, provider: &str, images: bool, api: &str) -> Option<ProviderOperationFn> {
+    pub(crate) fn operation(
+        &self,
+        provider: &str,
+        images: bool,
+        api: &str,
+    ) -> Option<ProviderOperationFn> {
         let held = self.held.lock().unwrap();
         let operations = held.get(provider)?;
-        let implementations = if images { &operations.images } else { &operations.classifiers };
+        let implementations = if images {
+            &operations.images
+        } else {
+            &operations.classifiers
+        };
         // A later implementation of the same API replaces an earlier one, as a repeated key of Pi's `images`/`classifiers` object does.
-        implementations.iter().rev().find(|(name, _)| name == api).map(|(_, callback)| callback.clone())
+        implementations
+            .iter()
+            .rev()
+            .find(|(name, _)| name == api)
+            .map(|(_, callback)| callback.clone())
     }
 
     pub(crate) fn stream_simple(&self, provider: &str) -> Option<ProviderStreamSimpleFn> {
-        self.held.lock().unwrap().get(provider)?.stream_simple.clone()
+        self.held
+            .lock()
+            .unwrap()
+            .get(provider)?
+            .stream_simple
+            .clone()
+    }
+
+    pub(crate) fn refresh_models(&self, provider: &str) -> Option<ProviderRefreshModelsFn> {
+        self.held
+            .lock()
+            .unwrap()
+            .get(provider)?
+            .refresh_models
+            .clone()
     }
 }
 
@@ -314,12 +419,13 @@ pub struct Provider {
     pub name: String,
     pub base_url: Option<String>,
     pub headers: Option<Value>,
+    /// Pi `Provider.refreshModelsAuth`: `"credential"` (the default, also when `None`) or `"configured"`, which runs the network phase of a catalog refresh without the credential and without an OAuth refresh first.
+    pub refresh_models_auth: Option<String>,
     pub auth: ProviderAuth,
     pub get_models: Arc<dyn Fn() -> ProviderResult<Vec<ProviderModel>> + Send + Sync>,
     pub filter_models: Option<ProviderFilterFn>,
     /// Lists the models of every type; without it `get_models` does. Pi `Provider.getAllModels`.
-    pub get_all_models:
-        Option<Arc<dyn Fn() -> ProviderResult<Vec<ProviderModel>> + Send + Sync>>,
+    pub get_all_models: Option<Arc<dyn Fn() -> ProviderResult<Vec<ProviderModel>> + Send + Sync>>,
     /// Filters the models of every type by credential; without it `filter_models` filters the chat models. Pi `Provider.filterAllModels`.
     pub filter_all_models: Option<ProviderFilterFn>,
     pub refresh_models:
@@ -327,11 +433,7 @@ pub struct Provider {
     pub stream: ProviderStreamFn,
     pub stream_simple: ProviderStreamFn,
     pub fetch_deferred: Option<ProviderStreamFn>,
-    pub cancel_deferred: Option<
-        Arc<
-            dyn Fn(ProviderModel, Value, ProviderStreamOptions) -> ProviderResult<()> + Send + Sync,
-        >,
-    >,
+    pub cancel_deferred: Option<CancelDeferredFn>,
     /// The provider's image generation and classification, declared like its other methods.
     pub generate_images: Option<ProviderOperationFn>,
     pub classify: Option<ProviderOperationFn>,
@@ -342,7 +444,7 @@ pub(crate) struct ProviderObjects {
     native: Mutex<HashMap<String, Arc<Provider>>>,
     proxies: Mutex<HashMap<String, (String, Weak<Provider>)>>,
     callbacks: Mutex<HashMap<String, Callbacks>>,
-    updates: Mutex<HashMap<String, Arc<dyn Fn() -> ProviderResult<()> + Send + Sync>>>,
+    updates: Mutex<HashMap<String, UpdateFn>>,
     pub(crate) streams: crate::context::ModelStreams,
     pub(crate) workers: Arc<RequestThreads>,
 }
@@ -427,6 +529,9 @@ impl ProviderObjects {
         if let Some(value) = &provider.headers {
             native["headers"] = value.clone()
         }
+        if let Some(value) = &provider.refresh_models_auth {
+            native["refreshModelsAuth"] = json!(value)
+        }
         if !oauth.is_null() {
             native["oauth"] = oauth
         }
@@ -438,6 +543,7 @@ impl ProviderObjects {
             stream_simple: false,
             image_apis: Vec::new(),
             classifier_apis: Vec::new(),
+            refresh_models: false,
         })
     }
     pub(crate) fn dispatch_callback(&self, request: &RequestMsg) -> ProviderResult<Value> {
@@ -451,6 +557,64 @@ impl ProviderObjects {
             .cloned()
             .ok_or("Provider callback is no longer active")?;
         callback(args["params"].clone())
+    }
+    /// The RefreshModelsContext of a refresh request: `publish` sends the publication's persistence and the token of its update to the host as a publish callback of the request, and the host runs the update here by token (the `update` provider_sync request) while it applies the publication.
+    fn refresh_context(
+        self: &Arc<Self>,
+        callback: MethodCallback,
+        params: &Value,
+        signal: ProviderSignal,
+    ) -> RefreshModelsContext {
+        let state = self.clone();
+        let publish = Arc::new(move |publication: ModelsPublication| {
+            let token = state.key();
+            let mut value = json!({"publication":{}});
+            if let Some(persist) = publication.persist {
+                value["publication"]["persist"] = persist
+            }
+            if let Some(update) = publication.update {
+                state.updates.lock().unwrap().insert(token.clone(), update);
+                value["token"] = json!(token)
+            }
+            let result = callback("publish", value);
+            state.updates.lock().unwrap().remove(&token);
+            serde_json::from_value(result?).map_err(|e| e.to_string())
+        });
+        RefreshModelsContext {
+            credential: optional(&params["credential"]),
+            stored: optional(&params["stored"]),
+            allow_network: params["allowNetwork"].as_bool().unwrap_or(false),
+            force: params["force"].as_bool(),
+            base_url: params["baseUrl"].as_str().map(str::to_owned),
+            signal,
+            publish,
+        }
+    }
+    /// Runs the `refreshModels` of a provider config (types.ts:1930) for the `provider_operation` request `id`: its context's publish calls reach the host as callbacks of that request, and the models it returns (null for none) are the answer.
+    pub(crate) fn refresh_config(
+        self: &Arc<Self>,
+        conn: &Arc<Connection>,
+        id: &str,
+        provider: &str,
+        context: &Value,
+        signal: ProviderSignal,
+        refresh: &ProviderRefreshModelsFn,
+    ) -> ProviderResult<Value> {
+        let callback: MethodCallback = {
+            let conn = conn.clone();
+            let parent = id.to_owned();
+            let key = provider.to_owned();
+            Arc::new(move |method, params| {
+                call_value(
+                    &conn,
+                    Some(&parent),
+                    "provider.callback",
+                    json!({"provider":key,"method":method,"params":params}),
+                )
+            })
+        };
+        let models = refresh(self.refresh_context(callback, context, signal))?;
+        Ok(models.map_or(Value::Null, Value::Array))
     }
     pub(crate) fn dispatch(
         self: &Arc<Self>,
@@ -481,7 +645,7 @@ impl ProviderObjects {
             .get(key)
             .cloned()
             .ok_or("Provider object is no longer registered")?;
-        let callback: Arc<dyn Fn(&str, Value) -> ProviderResult<Value> + Send + Sync> = {
+        let callback: MethodCallback = {
             let conn = conn.clone();
             let parent = id.to_owned();
             let key = key.to_owned();
@@ -539,10 +703,13 @@ impl ProviderObjects {
                     .collect::<Vec<_>>()
             )),
             "getAllModels" => Ok(json!(
-                provider.get_all_models.as_ref().ok_or("getAllModels absent")?()?
-                    .iter()
-                    .map(|m| m.as_ref())
-                    .collect::<Vec<_>>()
+                provider
+                    .get_all_models
+                    .as_ref()
+                    .ok_or("getAllModels absent")?()?
+                .iter()
+                .map(|m| m.as_ref())
+                .collect::<Vec<_>>()
             )),
             "filterModels" | "filterAllModels" => {
                 let models = params["models"]
@@ -558,7 +725,8 @@ impl ProviderObjects {
                     &provider.filter_models
                 };
                 let result = filter.as_ref().ok_or("filter absent")?(
-                    &models, optional(&params["credential"])
+                    &models,
+                    optional(&params["credential"]),
                 )?;
                 let indices = result
                     .iter()
@@ -609,7 +777,8 @@ impl ProviderObjects {
                         Arc::new(move || {
                             serde_json::from_value(callback("getDeviceId", json!({}))?)
                                 .map_err(|e| e.to_string())
-                        }) as Arc<dyn Fn() -> ProviderResult<String> + Send + Sync>
+                        })
+                            as Arc<dyn Fn() -> ProviderResult<String> + Send + Sync>
                     }),
                     agent_name: wire["agentName"].as_str().map(str::to_owned),
                 };
@@ -623,33 +792,12 @@ impl ProviderObjects {
                 params["credential"].clone(),
             ),
             "refreshModels" => {
-                let state = self.clone();
-                let publish = Arc::new(move |publication: ModelsPublication| {
-                    let token = state.key();
-                    let mut value = json!({"publication":{}});
-                    if let Some(persist) = publication.persist {
-                        value["publication"]["persist"] = persist
-                    }
-                    if let Some(update) = publication.update {
-                        state.updates.lock().unwrap().insert(token.clone(), update);
-                        value["token"] = json!(token)
-                    }
-                    let result = callback("publish", value);
-                    state.updates.lock().unwrap().remove(&token);
-                    serde_json::from_value(result?).map_err(|e| e.to_string())
-                });
                 provider
                     .refresh_models
                     .as_ref()
-                    .ok_or("refreshModels absent")?(RefreshModelsContext {
-                    credential: optional(&params["credential"]),
-                    stored: optional(&params["stored"]),
-                    allow_network: params["allowNetwork"].as_bool().unwrap_or(false),
-                    force: params["force"].as_bool(),
-                    base_url: params["baseUrl"].as_str().map(str::to_owned),
-                    signal,
-                    publish,
-                })?;
+                    .ok_or("refreshModels absent")?(
+                    self.refresh_context(callback, params, signal),
+                )?;
                 Ok(Value::Null)
             }
             "stream" | "streamSimple" | "fetchDeferred" | "cancelDeferred" => {
@@ -724,12 +872,19 @@ impl ProviderObjects {
                 Ok(Value::Null)
             }
             "generateImages" | "classify" => {
-                let implementation = if method == "generateImages" { provider.generate_images.as_ref() } else { provider.classify.as_ref() }
-                    .ok_or_else(|| format!("Provider has no {method}"))?;
+                let implementation = if method == "generateImages" {
+                    provider.generate_images.as_ref()
+                } else {
+                    provider.classify.as_ref()
+                }
+                .ok_or_else(|| format!("Provider has no {method}"))?;
                 implementation(
                     Arc::new(params["model"].clone()),
                     params["context"].clone(),
-                    ProviderOperationOptions { signal, values: params["options"].clone() },
+                    ProviderOperationOptions {
+                        signal,
+                        values: params["options"].clone(),
+                    },
                 )
             }
             _ => Err(format!("Unknown Provider method {method}")),

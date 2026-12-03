@@ -52,6 +52,43 @@ import (
 // (GODEBUG=inittrace=1, Windows build under Wine) of a table only an error path reads. They are built on first use: init 616,296 -> 607,112
 // bytes, pig --version 756.5-761.9 KB -> 747.8-753.2 KB under Wine, Linux 717,952-723,688 bytes / 3,794-3,802 objects in two runs, so the
 // linux byte budget is 723,688 plus under 2%.
+//
+// Owner-approved raise (2026-10-25) of the linux warm-first-prompt object budgets, 16,820 -> 17,700 and (models.json) 18,830 -> 21,800: PIG_TEST_FAUX now registers the
+// harness's test-faux provider through the model registry, as Pi's parity harness registers it from an extension (registerHarnessTestFaux), so the measured run carries one
+// more registered provider. Measured on the Linux lab host, warm first prompt: 17,659 objects / 2,490,176 bytes (main 15,197 / 2,570,920), with models.json 21,771 / 2,924,904
+// (main 18,688 / 2,914,688). The extra objects are Pi-equivalent work: the deferred registration refresh pass (Models.Refresh about 640 objects, refresh signals about 345,
+// provider refresh phase about 165, availability reload about 250) and the cold json type caches for the registered provider's config (about 525). The registered object's catalog
+// record is composed once per registration (it was once per read: 1,569 -> 746 allocs for a registration and six reads, BenchmarkRegisterExtensionProviderAndRead). Byte budgets and
+// production (no PIG_TEST_FAUX) budgets are unchanged. Profiles: xd670 ~/tern-v5/trees/faux-reg/tmp/prof1 against ~/tern-v5/trees/faux-main/tmp/prof0.
+//
+// Ratchet down on Linux after 8c9125d214 (the Radius baseline is built on the first GetModels, not at start): warm first prompt 17,700 -> 17,050 (measured 17,019, min of 3, two runs 17,019-17,021) and with models.json 21,800 -> 21,260
+// (measured 21,217-21,228), on tern-ci:v7 on xd6702. The Pi c23b9ec1 catch-up before it had raised both: the four ai/*_generated.go files add about 240 objects, and 7dd0dc1be1 (the promptCacheKeyMode and
+// requiresToolsWithToolHistory schema properties, built once per process) about 97 objects on the models.json path. The darwin and windows budgets are not lowered: they were not measured on those hosts.
+//
+// Platform siblings of that raise (the same owner approval, 2026-10-25): darwin models.json 18,950 -> 21,850, windows warm first prompt 18,950 -> 21,100 and windows models.json
+// 22,370 -> 25,200, each about 0.5% over the measured value, as the Linux raises are. Measured on the hosted runners, min of 3, main f2f028f845 against the batch 4a384df786 (diag runs 40304098670
+// and 40305356345; the 0.6.0 CI run 40287205705 read 21,756 on macOS and 20,980 / 25,098 on Windows): warm first prompt Windows 18,363 -> 21,001, macOS 15,236 -> 17,658 (the darwin budget of 20,200 already
+// holds it), Linux 15,204 -> 17,596; with models.json Windows 21,843 -> 25,100, macOS 18,724 -> 21,752, Linux 18,703 -> 21,732. A control run without PIG_TEST_FAUX (a models.json local provider, print mode,
+// --no-extensions) is identical on main and the batch within noise (Windows 45,381-45,391 against 45,374-45,390 objects, macOS 42,004-42,022 against 42,007-42,013, Linux 41,912-41,916 against 41,919-41,921) and
+// the macOS and Windows allocation profiles of the two differ by 14 objects at most in any function, so the whole delta is the registration. Its parts match the Linux profile: Models.Refresh 644-656, refresh signals 344, provider
+// refresh phase 166-175, json type caches 523-527. Windows is about 245 objects above Linux because the availability reload checks every provider's auth once more (env lookups 456 -> 684 objects) and an
+// os.LookupEnv costs two allocations on Windows and none on Linux. Byte budgets are unchanged.
+//
+// The 0.6.0 batch (Pi 6c384aa3, the SDK batch, the Type engine) raised --version on the Linux host from main d9210cd1d0's 718,320 bytes / 3,798 objects to 724,168 / 3,821, and the
+// Windows runner over its 824,000 (825,016) and its models.json budget (3,268,928 against 3,265,000). GODEBUG=inittrace=1 put 6.6 KB / 28 allocations of it in package initializers: the Type
+// engine's member table and its two prototype name sets (4,264 bytes / 12), the JSON Schema keyword sets of ai/google.go (1.2 KB / 6), the tui word selection joiners (256 / 2), chord's default
+// delivery scheduler (136 / 2) and the compiled-in registry (304 / 2). Each is now built on first use or is a switch: --version measures 718,056-718,696 bytes / 3,798-3,802 objects (main
+// 718,000-718,480 / 3,796-3,799, same test, six runs each; one run of each of the six read 5.3 KB more, the extra OS thread's allocation); with models.json 2,920,472-2,921,736 / 21,720-21,724 (main 2,921,920).
+// The 0.7.1 line moved the Windows runner's models.json prompt from under its budget to 3,272,336 bytes / 25,179 objects (3,265,000 / 25,200), and the --listen
+// lane adds 27 objects on top. On the Linux host the line (main 989927eff4 -> fix/071-next) measured --version 722,712 -> 722,800 bytes / 3,776 -> 3,783 objects, warm first prompt 2,483,968 -> 2,488,536 / 17,521 -> 17,552, with models.json
+// 2,925,552 -> 2,928,408 / 21,620 -> 21,655. Two startup costs were avoidable and are gone on every platform: third_party/jsonschema's package initializers (147
+// allocations, 9,144 bytes of the Draft tables, the format map and the message printer, linked into every start since the type engine serves Value.Check; they are
+// built on first use, third_party/jsonschema/FORK.md 8) and the decode of the stock cell manifest through reflection (cellpack.loadManifest, 46 objects and 2.7 KB
+// with the JSON decoder it builds for the Manifest type; the stock manifest is read as the constant it is). Measured the same way: --version 713,496 bytes / 3,643 objects,
+// warm first prompt 2,477,376 / 17,371, with models.json 2,916,112-2,916,976 / 21,469-21,473. A third cut applies to a models.json: modelsJSONProviderOrder, which startup asks for three times over the same bytes
+// (the available models, the provider auth checks, the native provider data), strips the comments of the file and tokenizes it each time (27 KB, about 145 allocations a call) and now answers
+// a read of the bytes it last parsed from memory: with models.json 2,838,624 / 21,155. The Linux budgets are lowered to those measurements plus under 2.5%; the darwin and Windows
+// budgets stay until their runners measure the line (the Windows runner's init and manifest costs are the same code).
 type startupAllocBudget struct{ versionBytes, versionObjects, promptBytes, promptObjects uint64 }
 
 func startupAllocBudgetFor(goos string) startupAllocBudget {
@@ -61,7 +98,7 @@ func startupAllocBudgetFor(goos string) startupAllocBudget {
 	if goos == "darwin" {
 		return startupAllocBudget{versionBytes: 760_000, versionObjects: 4_240, promptBytes: 2_970_000, promptObjects: 20_200}
 	}
-	return startupAllocBudget{versionBytes: 738_000, versionObjects: 3_880, promptBytes: 2_589_000, promptObjects: 16_820}
+	return startupAllocBudget{versionBytes: 738_000, versionObjects: 3_880, promptBytes: 2_589_000, promptObjects: 17_700}
 }
 
 func TestStartupAllocationBudget(t *testing.T) {
@@ -118,9 +155,9 @@ func startupModelsAllocBudgetFor(goos string) (bytes, objects uint64) {
 		return windowsModelsPromptBytes, windowsModelsPromptObjects
 	}
 	if goos == "darwin" {
-		return 2_934_000, 18_950
+		return 2_934_000, 21_850
 	}
-	return 2_940_000, 18_830
+	return 2_940_000, 21_600
 }
 
 func TestStartupAllocationBudgetWithModelsJSON(t *testing.T) {
@@ -170,9 +207,9 @@ const (
 	windowsVersionBytes        = 824_000
 	windowsVersionObjects      = 5_800
 	windowsPromptBytes         = 2_924_000
-	windowsPromptObjects       = 18_950
+	windowsPromptObjects       = 21_100
 	windowsModelsPromptBytes   = 3_265_000
-	windowsModelsPromptObjects = 22_370
+	windowsModelsPromptObjects = 25_200
 	windowsLevelObjectsCeiling = 33
 	windowsLevelBytesCeiling   = 6_690
 )
@@ -201,6 +238,9 @@ func startupLevelCeilingFor(goos string) (objects, bytes uint64) {
 // prompts stays a few hundred bytes per level.
 const startupLevels = 32
 
+// startupLevelRuns is how many shallow and deep pairs the per-level budget may measure to find one within budget.
+const startupLevelRuns = 10
+
 func TestStartupAllocationPerDirectoryLevel(t *testing.T) {
 	if testing.Short() {
 		t.Skip("builds the pig binary")
@@ -214,18 +254,45 @@ func TestStartupAllocationPerDirectoryLevel(t *testing.T) {
 	if err := os.MkdirAll(deep, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	if runtime.GOOS != "windows" {
+		// measuredEnvironment passes no HOME, so pig asks the system's user database for the home directory, and the per-level work depends on the answer: with no entry for the user (a container run as a uid its
+		// passwd file does not list) there is no home, the user's ~/.agents/skills becomes the relative ".agents/skills", and every level's comparison against it resolves that path again, 17 objects a level
+		// instead of 13. The fixture's home states the home directory, as it does for every user who has one. Windows always has one, and its budgets were measured without HOME.
+		fixture.env = []string{"HOME=" + fixture.home}
+	}
 	fixture.measure(ctx, t, fixture.cwd, startupPrompt...) // stages the embedded docs and SDKs
-	shallowRun := fixture.warmPrompt(ctx, t, fixture.cwd)
-	deepRun := fixture.warmPrompt(ctx, t, deep)
 	perLevel := func(shallow, deep uint64) uint64 {
 		if deep < shallow {
 			return 0
 		}
 		return (deep - shallow) / startupLevels
 	}
-	objects, bytes := perLevel(shallowRun.AllocObjects, deepRun.AllocObjects), perLevel(shallowRun.AllocBytes, deepRun.AllocBytes)
-	t.Logf("warm first prompt from %s: %d bytes, %d objects; %d levels deeper: %d bytes, %d objects; per level %d bytes, %d objects", fixture.cwd, shallowRun.AllocBytes, shallowRun.AllocObjects, startupLevels, deepRun.AllocBytes, deepRun.AllocObjects, bytes, objects)
 	objectsCeiling, bytesCeiling := startupLevelCeilingFor(runtime.GOOS)
+	// The bytes of two whole-process totals carry the runtime's own allocations: under CPU contention the scheduler starts extra OS threads, and each costs 6 objects and about 5,100 bytes (runtime.newm, see
+	// startupVersionRuns), and a deep run makes more system calls to be caught in the middle of than a shallow one. Thirty deep runs on a loaded machine measured +0, +5.2-7.3 or +10.6-13.3 KB over the quiet
+	// minimum, in steps of one thread; thirty quiet ones, under 2.2 KB: 2,300 bytes a level at rest, 2,666 once with two threads more in the deep runs. Like --version, the measurement is repeated
+	// and one whole pair is judged: noise passes in a later pair, a regression (a level costing more) is over budget in every pair and fails with the smallest pair's numbers.
+	type levelPair struct {
+		shallow, deep  profiling.ProcessMetrics
+		objects, bytes uint64
+	}
+	within := func(p levelPair) bool {
+		return p.objects <= objectsCeiling && (p.bytes <= bytesCeiling || runtime.GOOS == "darwin")
+	}
+	var best levelPair
+	for run := 1; run <= startupLevelRuns; run++ {
+		pair := levelPair{shallow: fixture.warmPrompt(ctx, t, fixture.cwd), deep: fixture.warmPrompt(ctx, t, deep)}
+		pair.objects, pair.bytes = perLevel(pair.shallow.AllocObjects, pair.deep.AllocObjects), perLevel(pair.shallow.AllocBytes, pair.deep.AllocBytes)
+		t.Logf("run %d: warm first prompt from %s: %d bytes, %d objects; %d levels deeper: %d bytes, %d objects; per level %d bytes, %d objects", run, fixture.cwd, pair.shallow.AllocBytes, pair.shallow.AllocObjects, startupLevels, pair.deep.AllocBytes, pair.deep.AllocObjects, pair.bytes, pair.objects)
+		if run == 1 || pair.bytes < best.bytes || (pair.bytes == best.bytes && pair.objects < best.objects) {
+			best = pair
+		}
+		if within(pair) {
+			best = pair
+			break
+		}
+	}
+	objects, bytes := best.objects, best.bytes
 	if objects > objectsCeiling {
 		startupBudgetError(t, "each directory level above the working directory costs a warm first prompt %d bytes in %d objects, ceiling %d bytes in %d objects", bytes, objects, bytesCeiling, objectsCeiling)
 	}
@@ -253,6 +320,11 @@ var startupPrompt = []string{"--model", "test-faux/faux-1", "--no-extensions", "
 // host temp directory.
 type startupFixture struct {
 	binary, cwd, home, agentDir, tmp string
+	// env is added to the measured environment.
+	env []string
+	// production leaves PIG_TEST_FAUX unset, so the run is the process a user starts: no registered test-faux provider and no --model shortcut
+	// (testFauxCLIModel), the model resolved through the registry.
+	production bool
 }
 
 func newStartupFixture(t *testing.T) *startupFixture {
@@ -270,16 +342,27 @@ func newStartupFixture(t *testing.T) *startupFixture {
 // measure runs pig with args from cwd and returns its PIG_PROFILE=metrics record.
 func (f *startupFixture) measure(ctx context.Context, t *testing.T, cwd string, args ...string) profiling.ProcessMetrics {
 	t.Helper()
+	stats, _ := f.run(ctx, t, cwd, args...)
+	return stats
+}
+
+// run is measure with the process's standard output.
+func (f *startupFixture) run(ctx context.Context, t *testing.T, cwd string, args ...string) (profiling.ProcessMetrics, string) {
+	t.Helper()
 	dir, err := os.MkdirTemp(f.tmp, "profile-")
 	if err != nil {
 		t.Fatal(err)
 	}
 	command := exec.CommandContext(ctx, f.binary, args...)
 	command.Dir = cwd
-	command.Env = append(measuredEnvironment(os.Environ()), "TMPDIR="+f.tmp, "PIG_HOME="+f.home, "PIG_CODING_AGENT_DIR="+f.agentDir, "PIG_PROFILE=metrics", "PIG_PROFILE_DIR="+dir, "GOMAXPROCS=1",
-		"PIG_TEST_FAUX=1", "PIG_TEST_FAUX_SCENARIO=parity-basic")
-	if output, err := command.CombinedOutput(); err != nil {
-		t.Fatalf("pig %v: %v\n%s", args, err, output)
+	command.Env = append(append(measuredEnvironment(os.Environ()), f.env...), "TMPDIR="+f.tmp, "PIG_HOME="+f.home, "PIG_CODING_AGENT_DIR="+f.agentDir, "PIG_PROFILE=metrics", "PIG_PROFILE_DIR="+dir, "GOMAXPROCS=1")
+	if !f.production {
+		command.Env = append(command.Env, "PIG_TEST_FAUX=1", "PIG_TEST_FAUX_SCENARIO=parity-basic")
+	}
+	var stdout, stderr strings.Builder
+	command.Stdout, command.Stderr = &stdout, &stderr
+	if err := command.Run(); err != nil {
+		t.Fatalf("pig %v: %v\n%s%s", args, err, stdout.String(), stderr.String())
 	}
 	files, _ := filepath.Glob(filepath.Join(dir, "pig-*-metrics.json"))
 	if len(files) != 1 {
@@ -293,7 +376,7 @@ func (f *startupFixture) measure(ctx context.Context, t *testing.T, cwd string, 
 	if err := json.Unmarshal(data, &stats); err != nil || stats.AllocBytes == 0 || stats.AllocObjects == 0 {
 		t.Fatalf("stats %q: %v", data, err)
 	}
-	return stats
+	return stats, stdout.String()
 }
 
 // warmPrompt is the smallest of three first-prompt measurements from cwd, after a run has staged the embedded docs and SDKs.

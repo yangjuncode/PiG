@@ -1,3 +1,5 @@
+//go:build !pig_strip_changelog && !pig_strip_mermaid
+
 package codingagent
 
 import (
@@ -52,7 +54,7 @@ type settingsOracleConfig struct {
 	AvailableThemes            []string              `json:"availableThemes"`
 	HideThinkingBlock          bool                  `json:"hideThinkingBlock"`
 	MermaidRenderingMode       string                `json:"mermaidRenderingMode"`
-	ShowCacheMissNotices       bool                  `json:"showCacheMissNotices"`
+	Notices                    NoticeSettings        `json:"notices"`
 	CollapseChangelog          bool                  `json:"collapseChangelog"`
 	EnableInstallTelemetry     bool                  `json:"enableInstallTelemetry"`
 	DoubleEscapeAction         string                `json:"doubleEscapeAction"`
@@ -104,7 +106,7 @@ func (c settingsOracleConfig) settingsConfig(t *testing.T) SettingsConfig {
 		CacheWarmingMode: CacheWarmingMode(c.CacheWarmingMode), ThinkingLevel: c.ThinkingLevel, AvailableThinkingLevels: c.AvailableThinkingLevels,
 		ModelThinkingLevels: c.ModelThinkingLevels, CurrentTheme: c.CurrentTheme, TerminalTheme: tui.TerminalTheme(c.TerminalTheme),
 		AvailableThemes: c.AvailableThemes, HideThinkingBlock: c.HideThinkingBlock, MermaidRenderingMode: MermaidRenderingMode(c.MermaidRenderingMode),
-		ShowCacheMissNotices: c.ShowCacheMissNotices, CollapseChangelog: c.CollapseChangelog, EnableInstallTelemetry: c.EnableInstallTelemetry,
+		Notices: c.Notices, CollapseChangelog: c.CollapseChangelog,
 		DoubleEscapeAction: c.DoubleEscapeAction, TreeFilterMode: c.TreeFilterMode, ShowHardwareCursor: c.ShowHardwareCursor,
 		EditorPaddingX: c.EditorPaddingX, OutputPad: OutputPad(c.OutputPad), AutocompleteMaxVisible: c.AutocompleteMaxVisible,
 		DefaultProjectTrust: c.DefaultProjectTrust, ClearOnShrink: c.ClearOnShrink, ShowTerminalProgress: c.ShowTerminalProgress,
@@ -153,9 +155,8 @@ func settingsOracleCallbacks(record func(name string, args ...any)) SettingsCall
 		OnThemePreview:                 func(v string) { record("onThemePreview", v) },
 		OnHideThinkingBlockChange:      func(v bool) { record("onHideThinkingBlockChange", v) },
 		OnMermaidRenderingModeChange:   func(v MermaidRenderingMode) { record("onMermaidRenderingModeChange", string(v)) },
-		OnShowCacheMissNoticesChange:   func(v bool) { record("onShowCacheMissNoticesChange", v) },
+		OnNoticeChange:                 func(k NoticeKey, v bool) { record("onNoticeChange", k, v) },
 		OnCollapseChangelogChange:      func(v bool) { record("onCollapseChangelogChange", v) },
-		OnEnableInstallTelemetryChange: func(v bool) { record("onEnableInstallTelemetryChange", v) },
 		OnDoubleEscapeActionChange:     func(v string) { record("onDoubleEscapeActionChange", v) },
 		OnTreeFilterModeChange:         func(v string) { record("onTreeFilterModeChange", v) },
 		OnShowHardwareCursorChange:     func(v bool) { record("onShowHardwareCursorChange", v) },
@@ -196,7 +197,7 @@ func settingsOracleBase() settingsOracleConfig {
 		ThinkingLevel: "medium", AvailableThinkingLevels: []string{"off", "minimal", "low", "medium", "high"},
 		ModelThinkingLevels: map[string]string{"alpha/alpha-1": "high"}, CurrentTheme: "dark", TerminalTheme: "dark",
 		AvailableThemes: []string{"dark", "light", "system"}, HideThinkingBlock: false, MermaidRenderingMode: "ascii",
-		ShowCacheMissNotices: true, CollapseChangelog: false, EnableInstallTelemetry: true, DoubleEscapeAction: "tree",
+		CollapseChangelog: false, DoubleEscapeAction: "tree",
 		TreeFilterMode: "default", ShowHardwareCursor: false, EditorPaddingX: 1, OutputPad: 1, AutocompleteMaxVisible: 5,
 		QuietStartup: json.RawMessage(`false`), DefaultProjectTrust: "ask", ClearOnShrink: false, ShowTerminalProgress: true,
 		TuiMode: "inline", FullscreenExitOutput: "keep", FullscreenScrollbar: "auto", FullscreenCopyOnSelect: true,
@@ -207,8 +208,11 @@ func settingsOracleBase() settingsOracleConfig {
 // settings-selector.ts against pinned Pi: the whole /settings screen (every row, its cycling values, submenus for theme, warnings
 // and per-model thinking, search typing, cancel) driven by seeded key sequences; every callback with its arguments and every frame
 // must agree. Pi has no "Mask secret input" row (D80), so the oracle driver inserts that one row into its own copy of the module, and
-// PiG has no "Session share destination" row (D64; TestSettingsSelectorOmitsShareDestination), so the copy drops Pi's.
+// PiG has no "Session share destination" row (D64; TestSettingsSelectorOmitsShareDestination), so the copy drops Pi's. The hardware
+// cursor row's description names PiG (D2, "Product name in messages"), one cell longer than Pi's: the copy states PiG's sentence, the
+// d2ProductNameTexts pair, so Pi lays out and wraps the sentence PiG ships.
 func TestSettingsSelectorMatchesPi(t *testing.T) {
+	restoreStartupTheme(t)
 	base := settingsOracleBase()
 	variants := []settingsOracleConfig{base}
 	{
@@ -225,8 +229,7 @@ func TestSettingsSelectorMatchesPi(t *testing.T) {
 		v.Warnings = json.RawMessage(`{}`)
 		variants = append(variants, v)
 	}
-	// Pi 1.1.0 has no select page keys; Pig pages the selection (D155, Pi PR #7680), covered by the select page key tests, so the oracle input leaves PageUp and PageDown out.
-	alphabet := []string{"\x1b[A", "\x1b[A", "\x1b[B", "\x1b[B", "\x1b[B", "\x1b[B", "\x1b[B", "\r", "\r", "\r", "\r", "\x1b", " ", "\x1b[C", "\x1b[D", "\x7f", "t", "h", "e", "m", "a", "l", "p", "d", "\n", "\x03", "\t"}
+	alphabet := []string{"\x1b[A", "\x1b[5~", "\x1b[6~", "\x1b[A", "\x1b[B", "\x1b[B", "\x1b[B", "\x1b[B", "\x1b[B", "\r", "\r", "\r", "\r", "\x1b", " ", "\x1b[C", "\x1b[D", "\x7f", "t", "h", "e", "m", "a", "l", "p", "d", "\n", "\x03", "\t"}
 	rng := rand.New(rand.NewSource(20261008))
 	var probes []settingsOracleProbe
 	for _, theme := range []string{"dark", "light"} {
@@ -294,7 +297,8 @@ func TestSettingsSelectorMatchesPi(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.CommandContext(t.Context(), "node", "testdata/settings_selector.mjs", pigversion.UpstreamPackageVersion)
+	piCursorDescription := "Use the terminal cursor instead of Pi's drawn cursor"
+	cmd := exec.CommandContext(t.Context(), "node", "testdata/settings_selector.mjs", pigversion.UpstreamPackageVersion, piCursorDescription, d2Text(piCursorDescription))
 	cmd.Stdin = bytes.NewReader(input)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
@@ -306,11 +310,10 @@ func TestSettingsSelectorMatchesPi(t *testing.T) {
 	if err := json.Unmarshal(output, &expected); err != nil {
 		t.Fatal(err)
 	}
-	previousTheme, previousCaps, previousKitty := tui.ActiveTheme(), tui.GetCapabilities(), tui.IsKittyProtocolActive()
+	restoreStartupTheme(t)
+	previousKitty := tui.IsKittyProtocolActive()
 	tui.SetKittyProtocolActive(false)
 	t.Cleanup(func() {
-		tui.SetCapabilities(previousCaps)
-		tui.SetTheme(previousTheme.Name)
 		tui.SetKittyProtocolActive(previousKitty)
 	})
 	reached := map[string]int{}

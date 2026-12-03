@@ -47,13 +47,26 @@ type autocompleteBridgeProbe struct {
 	*captureUIBridge
 	mu        sync.Mutex
 	providers []*extension.AutocompleteProvider
+	// pending is the real bridge's per-connection fact: the installed editor's process was answered {} and no sync has reached it since.
+	pending bool
 }
 
 func (p *autocompleteBridgeProbe) SyncAutocomplete(_ context.Context, provider *extension.AutocompleteProvider) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.pending = false
 	p.providers = append(p.providers, provider)
 	return nil
+}
+
+func (p *autocompleteBridgeProbe) SyncPendingAutocomplete(ctx context.Context, provider *extension.AutocompleteProvider) error {
+	p.mu.Lock()
+	pending := p.pending
+	p.mu.Unlock()
+	if !pending {
+		return nil
+	}
+	return p.SyncAutocomplete(ctx, provider)
 }
 
 func autocompleteModeProbe(t *testing.T) *InteractiveMode {
@@ -244,5 +257,117 @@ func TestAutocompleteCompletionHoldsInputUntilOwnerApply(t *testing.T) {
 	}
 	if m.editor.Text() != "completedx" {
 		t.Fatalf("ordered text=%q", m.editor.Text())
+	}
+}
+
+// Ports Pi CombinedAutocompleteProvider.shouldTriggerFileCompletion's line.slice(0, col): a negative column counts back from the end of the line in UTF-16 units. The expected values were produced by running that JS (node 24) on each row.
+func TestShouldTriggerFileCompletionSlicesTheLineLikeJavaScript(t *testing.T) {
+	provider := (&InteractiveMode{}).baseAutocompleteProvider(nil)
+	for _, row := range []struct {
+		line string
+		col  int
+		want bool
+	}{
+		{"/ab", -9, true},
+		{"/ab", -5, true},
+		{"/ab", -3, true},
+		{"/ab", -2, false},
+		{"/ab", -1, false},
+		{"/ab", 0, true},
+		{"/ab", 1, false},
+		{"/ab", 2, false},
+		{"/ab", 3, false},
+		{"/ab", 4, false},
+		{"/ab", 5, false},
+		{"/ab", 9, false},
+		{"/ab cd", -9, true},
+		{"/ab cd", -5, false},
+		{"/ab cd", -3, false},
+		{"/ab cd", -2, false},
+		{"/ab cd", -1, true},
+		{"/ab cd", 0, true},
+		{"/ab cd", 1, false},
+		{"/ab cd", 2, false},
+		{"/ab cd", 3, false},
+		{"/ab cd", 4, false},
+		{"/ab cd", 5, true},
+		{"/ab cd", 9, true},
+		{"  /x", -9, true},
+		{"  /x", -5, true},
+		{"  /x", -3, true},
+		{"  /x", -2, true},
+		{"  /x", -1, false},
+		{"  /x", 0, true},
+		{"  /x", 1, true},
+		{"  /x", 2, true},
+		{"  /x", 3, false},
+		{"  /x", 4, false},
+		{"  /x", 5, false},
+		{"  /x", 9, false},
+		{"foo", -9, true},
+		{"foo", -5, true},
+		{"foo", -3, true},
+		{"foo", -2, true},
+		{"foo", -1, true},
+		{"foo", 0, true},
+		{"foo", 1, true},
+		{"foo", 2, true},
+		{"foo", 3, true},
+		{"foo", 4, true},
+		{"foo", 5, true},
+		{"foo", 9, true},
+		{"😀/a b", -9, true},
+		{"😀/a b", -5, true},
+		{"😀/a b", -3, true},
+		{"😀/a b", -2, true},
+		{"😀/a b", -1, true},
+		{"😀/a b", 0, true},
+		{"😀/a b", 1, true},
+		{"😀/a b", 2, true},
+		{"😀/a b", 3, true},
+		{"😀/a b", 4, true},
+		{"😀/a b", 5, true},
+		{"😀/a b", 9, true},
+		{"/😀 x", -9, true},
+		{"/😀 x", -5, true},
+		{"/😀 x", -3, false},
+		{"/😀 x", -2, false},
+		{"/😀 x", -1, false},
+		{"/😀 x", 0, true},
+		{"/😀 x", 1, false},
+		{"/😀 x", 2, false},
+		{"/😀 x", 3, false},
+		{"/😀 x", 4, false},
+		{"/😀 x", 5, true},
+		{"/😀 x", 9, true},
+		{"a /b", -9, true},
+		{"a /b", -5, true},
+		{"a /b", -3, true},
+		{"a /b", -2, true},
+		{"a /b", -1, true},
+		{"a /b", 0, true},
+		{"a /b", 1, true},
+		{"a /b", 2, true},
+		{"a /b", 3, true},
+		{"a /b", 4, true},
+		{"a /b", 5, true},
+		{"a /b", 9, true},
+		{"", -9, true},
+		{"", -5, true},
+		{"", -3, true},
+		{"", -2, true},
+		{"", -1, true},
+		{"", 0, true},
+		{"", 1, true},
+		{"", 2, true},
+		{"", 3, true},
+		{"", 4, true},
+		{"", 5, true},
+		{"", 9, true},
+	} {
+		got, err := provider.ShouldTriggerFileCompletion(t.Context(), []string{row.line}, 0, row.col)
+		if err != nil || got != row.want {
+			t.Errorf("line %q col %d = %v, %v; want %v", row.line, row.col, got, err, row.want)
+		}
 	}
 }

@@ -594,7 +594,8 @@ func (g *GraphSessionManager) Call(_ context.Context, method string, raw json.Ra
 				return nil, err
 			}
 		}
-		return session.BranchWithSummary(parent, summary, details, fromHook, usage)
+		// upstream: session-manager.ts:1611-1630 (branchWithSummary stores fromHook as given: a call without the argument writes no member).
+		return session.BranchWithSummaryEntry(parent, BranchSummaryEntry{Summary: summary, Details: details, Usage: usage, FromHook: fromHook, FromHookAbsent: !args.Has(3)})
 	case "createBranchedSession":
 		leafID, err := args.String(0)
 		if err != nil {
@@ -658,4 +659,9 @@ func graphListProgress(ctx context.Context, scope subprocess.SessionGraphScope, 
 			_, _ = scope.Callback(ctx, *id, encoded)
 		}
 	}, nil
+}
+
+// NewGraphSessionManagerOf is the SessionManager object of a session log that already exists: AgentSession.sessionManager as an extension holds it.
+func NewGraphSessionManagerOf(session *Session) *GraphSessionManager {
+	return &GraphSessionManager{session}
 }

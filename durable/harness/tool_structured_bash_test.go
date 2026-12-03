@@ -26,14 +26,14 @@ func structuredJSON(t *testing.T, value any) string {
 	return string(encoded)
 }
 
-// harness-structured-output.test.ts:370 it("gives callers of bash its retained output and exit code, also for a nonzero exit")
+// harness-structured-output.test.ts:364 it("gives callers of bash its retained output and exit code, also for a nonzero exit")
 func TestCallersOfBashGetItsRetainedOutputAndExitCodeAlsoForANonzeroExit(t *testing.T) {
 	setup := newCodingSetup()
 	if err := setup.registry.Install(&durable.Extension{Name: "bash", Tools: []*durable.ToolRegistration{tools.CreateBashTool(nil)}}); err != nil {
 		t.Fatal(err)
 	}
 	var received []durable.NestedToolExecutionResult
-	probe := &durable.ToolRegistration{ToolSchema: ai.ToolSchema{Name: "probe", Description: "probe", Parameters: map[string]any{"type": "object", "properties": map[string]any{}}}, Execute: func(ctx context.Context, _ any, api durable.ToolExecutionApi) (durable.ToolExecutionResult, error) {
+	probe := &durable.ToolRegistration{Name: "probe", Description: "probe", Parameters: map[string]any{"type": "object", "properties": map[string]any{}}, Execute: func(ctx context.Context, _ any, api durable.ToolExecutionApi) (durable.ToolExecutionResult, error) {
 		for _, command := range []string{"printf ok", "printf bad; exit 4"} {
 			result, err := api.ExecuteTool(ctx, "bash", map[string]any{"command": command})
 			if err != nil {

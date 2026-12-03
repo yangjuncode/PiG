@@ -83,7 +83,7 @@ func (m *Models) GetModels(provider ...string) []*Model {
 		if provider == nil || provider.GetModels == nil {
 			continue
 		}
-		models, err := provider.GetModels()
+		models, err := provider.cachedChatModels()
 		if err == nil {
 			out = append(out, OfferedModels(models)...)
 		}
@@ -92,8 +92,16 @@ func (m *Models) GetModels(provider ...string) []*Model {
 }
 
 func (m *Models) GetModel(provider, id string) *Model {
-	for _, model := range m.GetModels(provider) {
-		if model.ID == id {
+	entry := m.GetProvider(provider)
+	if entry == nil || entry.GetModels == nil {
+		return nil
+	}
+	models, err := entry.cachedChatModels()
+	if err != nil {
+		return nil
+	}
+	for _, model := range models {
+		if model != nil && model.ID == id && modelOffered(model) {
 			return model
 		}
 	}
@@ -107,6 +115,12 @@ func HasApi(model AnyModel, api API) bool {
 }
 
 func (m *Models) GetAuth(ctx context.Context, providerID string, overrides ...AuthResolutionOverrides) (*AuthResult, error) {
+	return m.getAuth(ctx, m.goOwned, providerID, overrides...)
+}
+
+// getAuth resolves auth on spawn, which runs the provider's auth callbacks: the collection's owned work for a query, its operations for a stream's request
+// setup, whose callbacks end with the stream's context. The stored-credential refresh and its write are owned work either way.
+func (m *Models) getAuth(ctx context.Context, spawn func(func()) bool, providerID string, overrides ...AuthResolutionOverrides) (*AuthResult, error) {
 	provider := m.GetProvider(providerID)
 	if provider == nil {
 		return nil, nil
@@ -115,12 +129,16 @@ func (m *Models) GetAuth(ctx context.Context, providerID string, overrides ...Au
 	if len(overrides) > 0 {
 		opts = overrides[0]
 	}
-	return awaitModelsOperation(ctx, &m.operations, func() (*AuthResult, error) {
-		return ResolveProviderAuth(ctx, provider.ID, provider.Auth, m.credentials, m.authContext, opts)
+	return awaitModelsOperation(ctx, spawn, func() (*AuthResult, error) {
+		return resolveProviderAuth(ctx, provider.ID, provider.Auth, m.credentials, m.authContext, opts, m.goOwned)
 	})
 }
 
 func (m *Models) GetModelAuth(ctx context.Context, anyModel AnyModel, overrides ...AuthResolutionOverrides) (*AuthResult, error) {
+	return m.getModelAuth(ctx, m.goOwned, anyModel, overrides...)
+}
+
+func (m *Models) getModelAuth(ctx context.Context, spawn func(func()) bool, anyModel AnyModel, overrides ...AuthResolutionOverrides) (*AuthResult, error) {
 	model, isChat := anyModel.(*Model)
 	if m.modelAuth != nil && isChat {
 		var opts AuthResolutionOverrides
@@ -129,7 +147,7 @@ func (m *Models) GetModelAuth(ctx context.Context, anyModel AnyModel, overrides 
 		}
 		return m.modelAuth(ctx, model, opts)
 	}
-	result, err := m.GetAuth(ctx, anyModel.ProviderID(), overrides...)
+	result, err := m.getAuth(ctx, spawn, anyModel.ProviderID(), overrides...)
 	modelHeaders := anyModelHeaders(anyModel)
 	if err != nil || result == nil || modelHeaders == nil {
 		return result, err
@@ -144,7 +162,7 @@ func (m *Models) GetModelAuth(ctx context.Context, anyModel AnyModel, overrides 
 }
 
 func (m *Models) CheckAuth(ctx context.Context, providerID string) (*AuthCheck, error) {
-	return awaitModelsOperation(ctx, &m.operations, func() (*AuthCheck, error) {
+	return awaitModelsOperation(ctx, m.goOwned, func() (*AuthCheck, error) {
 		if ctx.Err() != nil {
 			return nil, context.Cause(ctx)
 		}
@@ -180,7 +198,7 @@ func (m *Models) authenticatedProviders(ctx context.Context, providerID []string
 	checks := make([]checked, len(providers))
 	completed := make(chan checked, len(providers))
 	for i, provider := range providers {
-		m.operations.Go(func() {
+		if !m.goOwned(func() {
 			credential, err := readProviderCredential(ctx, m.credentials, provider.ID)
 			if err != nil {
 				completed <- checked{index: i, err: err}
@@ -188,7 +206,9 @@ func (m *Models) authenticatedProviders(ctx context.Context, providerID []string
 			}
 			check, err := m.checkProviderAuth(ctx, provider, credential)
 			completed <- checked{i, credential, check, err}
-		})
+		}) {
+			completed <- checked{index: i, err: errModelsDraining}
+		}
 	}
 	for range providers {
 		check := <-completed
@@ -207,7 +227,7 @@ func (m *Models) authenticatedProviders(ctx context.Context, providerID []string
 }
 
 func (m *Models) GetAvailable(ctx context.Context, providerID ...string) ([]*Model, error) {
-	return awaitModelsOperation(ctx, &m.operations, func() ([]*Model, error) {
+	return awaitModelsOperation(ctx, m.goOwned, func() ([]*Model, error) {
 		authenticated, err := m.authenticatedProviders(ctx, providerID)
 		if err != nil {
 			return nil, err
@@ -239,7 +259,7 @@ func (m *Models) GetAvailableOfType(ctx context.Context, modelType ModelType, pr
 // GetAllAvailable returns models of every type whose providers have complete auth configuration.
 // Without FilterAllModels, FilterModels applies to chat models and every other model is kept.
 func (m *Models) GetAllAvailable(ctx context.Context, providerID ...string) ([]AnyModel, error) {
-	return awaitModelsOperation(ctx, &m.operations, func() ([]AnyModel, error) {
+	return awaitModelsOperation(ctx, m.goOwned, func() ([]AnyModel, error) {
 		authenticated, err := m.authenticatedProviders(ctx, providerID)
 		if err != nil {
 			return nil, err
@@ -302,7 +322,7 @@ func (m *Models) checkProviderAuth(ctx context.Context, provider *ModelsProvider
 		}
 		return check, nil
 	}
-	resolution, err := ResolveProviderAuth(ctx, provider.ID, provider.Auth, m.credentials, m.authContext, AuthResolutionOverrides{})
+	resolution, err := resolveProviderAuth(ctx, provider.ID, provider.Auth, m.credentials, m.authContext, AuthResolutionOverrides{}, m.goOwned)
 	if err != nil || resolution == nil {
 		return nil, err
 	}
@@ -343,14 +363,14 @@ func (m *Models) LoginProvider(ctx context.Context, provider *ModelsProvider, au
 	if login == nil {
 		return Credential{}, NewModelsError(ModelsErrorAuth, fmt.Sprintf("%s does not support %s login", provider.Name, authType), nil)
 	}
-	credential, err := awaitModelsOperation(ctx, &m.operations, func() (Credential, error) { return login(ctx, interaction, loginOptions) })
+	credential, err := awaitModelsOperation(ctx, m.goOperation, func() (Credential, error) { return login(ctx, interaction, loginOptions) })
 	if err != nil {
 		return Credential{}, err
 	}
 	if authType == CredentialOAuth && provider.Auth.OAuth.store != nil {
 		// pig additive (D40): an extension OAuth provider with its own credential store saves there, never in the core store, as /login and pig login do.
 		store := provider.Auth.OAuth.store
-		if _, err := awaitModelsOperation(ctx, &m.operations, func() (string, error) { return store.StoreOAuthCredentials(credential.OAuthCredentials()) }); err != nil {
+		if _, err := awaitModelsOperation(ctx, m.goOperation, func() (string, error) { return store.StoreOAuthCredentials(credential.OAuthCredentials()) }); err != nil {
 			if ctx.Err() != nil {
 				return Credential{}, context.Cause(ctx)
 			}

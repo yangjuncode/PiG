@@ -15,6 +15,8 @@ import (
 	"strings"
 
 	"golang.org/x/mod/modfile"
+
+	"github.com/MichaelKinsy/PiG/internal/sortx"
 )
 
 const fusedProcessHazardDiagnostic = "PIGLET_FUSED_PROCESS_HAZARD"
@@ -31,7 +33,7 @@ type fusedHazard struct {
 }
 
 func (h fusedHazard) message() string {
-	return fmt.Sprintf("%s: fused extension %q: %s uses %s; fused extensions share the Pig process; return errors and use extension host/UI APIs instead", fusedProcessHazardDiagnostic, h.extension, h.position, h.symbol)
+	return fmt.Sprintf("%s: fused extension %q: %s uses %s; fused extensions share the PiG process; return errors and use extension host/UI APIs instead", fusedProcessHazardDiagnostic, h.extension, h.position, h.symbol)
 }
 
 func vetFusedPackages(ctx context.Context, fused []fusedEntry) error {
@@ -49,7 +51,7 @@ func vetFusedPackages(ctx context.Context, fused []fusedEntry) error {
 	if len(hazards) == 0 {
 		return nil
 	}
-	slices.SortFunc(hazards, func(a, b fusedHazard) int {
+	sortx.Func(hazards, func(a, b fusedHazard) int {
 		return strings.Compare(a.extension+"\x00"+a.position.String()+"\x00"+a.symbol, b.extension+"\x00"+b.position.String()+"\x00"+b.symbol)
 	})
 	messages := make([]string, len(hazards))
@@ -113,7 +115,7 @@ func fusedModules(entry fusedEntry) ([]fusedModule, error) {
 			return nil, fmt.Errorf("module path and root are required")
 		}
 	}
-	slices.SortFunc(modules, func(a, b fusedModule) int {
+	sortx.Func(modules, func(a, b fusedModule) int {
 		return len(b.path) - len(a.path)
 	})
 	return modules, nil

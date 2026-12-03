@@ -22,6 +22,8 @@ import (
 
 	"github.com/MichaelKinsy/PiG/ai"
 	"github.com/MichaelKinsy/PiG/coding/extension"
+	"github.com/MichaelKinsy/PiG/internal/allocsize"
+	"github.com/MichaelKinsy/PiG/internal/atomicfile"
 	"github.com/MichaelKinsy/PiG/internal/changeobservers"
 	"github.com/MichaelKinsy/PiG/internal/codingagent/tools"
 	"github.com/MichaelKinsy/PiG/internal/configroot"
@@ -298,12 +300,175 @@ func (w *WarningSettings) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// NoticeKey identifies one transcript notice toggle under settings.notices.
+type NoticeKey string
+
+const (
+	NoticeCacheMisses     NoticeKey = "cacheMisses"
+	NoticeCacheWarming    NoticeKey = "cacheWarming"
+	NoticeCompactionCosts NoticeKey = "compactionCosts"
+	NoticeReasoningDrops  NoticeKey = "reasoningDrops"
+)
+
+// NoticeSettings mirrors upstream NoticeSettings (packages/coding-agent/src/core/settings-schema.ts).
+type NoticeSettings struct {
+	CacheMisses        bool                       `json:"cacheMisses,omitempty"`
+	cacheMissesSet     bool                       `json:"-"`
+	CacheWarming       bool                       `json:"cacheWarming,omitempty"`
+	cacheWarmingSet    bool                       `json:"-"`
+	CompactionCosts    bool                       `json:"compactionCosts,omitempty"`
+	compactionCostsSet bool                       `json:"-"`
+	ReasoningDrops     bool                       `json:"reasoningDrops,omitempty"`
+	reasoningDropsSet  bool                       `json:"-"`
+	extra              map[string]bool            `json:"-"`
+	raw                map[string]json.RawMessage `json:"-"`
+	keyOrder           []string                   `json:"-"`
+}
+
+func (n NoticeSettings) MarshalJSON() ([]byte, error) {
+	encoded := orderedjson.New()
+	setKey := func(k string) {
+		switch NoticeKey(k) {
+		case NoticeCacheMisses:
+			if n.cacheMissesSet || n.CacheMisses {
+				encoded.Set(k, json.RawMessage(strconv.FormatBool(n.CacheMisses)))
+				return
+			}
+		case NoticeCacheWarming:
+			if n.cacheWarmingSet || n.CacheWarming {
+				encoded.Set(k, json.RawMessage(strconv.FormatBool(n.CacheWarming)))
+				return
+			}
+		case NoticeCompactionCosts:
+			if n.compactionCostsSet || n.CompactionCosts {
+				encoded.Set(k, json.RawMessage(strconv.FormatBool(n.CompactionCosts)))
+				return
+			}
+		case NoticeReasoningDrops:
+			if n.reasoningDropsSet || n.ReasoningDrops {
+				encoded.Set(k, json.RawMessage(strconv.FormatBool(n.ReasoningDrops)))
+				return
+			}
+		default:
+			if v, ok := n.extra[k]; ok {
+				encoded.Set(k, json.RawMessage(strconv.FormatBool(v)))
+				return
+			}
+		}
+		if raw, ok := n.raw[k]; ok {
+			encoded.Set(k, raw)
+		}
+	}
+	seen := make(map[string]bool, len(n.keyOrder))
+	for _, k := range n.keyOrder {
+		if seen[k] {
+			continue
+		}
+		seen[k] = true
+		setKey(k)
+	}
+	for _, k := range []string{"cacheMisses", "cacheWarming", "compactionCosts", "reasoningDrops"} {
+		if !seen[k] {
+			seen[k] = true
+			setKey(k)
+		}
+	}
+	if len(n.extra) > 0 || len(n.raw) > 0 {
+		var rest []string
+		for k := range n.extra {
+			if !seen[k] {
+				seen[k] = true
+				rest = append(rest, k)
+			}
+		}
+		for k := range n.raw {
+			if !seen[k] {
+				seen[k] = true
+				rest = append(rest, k)
+			}
+		}
+		slices.Sort(rest)
+		for _, k := range rest {
+			setKey(k)
+		}
+	}
+	//perf:ok cold settings persistence path; NoticeSettings has at most 4 typed keys plus raw extras
+	return json.Marshal(encoded)
+}
+
+func (n *NoticeSettings) UnmarshalJSON(data []byte) error {
+	var obj orderedjson.Object
+	if err := json.Unmarshal(data, &obj); err != nil {
+		return err
+	}
+	*n = NoticeSettings{}
+	for _, k := range obj.Keys() {
+		v, _ := obj.Get(k)
+		n.keyOrder = append(n.keyOrder, k)
+		trimmed := bytes.TrimSpace(v)
+		// Match JS: only JSON booleans toggle the typed notice flag; null and non-boolean values
+		// are preserved verbatim on round-trip without setting the typed boolean flag.
+		if bytes.Equal(trimmed, []byte("true")) || bytes.Equal(trimmed, []byte("false")) {
+			b := bytes.Equal(trimmed, []byte("true"))
+			switch NoticeKey(k) {
+			case NoticeCacheMisses:
+				n.CacheMisses = b
+				n.cacheMissesSet = true
+			case NoticeCacheWarming:
+				n.CacheWarming = b
+				n.cacheWarmingSet = true
+			case NoticeCompactionCosts:
+				n.CompactionCosts = b
+				n.compactionCostsSet = true
+			case NoticeReasoningDrops:
+				n.ReasoningDrops = b
+				n.reasoningDropsSet = true
+			default:
+				if n.extra == nil {
+					n.extra = map[string]bool{}
+				}
+				n.extra[k] = b
+			}
+			continue
+		}
+		if n.raw == nil {
+			n.raw = map[string]json.RawMessage{}
+		}
+		n.raw[k] = append(json.RawMessage(nil), v...)
+	}
+	return nil
+}
+
+func cloneNoticeSettings(n *NoticeSettings) *NoticeSettings {
+	if n == nil {
+		return nil
+	}
+	c := *n
+	if len(n.extra) > 0 {
+		c.extra = maps.Clone(n.extra)
+	}
+	if len(n.raw) > 0 {
+		c.raw = make(map[string]json.RawMessage, len(n.raw))
+		for k, v := range n.raw {
+			c.raw[k] = append(json.RawMessage(nil), v...)
+		}
+	}
+	if len(n.keyOrder) > 0 {
+		c.keyOrder = slices.Clone(n.keyOrder)
+	}
+	return &c
+}
+
 // terminalSettingsWire mirrors upstream terminal nested settings.
 type terminalSettingsWire struct {
 	ShowImages           *bool `json:"showImages,omitempty"`
 	ImageWidthCells      *int  `json:"imageWidthCells,omitempty"`
 	ClearOnShrink        *bool `json:"clearOnShrink,omitempty"`
 	ShowTerminalProgress *bool `json:"showTerminalProgress,omitempty"`
+	// ScreenWriter is PiG's own key; see Settings.TerminalScreenWriter.
+	ScreenWriter string `json:"screenWriter,omitempty"`
+	// FramePacing is PiG's own key; see Settings.TerminalFramePacing.
+	FramePacing string `json:"framePacing,omitempty"`
 	// Hyperlinks, Images, and TrueColor keep the authored JSON value; see
 	// Settings.GetTerminalCapabilityOverrides.
 	Hyperlinks json.RawMessage `json:"hyperlinks,omitempty"`
@@ -319,18 +484,19 @@ type imageSettingsWire struct {
 
 // settingsWire mirrors upstream settings JSON.
 type settingsWire struct {
-	LastChangelogVersion    string                  `json:"lastChangelogVersion,omitempty"`
-	DefaultProvider         *string                 `json:"defaultProvider,omitempty"`
-	DefaultModel            *string                 `json:"defaultModel,omitempty"`
-	DefaultThinkingLevel    string                  `json:"defaultThinkingLevel,omitempty"`
-	Transport               string                  `json:"transport,omitempty"`
-	SessionShareDestination SessionShareDestination `json:"sessionShareDestination,omitempty"`
-	SteeringMode            string                  `json:"steeringMode,omitempty"`
-	FollowUpMode            string                  `json:"followUpMode,omitempty"`
-	TuiMode                 string                  `json:"tuiMode,omitempty"`
-	FullscreenExitOutput    FullscreenExitOutput    `json:"fullscreenExitOutput,omitempty"`
-	FullscreenScrollbar     string                  `json:"fullscreenScrollbar,omitempty"`
-	FullscreenCopyOnSelect  *bool                   `json:"fullscreenCopyOnSelect,omitempty"`
+	LastChangelogVersion       string                  `json:"lastChangelogVersion,omitempty"`
+	ExtensionChangelogVersions map[string]string       `json:"extensionChangelogVersions,omitzero"`
+	DefaultProvider            *string                 `json:"defaultProvider,omitempty"`
+	DefaultModel               *string                 `json:"defaultModel,omitempty"`
+	DefaultThinkingLevel       string                  `json:"defaultThinkingLevel,omitempty"`
+	Transport                  string                  `json:"transport,omitempty"`
+	SessionShareDestination    SessionShareDestination `json:"sessionShareDestination,omitempty"`
+	SteeringMode               string                  `json:"steeringMode,omitempty"`
+	FollowUpMode               string                  `json:"followUpMode,omitempty"`
+	TuiMode                    string                  `json:"tuiMode,omitempty"`
+	FullscreenExitOutput       FullscreenExitOutput    `json:"fullscreenExitOutput,omitempty"`
+	FullscreenScrollbar        string                  `json:"fullscreenScrollbar,omitempty"`
+	FullscreenCopyOnSelect     *bool                   `json:"fullscreenCopyOnSelect,omitempty"`
 	// FullscreenWheelScrollLines keeps the authored JSON value, including null.
 	FullscreenWheelScrollLines  json.RawMessage         `json:"fullscreenWheelScrollLines,omitempty"`
 	DeviceID                    string                  `json:"deviceId,omitempty"`
@@ -348,9 +514,8 @@ type settingsWire struct {
 	QuietStartup           json.RawMessage          `json:"quietStartup,omitempty"`
 	ShellCommandPrefix     *string                  `json:"shellCommandPrefix,omitempty"`
 	NpmCommand             []string                 `json:"npmCommand,omitzero"`
+	SelfUpdateCommand      []string                 `json:"selfUpdateCommand,omitzero"`
 	CollapseChangelog      *bool                    `json:"collapseChangelog,omitempty"`
-	ShowCacheMissNotices   *bool                    `json:"showCacheMissNotices,omitempty"`
-	EnableInstallTelemetry *bool                    `json:"enableInstallTelemetry,omitempty"`
 	EnableAnalytics        *bool                    `json:"enableAnalytics,omitempty"`
 	TrackingID             string                   `json:"trackingId,omitempty"`
 	Packages               []PackageSource          `json:"packages,omitzero"`
@@ -375,6 +540,7 @@ type settingsWire struct {
 	ShowHardwareCursor     *bool                    `json:"showHardwareCursor,omitempty"`
 	Markdown               *MarkdownSettings        `json:"markdown,omitempty"`
 	Warnings               *WarningSettings         `json:"warnings,omitempty"`
+	Notices                *NoticeSettings          `json:"notices,omitempty"`
 	SessionDir             string                   `json:"sessionDir,omitempty"`
 	// HTTPIdleTimeoutMs keeps the raw JSON value: upstream accepts numbers,
 	// numeric strings and "disabled".
@@ -417,8 +583,8 @@ type CacheWarmingMode string
 // CacheWarmingModes lists the modes in Pi's order (CACHE_WARMING_MODES).
 var CacheWarmingModes = []CacheWarmingMode{"off", "streaming", "idle"}
 
-// defaultCacheWarmingMode is Pi's default: warm only while the agent runs.
-const defaultCacheWarmingMode CacheWarmingMode = "streaming"
+// defaultCacheWarmingMode is Pi's default (settings-defaults.ts cacheWarming): warm during runs and, for up to 30 minutes, between them.
+const defaultCacheWarmingMode CacheWarmingMode = "idle"
 
 func parseHTTPIdleTimeoutMs(value any) (int, bool) {
 	switch v := value.(type) {
@@ -566,6 +732,9 @@ type Settings struct {
 	// "what's new" display to only new entries since last run.
 	// Mirrors upstream settings.lastChangelogVersion (settings-manager.ts:66).
 	LastChangelogVersion string `json:"lastChangelogVersion,omitempty"`
+	// ExtensionChangelogVersions records the last changelog version seen per extension package, keyed by GetSourcePackageKey.
+	// Mirrors upstream settings.extensionChangelogVersions (settings-schema.ts).
+	ExtensionChangelogVersions map[string]string `json:"extensionChangelogVersions,omitzero"`
 
 	// Compaction mirrors upstream settings.compaction (settings-manager.ts:74).
 	// Nested to match upstream JSON schema:
@@ -644,11 +813,10 @@ type Settings struct {
 	CollapseChangelog    bool `json:"collapseChangelog,omitempty"`
 	collapseChangelogSet bool `json:"-"`
 
-	// ShowCacheMissNotices controls transcript notices for significant prompt
-	// cache misses. Default: false. Mirrors upstream settings.showCacheMissNotices
-	// (settings-manager.ts:96).
-	ShowCacheMissNotices    bool `json:"showCacheMissNotices,omitempty"`
-	showCacheMissNoticesSet bool `json:"-"`
+	// ShowCacheMissNotices is kept as a deprecated compatibility field for 0.8.x embedders.
+	//
+	// Deprecated: use Notices instead; scheduled for removal in 0.9.0.
+	ShowCacheMissNotices bool `json:"-"`
 
 	// EnableSkillCommands, when false, hides skill commands from the
 	// /skill:name autocomplete popup. Default: true.
@@ -656,13 +824,6 @@ type Settings struct {
 	// Note: this is a *bool so false can explicitly disable (vs absent=true default).
 	// Use GetEnableSkillCommands() instead of reading directly.
 	EnableSkillCommands *bool `json:"enableSkillCommands,omitempty"`
-
-	// EnableInstallTelemetry controls whether package-install telemetry may be sent
-	// by pig-specific install telemetry hooks when they are configured.
-	// Default: true.
-	// Mirrors upstream settings.enableInstallTelemetry (settings-manager.ts), but
-	// the transport itself is a separate implementation concern.
-	EnableInstallTelemetry *bool `json:"enableInstallTelemetry,omitempty"`
 
 	// EnableAnalytics is the opt-in analytics data sharing setting (default
 	// false). Mirrors upstream settings plumbing only: nothing sends data.
@@ -736,6 +897,14 @@ type Settings struct {
 	// Default: false.
 	ShowTerminalProgress *bool `json:"showTerminalProgress,omitempty"`
 
+	// TerminalScreenWriter is terminal.screenWriter, what a fullscreen terminal is sent: "writer" for only what changes its screen, "pi" for Pi's bytes; see GetTerminalScreenWriter. PIG_TUI_SCREEN_WRITER overrides it. It is read once, when interactive mode starts. Global setting only.
+	// pig divergence (D624): Pi has no such key; it writes every row a frame holds.
+	TerminalScreenWriter string `json:"screenWriter,omitempty"`
+
+	// TerminalFramePacing is terminal.framePacing, how soon a streaming reply's next frame may begin in fullscreen mode: "pi" for Pi's 16 ms, the default, "adaptive" for the last frame's cost times four between 10 and 16 ms; see GetTerminalFramePacing. PIG_FRAME_PACING overrides it. It is read once, when interactive mode starts. Global setting only.
+	// pig additive (D625): Pi has no such key; its frame interval is one constant, which is what the key unset selects.
+	TerminalFramePacing string `json:"framePacing,omitempty"`
+
 	// terminalHyperlinks, terminalImages, and terminalTrueColor hold the
 	// authored terminal.hyperlinks, terminal.images, and terminal.trueColor
 	// JSON values. Upstream types them boolean | "auto",
@@ -754,12 +923,21 @@ type Settings struct {
 	// Mirrors upstream settings.npmCommand (settings-manager.ts:830).
 	NpmCommand []string `json:"npmCommand,omitempty"`
 
+	// SelfUpdateCommand is the argv `pi update` runs to update the program itself, with {packageName}, {version}
+	// and {installSpec} placeholders. Only the global settings file is read for it, so a project cannot inject a
+	// command; PI_SELF_UPDATE_COMMAND takes precedence.
+	// Mirrors upstream settings.selfUpdateCommand (settings-schema.ts).
+	SelfUpdateCommand []string `json:"selfUpdateCommand,omitzero"`
+
 	// Markdown holds markdown rendering settings.
 	// Mirrors upstream settings.markdown (settings-manager.ts:965).
 	Markdown *MarkdownSettings `json:"markdown,omitempty"`
 
 	// Warnings holds persisted warning-dismissal preferences.
 	Warnings *WarningSettings `json:"warnings,omitempty"`
+
+	// Notices holds per-notice transcript visibility preferences.
+	Notices *NoticeSettings `json:"notices,omitempty"`
 }
 
 func cloneIntPtr(v *int) *int {
@@ -1004,6 +1182,7 @@ func cloneSettings(s Settings) Settings {
 		DefaultTools:                   slices.Clone(s.DefaultTools),
 		ModelThinkingLevels:            maps.Clone(s.ModelThinkingLevels),
 		LastChangelogVersion:           s.LastChangelogVersion,
+		ExtensionChangelogVersions:     maps.Clone(s.ExtensionChangelogVersions),
 		Compaction:                     cloneCompactionSettings(s.Compaction),
 		BranchSummary:                  cloneBranchSummary(s.BranchSummary),
 		DoubleEscapeAction:             s.DoubleEscapeAction,
@@ -1024,9 +1203,7 @@ func cloneSettings(s Settings) Settings {
 		CollapseChangelog:              s.CollapseChangelog,
 		collapseChangelogSet:           s.collapseChangelogSet,
 		ShowCacheMissNotices:           s.ShowCacheMissNotices,
-		showCacheMissNoticesSet:        s.showCacheMissNoticesSet,
 		EnableSkillCommands:            cloneBoolPtr(s.EnableSkillCommands),
-		EnableInstallTelemetry:         cloneBoolPtr(s.EnableInstallTelemetry),
 		EnableAnalytics:                cloneBoolPtr(s.EnableAnalytics),
 		TrackingID:                     s.TrackingID,
 		Retry:                          cloneRetrySettings(s.Retry),
@@ -1045,13 +1222,17 @@ func cloneSettings(s Settings) Settings {
 		AutocompleteMaxVisible:         cloneIntPtr(s.AutocompleteMaxVisible),
 		ClearOnShrink:                  cloneBoolPtr(s.ClearOnShrink),
 		ShowTerminalProgress:           cloneBoolPtr(s.ShowTerminalProgress),
+		TerminalScreenWriter:           s.TerminalScreenWriter,
+		TerminalFramePacing:            s.TerminalFramePacing,
 		terminalHyperlinks:             slices.Clone(s.terminalHyperlinks),
 		terminalImages:                 slices.Clone(s.terminalImages),
 		terminalTrueColor:              slices.Clone(s.terminalTrueColor),
 		ThinkingBudgets:                cloneThinkingBudgets(s.ThinkingBudgets),
 		NpmCommand:                     slices.Clone(s.NpmCommand),
+		SelfUpdateCommand:              slices.Clone(s.SelfUpdateCommand),
 		Markdown:                       cloneMarkdownSettings(s.Markdown),
 		Warnings:                       cloneWarningSettings(s.Warnings),
+		Notices:                        cloneNoticeSettings(s.Notices),
 	}
 }
 
@@ -1089,7 +1270,7 @@ func (s Settings) MarshalJSON() ([]byte, error) {
 		Retry:                       s.Retry,
 		ShellPath:                   optionalString(s.ShellPath, s.emptyStrings.shellPath),
 		NpmCommand:                  s.NpmCommand,
-		EnableInstallTelemetry:      s.EnableInstallTelemetry,
+		SelfUpdateCommand:           s.SelfUpdateCommand,
 		EnableAnalytics:             s.EnableAnalytics,
 		TrackingID:                  s.TrackingID,
 		Packages:                    s.Packages,
@@ -1101,6 +1282,7 @@ func (s Settings) MarshalJSON() ([]byte, error) {
 		EnabledModels:               s.EnabledModels,
 		DefaultTools:                s.DefaultTools,
 		ModelThinkingLevels:         s.ModelThinkingLevels,
+		ExtensionChangelogVersions:  s.ExtensionChangelogVersions,
 		DoubleEscapeAction:          s.DoubleEscapeAction,
 		TreeFilterMode:              s.TreeFilterMode,
 		DefaultProjectTrust:         s.DefaultProjectTrust,
@@ -1112,6 +1294,7 @@ func (s Settings) MarshalJSON() ([]byte, error) {
 		ShowHardwareCursor:          s.ShowHardwareCursor,
 		Markdown:                    s.Markdown,
 		Warnings:                    s.Warnings,
+		Notices:                     s.Notices,
 		SessionDir:                  s.SessionDir,
 		HTTPProxy:                   s.HTTPProxy,
 		WebSocketConnectTimeoutMs:   webSocketConnectTimeoutWire(s),
@@ -1130,10 +1313,6 @@ func (s Settings) MarshalJSON() ([]byte, error) {
 		v := s.CollapseChangelog
 		w.CollapseChangelog = &v
 	}
-	if s.showCacheMissNoticesSet {
-		v := s.ShowCacheMissNotices
-		w.ShowCacheMissNotices = &v
-	}
 	if s.BranchSummary != nil {
 		w.BranchSummary = &branchSummaryWire{}
 		if s.BranchSummary.reserveTokensSet || s.BranchSummary.ReserveTokens != 0 {
@@ -1145,12 +1324,14 @@ func (s Settings) MarshalJSON() ([]byte, error) {
 		}
 	}
 	if s.ShowImages != nil || s.ImageWidthCells > 0 || s.imageWidthCellsSet || s.ClearOnShrink != nil || s.ShowTerminalProgress != nil ||
-		s.terminalHyperlinks != nil || s.terminalImages != nil || s.terminalTrueColor != nil {
+		s.TerminalScreenWriter != "" || s.TerminalFramePacing != "" || s.terminalHyperlinks != nil || s.terminalImages != nil || s.terminalTrueColor != nil {
 		w.Terminal = &terminalSettingsWire{
 			ShowImages:           s.ShowImages,
 			ImageWidthCells:      imageWidthCellsWire(s),
 			ClearOnShrink:        s.ClearOnShrink,
 			ShowTerminalProgress: s.ShowTerminalProgress,
+			ScreenWriter:         s.TerminalScreenWriter,
+			FramePacing:          s.TerminalFramePacing,
 			Hyperlinks:           s.terminalHyperlinks,
 			Images:               s.terminalImages,
 			TrueColor:            s.terminalTrueColor,
@@ -1192,6 +1373,19 @@ func (s *Settings) UnmarshalJSON(data []byte) error {
 			delete(legacy, "websockets")
 		}
 	}
+	if shown, ok := legacy["showCacheMissNotices"].(bool); ok {
+		notices := map[string]any{
+			"cacheMisses":     shown,
+			"cacheWarming":    shown,
+			"compactionCosts": shown,
+			"reasoningDrops":  shown,
+		}
+		if existing, ok := legacy["notices"].(map[string]any); ok {
+			maps.Copy(notices, existing)
+		}
+		legacy["notices"] = notices
+	}
+	delete(legacy, "showCacheMissNotices")
 	if rawSkills, ok := legacy["skills"].(map[string]any); ok {
 		if _, exists := legacy["enableSkillCommands"]; !exists {
 			if enabled, ok := rawSkills["enableSkillCommands"]; ok {
@@ -1283,11 +1477,6 @@ func (s *Settings) UnmarshalJSON(data []byte) error {
 		s.CollapseChangelog = *w.CollapseChangelog
 		s.collapseChangelogSet = true
 	}
-	if w.ShowCacheMissNotices != nil {
-		s.ShowCacheMissNotices = *w.ShowCacheMissNotices
-		s.showCacheMissNoticesSet = true
-	}
-	s.EnableInstallTelemetry = w.EnableInstallTelemetry
 	s.EnableAnalytics = w.EnableAnalytics
 	s.TrackingID = w.TrackingID
 	s.Packages = w.Packages
@@ -1312,6 +1501,8 @@ func (s *Settings) UnmarshalJSON(data []byte) error {
 		}
 		s.ClearOnShrink = w.Terminal.ClearOnShrink
 		s.ShowTerminalProgress = w.Terminal.ShowTerminalProgress
+		s.TerminalScreenWriter = w.Terminal.ScreenWriter
+		s.TerminalFramePacing = w.Terminal.FramePacing
 		s.terminalHyperlinks = w.Terminal.Hyperlinks
 		s.terminalImages = w.Terminal.Images
 		s.terminalTrueColor = w.Terminal.TrueColor
@@ -1326,6 +1517,7 @@ func (s *Settings) UnmarshalJSON(data []byte) error {
 	s.EnabledModels = w.EnabledModels
 	s.DefaultTools = w.DefaultTools
 	s.ModelThinkingLevels = w.ModelThinkingLevels
+	s.ExtensionChangelogVersions = w.ExtensionChangelogVersions
 	s.DoubleEscapeAction = w.DoubleEscapeAction
 	s.TreeFilterMode = w.TreeFilterMode
 	s.DefaultProjectTrust = w.DefaultProjectTrust
@@ -1337,6 +1529,18 @@ func (s *Settings) UnmarshalJSON(data []byte) error {
 	s.ShowHardwareCursor = w.ShowHardwareCursor
 	s.Markdown = w.Markdown
 	s.Warnings = w.Warnings
+	s.Notices = w.Notices
+	if s.Notices != nil {
+		// The wire decode went through a map, which lost the notices object's key order.
+		if object, err := orderedjson.Parse(data); err == nil {
+			if raw, ok := object.Get("notices"); ok {
+				if noticesObj, err := orderedjson.Parse(raw); err == nil {
+					s.Notices.keyOrder = noticesObj.Keys()
+				}
+			}
+		}
+	}
+	s.ShowCacheMissNotices = s.GetNotices().CacheMisses
 	s.SessionDir = w.SessionDir
 	s.HTTPProxy = w.HTTPProxy
 	s.webSocketConnectTimeoutNull = false
@@ -1365,6 +1569,7 @@ func (s *Settings) UnmarshalJSON(data []byte) error {
 	}
 	s.CacheWarming = w.CacheWarming
 	s.NpmCommand = w.NpmCommand
+	s.SelfUpdateCommand = w.SelfUpdateCommand
 	return nil
 }
 
@@ -1657,6 +1862,55 @@ func decodeSettingJSON(raw json.RawMessage) any {
 	return value
 }
 
+// The values of terminal.screenWriter.
+const (
+	TerminalScreenWriterWriter = "writer"
+	TerminalScreenWriterPi     = "pi"
+)
+
+// TerminalScreenWriterDefault is what terminal.screenWriter means when the key is unset or holds neither value: the one place
+// that says what a fullscreen terminal is sent when nobody chose (D624). Nothing else in the tree names the default. The screen
+// writer is opt-in in 0.8.0: the default is Pi's bytes until the writer is shown on the owner's terminals.
+const TerminalScreenWriterDefault = TerminalScreenWriterPi
+
+// GetTerminalScreenWriter returns the terminal.screenWriter setting, TerminalScreenWriterWriter or TerminalScreenWriterPi. The key unset, and any other value, is TerminalScreenWriterDefault.
+// pig divergence (D624): see Settings.TerminalScreenWriter.
+func (s Settings) GetTerminalScreenWriter() string {
+	return terminalScreenWriterOr(s.TerminalScreenWriter, TerminalScreenWriterDefault)
+}
+
+// terminalScreenWriterOr is value when it is one of the two values of terminal.screenWriter, byDefault otherwise.
+func terminalScreenWriterOr(value, byDefault string) string {
+	if value == TerminalScreenWriterWriter || value == TerminalScreenWriterPi {
+		return value
+	}
+	return byDefault
+}
+
+// The values of terminal.framePacing.
+const (
+	TerminalFramePacingAdaptive = "adaptive"
+	TerminalFramePacingPi       = "pi"
+)
+
+// terminalFramePacingDefault is the frame pacing of a run that selects none: the terminal.framePacing key unset or holding any other value, and PIG_FRAME_PACING naming no policy. It is Pi's interval: the adaptive policy's median and 95th percentile gap between visible changes are shorter, but it uses 4 to 7 % more CPU time, most of it for the frames it draws more, and its 99th percentile while a 200 KB file is written is half a millisecond over Pi's (D625). This constant is the only place the default is decided.
+// pig additive (D625): the adaptive policy is opt-in.
+const terminalFramePacingDefault = TerminalFramePacingPi
+
+// terminalFramePacingOr returns value when it names a frame pacing, else byDefault.
+func terminalFramePacingOr(value, byDefault string) string {
+	if value == TerminalFramePacingAdaptive || value == TerminalFramePacingPi {
+		return value
+	}
+	return byDefault
+}
+
+// GetTerminalFramePacing returns the terminal.framePacing setting, TerminalFramePacingAdaptive or TerminalFramePacingPi. The key unset, and any other value, is the default, terminalFramePacingDefault.
+// pig additive (D625): see Settings.TerminalFramePacing.
+func (s Settings) GetTerminalFramePacing() string {
+	return terminalFramePacingOr(s.TerminalFramePacing, terminalFramePacingDefault)
+}
+
 // GetShowTerminalProgress returns whether OSC 9;4 terminal progress indicators are enabled.
 func (s Settings) GetShowTerminalProgress() bool {
 	if s.ShowTerminalProgress == nil {
@@ -1676,8 +1930,25 @@ func (s Settings) GetCodeBlockIndent() string {
 // GetHideThinkingBlock returns whether thinking blocks should be hidden.
 func (s Settings) GetHideThinkingBlock() bool { return s.HideThinkingBlock }
 
-// GetShowCacheMissNotices returns whether transcript cache-miss notices are shown.
-func (s Settings) GetShowCacheMissNotices() bool { return s.ShowCacheMissNotices }
+// GetNotices returns which transcript notices to show, with defaults (all false) filled in.
+func (s Settings) GetNotices() NoticeSettings {
+	out := NoticeSettings{}
+	if s.Notices != nil {
+		out = *s.Notices
+	}
+	if s.ShowCacheMissNotices && s.Notices == nil {
+		out.CacheMisses = true
+		out.CacheWarming = true
+		out.CompactionCosts = true
+		out.ReasoningDrops = true
+	}
+	return out
+}
+
+// GetShowCacheMissNotices reports whether prompt cache miss notices are enabled.
+//
+// Deprecated: use GetNotices().CacheMisses instead; scheduled for removal in 0.9.0.
+func (s Settings) GetShowCacheMissNotices() bool { return s.GetNotices().CacheMisses }
 
 // GetQuietStartup returns the quiet startup setting: true, "header" or false.
 func (s Settings) GetQuietStartup() QuietStartup { return s.QuietStartup }
@@ -1696,6 +1967,7 @@ type SettingsManager struct {
 	// mu guards the settings layers: a cache-warming refresh reads the mode
 	// from its own goroutine while /settings writes it.
 	mu             sync.RWMutex
+	baseDefaults   *Settings
 	global         Settings
 	project        Settings
 	merged         Settings
@@ -1705,7 +1977,11 @@ type SettingsManager struct {
 	globalLoadErr  error
 	projectLoadErr error
 	errors         []SettingsError
-	memory         *memorySettingsStorage
+	// writer performs the persisted writes of file and extension storage in the order the setters queued them (settings-manager.ts writeQueue).
+	writer settingsWriter
+	// unsavedGlobal and unsavedProject are the changes of a scope that no write has saved yet: Pi's modifiedFields and modifiedProjectFields, which a write clears only when it succeeds (settings-manager.ts:578-584). nil when there is none.
+	unsavedGlobal, unsavedProject *unsavedSettings
+	memory                        *memorySettingsStorage
 	// storage is the extension-owned backend of SettingsManager.fromStorage; nil for file and memory storage.
 	storage SettingsStorage
 	// generation counts the changes of merged (setMergedLocked); extensionEncoding is the extension encoding of one generation.
@@ -1732,9 +2008,37 @@ func (sm *SettingsManager) ObserveChange(observe func()) func() {
 	return sm.changeObservers.Add(observe)
 }
 
-// remergeLocked makes deepMergeSettings(global, project) the merged settings, as Pi's setters and reload do. The caller holds sm.mu for writing.
+// SetBaseDefaults sets lowest-precedence Piglet defaults merged beneath global and project settings.
+// Base defaults are never persisted when Save() writes settings.json.
+func (sm *SettingsManager) SetBaseDefaults(defaults *Settings) {
+	if sm == nil {
+		return
+	}
+	sm.mu.Lock()
+	if defaults == nil {
+		sm.baseDefaults = nil
+	} else {
+		cp := cloneSettings(*defaults)
+		if cp.QuietStartup != QuietStartupFalse {
+			cp.quietStartupSet = true
+		}
+		sm.baseDefaults = &cp
+	}
+	sm.remergeLocked()
+	sm.mu.Unlock()
+}
+
+// globalWithBaseDefaultsLocked returns sm.global layered over Piglet base defaults when configured.
+func (sm *SettingsManager) globalWithBaseDefaultsLocked() Settings {
+	if sm.baseDefaults == nil {
+		return sm.global
+	}
+	return mergeSettings(*sm.baseDefaults, sm.global)
+}
+
+// remergeLocked makes deepMergeSettings(baseDefaults, global, project) the merged settings, as Pi's setters and reload do. The caller holds sm.mu for writing.
 func (sm *SettingsManager) remergeLocked() {
-	sm.setMergedLocked(mergeSettings(sm.global, sm.project), mergeSettingsObjects(sm.globalObject, sm.projectObject))
+	sm.setMergedLocked(mergeSettings(sm.globalWithBaseDefaultsLocked(), sm.project), mergeSettingsObjects(sm.globalObject, sm.projectObject))
 }
 
 // SettingsStorage is Pi's SettingsStorage (settings-manager.ts:166): the backend of SettingsManager.fromStorage. WithLock runs fn on the current text of the scope's settings ("global" or "project", nil when there is none); fn returns the text to store, nil to leave it, or an error that WithLock returns.
@@ -1902,11 +2206,13 @@ func (sm *SettingsManager) CWD() string {
 	return sm.cwd
 }
 
-// Load reloads the backing settings layers and discards transient overrides. Previously recorded errors remain until DrainErrors.
+// Load reloads the backing settings layers and discards transient overrides, after the writes queued before the call (settings-manager.ts reload awaits writeQueue). Previously recorded errors remain until DrainErrors.
 func (sm *SettingsManager) Load() {
+	sm.writer.wait()
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
 	// upstream: packages/coding-agent/src/core/settings-manager.ts:reload
+	sm.unsavedGlobal, sm.unsavedProject = nil, nil
 	if sm.memory != nil {
 		sm.global = cloneSettings(sm.memory.global)
 		sm.globalObject = cloneSettingsObject(sm.memory.globalObject)
@@ -1933,7 +2239,11 @@ func (sm *SettingsManager) Load() {
 			sm.project = Settings{}
 			sm.projectObject = orderedjson.New()
 			sm.projectLoadErr = nil
-			sm.setMergedLocked(cloneSettings(sm.global), cloneSettingsObject(sm.globalObject))
+			base := sm.globalWithBaseDefaultsLocked()
+			if sm.baseDefaults == nil {
+				base = cloneSettings(base)
+			}
+			sm.setMergedLocked(base, cloneSettingsObject(sm.globalObject))
 			return
 		}
 		projectPath := filepath.Join(ProjectConfigDir(sm.cwd), "settings.json")
@@ -1950,7 +2260,7 @@ func (sm *SettingsManager) Load() {
 		}
 	}
 	// settings-manager.ts reload ends in this.settings = deepMergeSettings(this.globalSettings, this.projectSettings): the reviewed Load→mergeSettings edge.
-	sm.setMergedLocked(mergeSettings(sm.global, sm.project), mergeSettingsObjects(sm.globalObject, sm.projectObject))
+	sm.setMergedLocked(mergeSettings(sm.globalWithBaseDefaultsLocked(), sm.project), mergeSettingsObjects(sm.globalObject, sm.projectObject))
 }
 
 // Get returns the merged settings.
@@ -2029,6 +2339,7 @@ func (sm *SettingsManager) SetProjectTrusted(trusted bool) {
 		return
 	}
 	sm.projectTrusted = trusted
+	sm.unsavedProject = nil
 	sm.project = Settings{}
 	sm.projectObject = orderedjson.New()
 	sm.projectLoadErr = nil
@@ -2063,9 +2374,86 @@ func ThemeOverride(theme string) Settings {
 	return Settings{Theme: theme, themeEmpty: theme == ""}
 }
 
-// Flush waits for queued writes. pig writes settings synchronously, so this is a no-op.
-// Mirrors upstream SettingsManager.flush() API for parity.
-func (sm *SettingsManager) Flush() error { return nil }
+// Flush waits for the writes queued before the call (settings-manager.ts flush). A setter returns after its own write, so Flush waits only for the write of a setter that another goroutine is still in. A write that fails is recorded for DrainErrors, so Flush itself does not fail.
+func (sm *SettingsManager) Flush() error {
+	sm.writer.wait()
+	return nil
+}
+
+// unsavedSettings is the change of a settings scope that no write has saved yet.
+type unsavedSettings struct {
+	// before is the scope as it was before its oldest unsaved setter.
+	before Settings
+	// marked lists the top-level keys the unsaved setters before the latest one changed, in the order they first changed them: Pi's modifiedFields is a Set, which a write walks in insertion order (settings-manager.ts:278, :609).
+	marked []string
+	// latestBefore and latestOrder are the scope before the latest unsaved setter and the order that setter passed. Its keys are worked out only when a later setter carries it, which happens only after a write failed.
+	latestBefore Settings
+	latestOrder  []string
+	// replace is what the unsaved setters passed as replace.
+	replace []string
+}
+
+// settingsChange is what one write persists: the change of its scope from before to the setter's result, with the order and replace of saveScope.
+type settingsChange struct {
+	before         Settings
+	order, replace []string
+}
+
+// carryUnsaved returns the change the write of a setter persists and the scope's unsaved change after that setter. The setter changed the scope from before to after and passed order and replace. With an unsaved change the write starts from the scope before the oldest unsaved setter, so it also saves what an earlier, failed write of the scope did not, as Pi's does with the fields still marked modified, and it adds new keys to the file in the order the setters changed them. The caller holds sm.mu for writing.
+func carryUnsaved(unsaved *unsavedSettings, before, after Settings, order, replace []string) (settingsChange, *unsavedSettings) {
+	if unsaved == nil {
+		return settingsChange{before: before, order: order, replace: replace}, &unsavedSettings{before: before, latestBefore: before, latestOrder: order, replace: replace}
+	}
+	marked := appendMissing(unsaved.marked, setterKeys(unsaved.latestOrder, unsaved.latestBefore, before))
+	change := settingsChange{before: unsaved.before, order: appendMissing(marked, setterKeys(order, before, after)), replace: slices.Concat(unsaved.replace, replace)}
+	return change, &unsavedSettings{before: unsaved.before, marked: marked, latestBefore: before, latestOrder: order, replace: change.replace}
+}
+
+// setterKeys lists the top-level keys a setter changed, in the order it changed them: the order it passed, or the keys that differ between before and after, sorted as a write applies them.
+func setterKeys(order []string, before, after Settings) []string {
+	if order != nil {
+		return order
+	}
+	beforeMap, err := settingsJSONMap(before)
+	if err != nil {
+		return nil
+	}
+	afterMap, err := settingsJSONMap(after)
+	if err != nil {
+		return nil
+	}
+	var keys []string
+	for key, value := range afterMap {
+		if old, ok := beforeMap[key]; !ok || !bytes.Equal(old, value) {
+			keys = append(keys, key)
+		}
+	}
+	for key := range beforeMap {
+		if _, ok := afterMap[key]; !ok {
+			keys = append(keys, key)
+		}
+	}
+	slices.Sort(keys)
+	return keys
+}
+
+// appendMissing returns keys followed by the entries of more that keys does not hold, in a new slice.
+func appendMissing(keys, more []string) []string {
+	out := slices.Clone(keys)
+	for _, key := range more {
+		if !slices.Contains(out, key) {
+			out = append(out, key)
+		}
+	}
+	return out
+}
+
+// writeFailed records the failure of a queued write for DrainErrors (settings-manager.ts recordError); path is the file the write targeted.
+func (sm *SettingsManager) writeFailed(scope, path string, err error) {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	sm.errors = append(sm.errors, SettingsError{Scope: scope, Path: sm.errorPath(path), Error: err})
+}
 
 // GetCompactionSettings resolves ordinary settings and rejects invalid authored token values. The optional model selects the compaction.modelOverrides entry for its provider and ID, as upstream getCompactionSettings(model?: Pick<Model, "provider" | "id">).
 func (sm *SettingsManager) GetCompactionSettings(model ...*ai.Model) (CompactionConfig, error) {
@@ -2177,7 +2565,7 @@ func (sm *SettingsManager) SetDefaultProjectTrust(trust DefaultProjectTrust) err
 	return sm.UpdateGlobal(func(s *Settings) { s.DefaultProjectTrust = string(trust) })
 }
 
-// GetCacheWarmingMode returns the global cache-warming mode, or "streaming"
+// GetCacheWarmingMode returns the global cache-warming mode, or "idle"
 // when it is unset or invalid. Project settings are ignored because each
 // refresh costs money. Mirrors upstream getCacheWarmingMode.
 func (sm *SettingsManager) GetCacheWarmingMode() CacheWarmingMode {
@@ -2206,6 +2594,31 @@ func (sm *SettingsManager) GetLastChangelogVersion() string {
 func (sm *SettingsManager) SetLastChangelogVersion(version string) error {
 	return sm.UpdateGlobal(func(s *Settings) {
 		s.LastChangelogVersion = version
+	})
+}
+
+// GetExtensionChangelogVersion returns the last changelog version seen for the extension package key (GetSourcePackageKey), if any.
+// Mirrors upstream getExtensionChangelogVersion (settings-manager.ts).
+func (sm *SettingsManager) GetExtensionChangelogVersion(key string) (string, bool) {
+	type seen struct {
+		version string
+		ok      bool
+	}
+	got := readMerged(sm, func(s *Settings) seen {
+		version, ok := s.ExtensionChangelogVersions[key]
+		return seen{version, ok}
+	})
+	return got.version, got.ok
+}
+
+// SetExtensionChangelogVersion records that the user has seen the changelog of the extension package key up to version. Persists to
+// global settings, changing only that key. Mirrors upstream setExtensionChangelogVersion.
+func (sm *SettingsManager) SetExtensionChangelogVersion(key, version string) error {
+	return sm.UpdateGlobal(func(s *Settings) {
+		if s.ExtensionChangelogVersions == nil {
+			s.ExtensionChangelogVersions = map[string]string{}
+		}
+		s.ExtensionChangelogVersions[key] = version
 	})
 }
 
@@ -2445,15 +2858,77 @@ type ProviderRetryConfig struct {
 	MaxRetryDelayMs int
 }
 
+// builtinRetryConfig is upstream's retry default: 3 retries (settings-manager.ts:21), 2000 ms base (:22), 60000 ms cap.
+var builtinRetryConfig = RetryConfig{Enabled: true, MaxRetries: 3, BaseDelayMs: 2000, MaxAgentDelayMs: 60000}
+
+var defaultRetryConfig atomic.Pointer[RetryConfig]
+
+// SetDefaultRetryConfig replaces the retry defaults GetRetrySettings starts from; a settings.json `retry` member still overrides each
+// field. A fused Piglet member sets it through its CLI hook (clihook.Result.Retry), before the Session starts.
+func SetDefaultRetryConfig(config RetryConfig) { defaultRetryConfig.Store(&config) }
+
+// DefaultRetryConfig is the retry configuration a Session uses when no settings file names one.
+func DefaultRetryConfig() RetryConfig {
+	if config := defaultRetryConfig.Load(); config != nil {
+		return *config
+	}
+	return builtinRetryConfig
+}
+
+var (
+	defaultRetryDecider       atomic.Pointer[ai.RetryDecider]
+	defaultRetrySilent        atomic.Bool
+	defaultHTTPIdleMsOverride atomic.Pointer[int]
+)
+
+// SetDefaultRetryDecider installs the retry classifier and delay hook a fused Piglet member supplies through
+// clihook.Result.Retry. Nil restores PiG's built-in classifier and exponential schedule.
+// pig additive (D654): inert unless a fused member installs a decider.
+func SetDefaultRetryDecider(decider ai.RetryDecider, silent bool) {
+	if decider == nil {
+		defaultRetryDecider.Store(nil)
+	} else {
+		defaultRetryDecider.Store(&decider)
+	}
+	defaultRetrySilent.Store(silent)
+}
+
+// DefaultRetryDecider returns the installed retry decider, or nil when PiG's built-in retry rules apply.
+func DefaultRetryDecider() ai.RetryDecider {
+	if p := defaultRetryDecider.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
+
+// DefaultRetrySilent reports whether PiG's built-in interactive retry status indicator and final "Retry failed after ..."
+// error line are suppressed because the piglet renders its own.
+func DefaultRetrySilent() bool { return defaultRetrySilent.Load() }
+
+// SetDefaultHTTPIdleTimeoutMs replaces the default HTTP idle timeout GetHttpIdleTimeoutMs uses when settings.json names
+// none; nil restores PiG's built-in 300000 ms default.
+func SetDefaultHTTPIdleTimeoutMs(timeoutMs *int) {
+	if timeoutMs == nil {
+		defaultHTTPIdleMsOverride.Store(nil)
+		return
+	}
+	v := *timeoutMs
+	defaultHTTPIdleMsOverride.Store(&v)
+}
+
+// DefaultHTTPIdleTimeoutMs is the HTTP idle timeout a Session uses when no settings file names one.
+func DefaultHTTPIdleTimeoutMs() int {
+	if p := defaultHTTPIdleMsOverride.Load(); p != nil {
+		return *p
+	}
+	return defaultHTTPIdleTimeoutMs
+}
+
 // GetRetrySettings returns retry settings with defaults applied.
 // Mirrors upstream SettingsManager.getRetrySettings (settings-manager.ts:683-690).
 func (sm *SettingsManager) GetRetrySettings() RetryConfig {
-	result := RetryConfig{
-		Enabled:         true,
-		MaxRetries:      3,     // upstream default: 3 (settings-manager.ts:21)
-		BaseDelayMs:     2000,  // upstream default: 2000ms (settings-manager.ts:22)
-		MaxAgentDelayMs: 60000, // upstream default cap for exponential retry backoff
-	}
+	// pig additive (D653): a fused member's clihook Retry replaces the built-in defaults; with none set this is upstream's 3 / 2000 / 60000.
+	result := DefaultRetryConfig()
 	sm.mu.RLock()
 	defer sm.mu.RUnlock()
 	s := &sm.merged
@@ -2553,7 +3028,7 @@ func (s *Settings) httpIdleTimeoutMs() (int, error) {
 		return 0, fmt.Errorf("Invalid httpIdleTimeoutMs setting: %v", s.httpIdleTimeoutInvalid)
 	}
 	if s.HTTPIdleTimeoutMs == nil {
-		return defaultHTTPIdleTimeoutMs, nil
+		return DefaultHTTPIdleTimeoutMs(), nil
 	}
 	timeoutMs, ok := parseHTTPIdleTimeoutMs(*s.HTTPIdleTimeoutMs)
 	if !ok {
@@ -2656,9 +3131,16 @@ func (sm *SettingsManager) GetHideThinkingBlock() bool {
 	return readMerged(sm, func(s *Settings) bool { return s.HideThinkingBlock })
 }
 
-// GetShowCacheMissNotices returns whether transcript cache-miss notices are shown.
+// GetNotices returns which transcript notices to show, with defaults filled in.
+func (sm *SettingsManager) GetNotices() NoticeSettings {
+	return readMerged(sm, (*Settings).GetNotices)
+}
+
+// GetShowCacheMissNotices reports whether prompt cache miss notices are enabled.
+//
+// Deprecated: use GetNotices().CacheMisses instead; scheduled for removal in 0.9.0.
 func (sm *SettingsManager) GetShowCacheMissNotices() bool {
-	return readMerged(sm, func(s *Settings) bool { return s.ShowCacheMissNotices })
+	return sm.GetNotices().CacheMisses
 }
 
 // GetShellPath returns the configured shell path (for bash tool). An invalid
@@ -2704,43 +3186,6 @@ func (sm *SettingsManager) SetEnableAnalytics(enabled bool) error {
 			s.TrackingID = uuid.NewString()
 		}
 	})
-}
-
-// GetEnableInstallTelemetry returns whether package-install telemetry is enabled.
-// Default: true. This only answers the setting/env gate; it does not imply a
-// transport is configured or that telemetry will actually be delivered.
-func (sm *SettingsManager) GetEnableInstallTelemetry() bool {
-	return readMerged(sm, func(s *Settings) bool { return s.EnableInstallTelemetry == nil || *s.EnableInstallTelemetry })
-}
-
-// IsInstallTelemetryEnabled reports whether install/attribution telemetry is
-// enabled, honoring the PI_TELEMETRY env override first and otherwise the
-// enableInstallTelemetry setting (default true). Mirrors upstream
-// isInstallTelemetryEnabled (telemetry.ts:8): when PI_TELEMETRY is set its
-// truthiness wins; otherwise the setting decides. Gates provider attribution
-// headers (provider-attribution.ts) in addition to package-install telemetry.
-// pig divergence (D26): gates the OpenRouter/NVIDIA/Cloudflare attribution headers in coding/model.go.
-func (sm *SettingsManager) IsInstallTelemetryEnabled() bool {
-	if env, ok := os.LookupEnv("PI_TELEMETRY"); ok {
-		return isTruthyTelemetryEnvFlag(env)
-	}
-	return sm.GetEnableInstallTelemetry()
-}
-
-// isTruthyTelemetryEnvFlag mirrors upstream isTruthyEnvFlag (telemetry.ts:3):
-// "1", "true", or "yes" (case-insensitive) are truthy; everything else, including
-// empty, is falsy.
-// pig divergence (D26): telemetry gate feeding the attribution-header decision.
-func isTruthyTelemetryEnvFlag(value string) bool {
-	if value == "" {
-		return false
-	}
-	switch strings.ToLower(value) {
-	case "1", "true", "yes":
-		return true
-	default:
-		return false
-	}
 }
 
 // GetPackages returns the configured package sources, or an empty list.
@@ -3070,11 +3515,54 @@ func (sm *SettingsManager) SetHideThinkingBlock(hide bool) error {
 	})
 }
 
-// SetShowCacheMissNotices sets whether transcript cache-miss notices are shown.
+// SetNotice shows or hides one transcript notice. Writes only that key so other notices keep following their defaults.
+func (sm *SettingsManager) SetNotice(key NoticeKey, shown bool) error {
+	return sm.UpdateGlobal(func(s *Settings) {
+		if s.Notices == nil {
+			s.Notices = &NoticeSettings{}
+		}
+		switch key {
+		case NoticeCacheMisses:
+			s.Notices.CacheMisses = shown
+			s.Notices.cacheMissesSet = true
+			s.ShowCacheMissNotices = shown
+		case NoticeCacheWarming:
+			s.Notices.CacheWarming = shown
+			s.Notices.cacheWarmingSet = true
+		case NoticeCompactionCosts:
+			s.Notices.CompactionCosts = shown
+			s.Notices.compactionCostsSet = true
+		case NoticeReasoningDrops:
+			s.Notices.ReasoningDrops = shown
+			s.Notices.reasoningDropsSet = true
+		default:
+			if key != "" {
+				if s.Notices.extra == nil {
+					s.Notices.extra = map[string]bool{}
+				}
+				s.Notices.extra[string(key)] = shown
+			}
+		}
+	})
+}
+
+// SetShowCacheMissNotices toggles all four transcript notices to match 0.8.0 behavior.
+//
+// Deprecated: use SetNotice(key, show) instead; scheduled for removal in 0.9.0.
 func (sm *SettingsManager) SetShowCacheMissNotices(show bool) error {
 	return sm.UpdateGlobal(func(s *Settings) {
+		if s.Notices == nil {
+			s.Notices = &NoticeSettings{}
+		}
+		s.Notices.CacheMisses = show
+		s.Notices.cacheMissesSet = true
+		s.Notices.CacheWarming = show
+		s.Notices.cacheWarmingSet = true
+		s.Notices.CompactionCosts = show
+		s.Notices.compactionCostsSet = true
+		s.Notices.ReasoningDrops = show
+		s.Notices.reasoningDropsSet = true
 		s.ShowCacheMissNotices = show
-		s.showCacheMissNoticesSet = true
 	})
 }
 
@@ -3107,12 +3595,6 @@ func (sm *SettingsManager) SetCollapseChangelog(collapse bool) error {
 		s.CollapseChangelog = collapse
 		s.collapseChangelogSet = true
 	})
-}
-
-// SetEnableInstallTelemetry sets whether package-install telemetry is enabled.
-// This toggles the gate only; delivery depends on the configured sender.
-func (sm *SettingsManager) SetEnableInstallTelemetry(enabled bool) error {
-	return sm.UpdateGlobal(func(s *Settings) { s.EnableInstallTelemetry = &enabled })
 }
 
 // SetEnableSkillCommands sets whether skill commands are enabled.
@@ -3166,6 +3648,18 @@ func (sm *SettingsManager) GetExtensionsTypescriptRuntime() string {
 		return *runtime
 	}
 	return ""
+}
+
+// GetTerminalScreenWriter returns the global terminal.screenWriter setting, normalized as Settings.GetTerminalScreenWriter does. A project file cannot set it.
+// pig divergence (D624): see Settings.TerminalScreenWriter.
+func (sm *SettingsManager) GetTerminalScreenWriter() string {
+	return sm.GetGlobalSettings().GetTerminalScreenWriter()
+}
+
+// GetTerminalFramePacing returns the global terminal.framePacing setting, normalized as Settings.GetTerminalFramePacing does. A project file cannot set it.
+// pig additive (D625): see Settings.TerminalFramePacing.
+func (sm *SettingsManager) GetTerminalFramePacing() string {
+	return sm.GetGlobalSettings().GetTerminalFramePacing()
 }
 
 // GetExtensionsAutoUpgrade reports whether the global settings turn on the automatic Go extension upgrade. It is off unless set, and a project file cannot turn it on.
@@ -3228,7 +3722,7 @@ func (sm *SettingsManager) GlobalPath() string {
 	return filepath.Join(sm.agentDir, "settings.json")
 }
 
-// UpdateGlobal applies fn and refreshes the merged view, then saves to the selected backing storage. Like Pi's setters (settings-manager.ts:668-682), the change stays in effect in memory when the global file had parse errors, which skips the save, or when the save fails.
+// UpdateGlobal applies fn and refreshes the merged view, then saves to the selected backing storage. Like Pi's setters (settings-manager.ts save), the change is in effect in memory at once and its write goes through the manager's write queue, which has performed it when UpdateGlobal returns (settingsWriter). A write that fails is recorded for DrainErrors, as Pi's is, and the change stays in effect in memory; UpdateGlobal also returns the failure, which Pi's setter cannot, or the skipped save of a global file that had parse errors.
 func (sm *SettingsManager) UpdateGlobal(fn func(*Settings)) error {
 	return sm.updateGlobalOrdered(nil, fn)
 }
@@ -3242,6 +3736,16 @@ func (sm *SettingsManager) updateGlobalOrdered(order []string, fn func(*Settings
 // updateGlobalReplacing is updateGlobalOrdered for a setter that assigns whole top-level objects: the keys in replace are written as the setter left
 // them, dropping members the file holds that PiG does not model (setWarnings assigns `{ ...warnings }`), where other setters patch their nested objects.
 func (sm *SettingsManager) updateGlobalReplacing(order, replace []string, fn func(*Settings)) error {
+	write, err := sm.changeGlobal(order, replace, fn)
+	if err != nil {
+		return err
+	}
+	// pig divergence (D633): the setter returns the failure of its write, which Pi's cannot throw; both record it for the settings diagnostics.
+	return sm.writer.settle(write)
+}
+
+// changeGlobal applies fn to the global layer and queues the write of the change, which the caller settles after the lock is released.
+func (sm *SettingsManager) changeGlobal(order, replace []string, fn func(*Settings)) (*settingsWrite, error) {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
 	before := cloneSettings(sm.global)
@@ -3251,25 +3755,45 @@ func (sm *SettingsManager) updateGlobalReplacing(order, replace []string, fn fun
 	if sm.memory != nil {
 		sm.memory.global = cloneSettings(sm.global)
 		sm.memory.globalObject = sm.globalObject.Clone()
-		return nil
+		return nil, nil
 	}
 	if sm.globalLoadErr != nil {
-		return fmt.Errorf("global settings file has parse errors: %w", sm.globalLoadErr)
+		return nil, fmt.Errorf("global settings file has parse errors: %w", sm.globalLoadErr)
 	}
 	path := filepath.Join(sm.agentDir, "settings.json")
-	if err := sm.saveScope("global", path, before, sm.global, order, replace); err != nil {
-		sm.errors = append(sm.errors, SettingsError{Scope: "global", Path: sm.errorPath(path), Error: err})
-		return err
-	}
-	return nil
+	after := cloneSettings(sm.global)
+	var change settingsChange
+	change, sm.unsavedGlobal = carryUnsaved(sm.unsavedGlobal, before, after, order, replace)
+	return sm.writer.enqueue(func() error {
+		if err := sm.saveScope("global", path, change.before, after, change.order, change.replace); err != nil {
+			return err
+		}
+		sm.mu.Lock()
+		sm.unsavedGlobal = nil
+		sm.mu.Unlock()
+		return nil
+	}, func(err error) { sm.writeFailed("global", path, err) }), nil
 }
 
-// UpdateProject applies fn to trusted project settings and refreshes the merged view, then saves to the selected storage. Like Pi's saveProjectSettings (settings-manager.ts:684-698), an untrusted project refuses the change, and otherwise the change stays in effect in memory when the project file had parse errors, which skips the save, or when the save fails.
+// errProjectUntrustedWrite is the error of Pi's assertProjectTrustedForWrite (settings-manager.ts:555-559).
+var errProjectUntrustedWrite = errors.New("Project is not trusted; refusing to write project settings")
+
+// UpdateProject applies fn to trusted project settings and refreshes the merged view, then saves to the selected storage. Like Pi's saveProjectSettings (settings-manager.ts), an untrusted project refuses the change, and otherwise the change is in effect in memory at once and its write goes through the manager's write queue, which has performed it when UpdateProject returns (settingsWriter) and which checks the trust again when it performs it. A write that fails is recorded for DrainErrors, as Pi's is, and the change stays in effect in memory; UpdateProject also returns the failure, which Pi's setter cannot, or the refusal, or the skipped save of a project file that had parse errors.
 func (sm *SettingsManager) UpdateProject(fn func(*Settings)) error {
+	write, err := sm.changeProject(fn)
+	if err != nil {
+		return err
+	}
+	// pig divergence (D633): the setter returns the failure of its write, which Pi's cannot throw; both record it for the settings diagnostics.
+	return sm.writer.settle(write)
+}
+
+// changeProject is changeGlobal for the project layer.
+func (sm *SettingsManager) changeProject(fn func(*Settings)) (*settingsWrite, error) {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
 	if !sm.projectTrusted {
-		return errors.New("Project is not trusted; refusing to write project settings")
+		return nil, errProjectUntrustedWrite
 	}
 	before := cloneSettings(sm.project)
 	fn(&sm.project)
@@ -3278,17 +3802,28 @@ func (sm *SettingsManager) UpdateProject(fn func(*Settings)) error {
 	if sm.memory != nil {
 		sm.memory.project = cloneSettings(sm.project)
 		sm.memory.projectObject = sm.projectObject.Clone()
-		return nil
+		return nil, nil
 	}
 	if sm.projectLoadErr != nil {
-		return fmt.Errorf("project settings file has parse errors: %w", sm.projectLoadErr)
+		return nil, fmt.Errorf("project settings file has parse errors: %w", sm.projectLoadErr)
 	}
 	path := filepath.Join(ProjectConfigDir(sm.cwd), "settings.json")
-	if err := sm.saveScope("project", path, before, sm.project, nil, nil); err != nil {
-		sm.errors = append(sm.errors, SettingsError{Scope: "project", Path: sm.errorPath(path), Error: err})
-		return err
-	}
-	return nil
+	after := cloneSettings(sm.project)
+	var change settingsChange
+	change, sm.unsavedProject = carryUnsaved(sm.unsavedProject, before, after, nil, nil)
+	return sm.writer.enqueue(func() error {
+		// The trust is checked again when the write is performed (settings-manager.ts:579-581): a project that lost it since the setter is not written.
+		if !sm.IsProjectTrusted() {
+			return errProjectUntrustedWrite
+		}
+		if err := sm.saveScope("project", path, change.before, after, change.order, change.replace); err != nil {
+			return err
+		}
+		sm.mu.Lock()
+		sm.unsavedProject = nil
+		sm.mu.Unlock()
+		return nil
+	}, func(err error) { sm.writeFailed("project", path, err) }), nil
 }
 
 // SetPackages persists the global package source list, including an explicitly empty array.
@@ -3340,12 +3875,10 @@ func (sm *SettingsManager) SetProjectThemePaths(paths []string) error {
 // GlobalSettingsPath returns the global settings file path, or empty for memory storage.
 func (sm *SettingsManager) GlobalSettingsPath() string { return sm.GlobalPath() }
 
-// loadSettingsFile reads a settings file as Pi's tryLoadFromStorage does, returning the settings and the object Pi holds for them (settingsFileObject).
+// loadSettingsFile reads a settings file as Pi's tryLoadFromStorage does, returning the settings and the object Pi holds for them (settingsFileObject). FileSettingsStorage.withLock tests existsSync(path) (settings-manager.ts:231), which is false for every stat error: a file that cannot be reached because a parent is a regular file or cannot be searched is no settings file, not a load error.
 func loadSettingsFile(path string) (result Settings, object *orderedjson.Object, err error) {
-	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+	if !pathExists(path) {
 		return Settings{}, orderedjson.New(), nil
-	} else if err != nil {
-		return Settings{}, orderedjson.New(), err
 	}
 	release, err := acquireSyncLockWithRetry(path)
 	if err != nil {
@@ -3490,7 +4023,9 @@ func saveSettingsPatchReplacing(path string, before, after Settings, order, repl
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(path, encoded, 0o644); err != nil {
+	// pig divergence (D651): replaced through a private temporary file and a rename, in place where that is refused; Pi writes the file in place.
+	// upstream: coding-agent/src/core/settings-manager.ts:245 writeFileSync(path, next, "utf-8"): no mode, so a new file is 0666 with the umask taken out.
+	if err := atomicfile.WriteFile(path, encoded, 0o666); err != nil {
 		return nodeerrno.FromPathError(err)
 	}
 	return nil
@@ -3572,6 +4107,31 @@ func migrateSettingsObject(o *orderedjson.Object) error {
 				o.Delete("websockets")
 			}
 		}
+	}
+	if raw, ok := o.Get("showCacheMissNotices"); ok {
+		trimmed := string(bytes.TrimSpace(raw))
+		if trimmed == "true" || trimmed == "false" {
+			notices := orderedjson.New()
+			val := json.RawMessage(trimmed)
+			notices.Set("cacheMisses", slices.Clone(val))
+			notices.Set("cacheWarming", slices.Clone(val))
+			notices.Set("compactionCosts", slices.Clone(val))
+			notices.Set("reasoningDrops", slices.Clone(val))
+			if existingRaw, hasNotices := o.Get("notices"); hasNotices && isObject(existingRaw) {
+				if existing, err := orderedjson.Parse(existingRaw); err == nil {
+					for _, k := range existing.Keys() {
+						v, _ := existing.Get(k)
+						notices.Set(k, slices.Clone(v))
+					}
+				}
+			}
+			encoded, err := json.Marshal(notices)
+			if err != nil {
+				return err
+			}
+			o.Set("notices", encoded)
+		}
+		o.Delete("showCacheMissNotices")
 	}
 	if raw, ok := o.Get("skills"); ok && isObject(raw) {
 		skills, err := orderedjson.Parse(raw)
@@ -3749,7 +4309,7 @@ func mergeSettingsExtra(global, project map[string]json.RawMessage) map[string]j
 	if len(project) == 0 {
 		return global
 	}
-	merged := make(map[string]json.RawMessage, len(global)+len(project))
+	merged := make(map[string]json.RawMessage, allocsize.Add(len(global), len(project)))
 	maps.Copy(merged, global)
 	for name, value := range project {
 		merged[name] = deepMergeJSONObjects(merged[name], value)
@@ -3789,6 +4349,7 @@ func deepMergeJSONObjects(base, override json.RawMessage) json.RawMessage {
 // either true or false.
 func mergeSettings(global, project Settings) Settings {
 	m := cloneSettings(global)
+	// pig divergence (D645): the unknown keys of the project file are merged as own entries, so a settings key `__proto__` is one more unknown key and nothing under it is a setting; Pi's `result[key] = ...` on a plain object sets the merged object's prototype with it and reads its members as settings.
 	m.extra = mergeSettingsExtra(m.extra, project.extra)
 	if project.DefaultProvider != "" || project.emptyStrings.defaultProvider {
 		m.DefaultProvider, m.emptyStrings.defaultProvider = project.DefaultProvider, project.emptyStrings.defaultProvider
@@ -3860,11 +4421,23 @@ func mergeSettings(global, project Settings) Settings {
 		maps.Copy(merged, project.ModelThinkingLevels)
 		m.ModelThinkingLevels = merged
 	}
+	if project.ExtensionChangelogVersions != nil {
+		// Upstream deep-merges nested objects: project keys override global.
+		merged := maps.Clone(m.ExtensionChangelogVersions)
+		if merged == nil {
+			merged = map[string]string{}
+		}
+		maps.Copy(merged, project.ExtensionChangelogVersions)
+		m.ExtensionChangelogVersions = merged
+	}
 	if project.EnabledModels != nil {
 		m.EnabledModels = append([]string{}, project.EnabledModels...)
 	}
 	if project.NpmCommand != nil {
 		m.NpmCommand = append([]string{}, project.NpmCommand...)
+	}
+	if project.SelfUpdateCommand != nil {
+		m.SelfUpdateCommand = append([]string{}, project.SelfUpdateCommand...)
 	}
 	if project.BranchSummary != nil {
 		if m.BranchSummary == nil {
@@ -3964,15 +4537,9 @@ func mergeSettings(global, project Settings) Settings {
 		m.CollapseChangelog = project.CollapseChangelog
 		m.collapseChangelogSet = true
 	}
-	if project.showCacheMissNoticesSet {
-		m.ShowCacheMissNotices = project.ShowCacheMissNotices
-		m.showCacheMissNoticesSet = true
-	}
+
 	if project.EnableSkillCommands != nil {
 		m.EnableSkillCommands = cloneBoolPtr(project.EnableSkillCommands)
-	}
-	if project.EnableInstallTelemetry != nil {
-		m.EnableInstallTelemetry = cloneBoolPtr(project.EnableInstallTelemetry)
 	}
 	// deepMergeSettings lets a project file override enableAnalytics and trackingId too (getEnableAnalytics and getTrackingId read the merged view).
 	if project.EnableAnalytics != nil {
@@ -4055,6 +4622,47 @@ func mergeSettings(global, project Settings) Settings {
 			m.Warnings.anthropicExtraUsageSet = true
 		}
 	}
+	if project.Notices != nil {
+		if m.Notices == nil {
+			m.Notices = &NoticeSettings{}
+		}
+		if project.Notices.cacheMissesSet {
+			m.Notices.CacheMisses = project.Notices.CacheMisses
+			m.Notices.cacheMissesSet = true
+		}
+		if project.Notices.cacheWarmingSet {
+			m.Notices.CacheWarming = project.Notices.CacheWarming
+			m.Notices.cacheWarmingSet = true
+		}
+		if project.Notices.compactionCostsSet {
+			m.Notices.CompactionCosts = project.Notices.CompactionCosts
+			m.Notices.compactionCostsSet = true
+		}
+		if project.Notices.reasoningDropsSet {
+			m.Notices.ReasoningDrops = project.Notices.ReasoningDrops
+			m.Notices.reasoningDropsSet = true
+		}
+		if len(project.Notices.extra) > 0 {
+			if m.Notices.extra == nil {
+				m.Notices.extra = map[string]bool{}
+			}
+			maps.Copy(m.Notices.extra, project.Notices.extra)
+		}
+		if len(project.Notices.raw) > 0 {
+			if m.Notices.raw == nil {
+				m.Notices.raw = map[string]json.RawMessage{}
+			}
+			for k, v := range project.Notices.raw {
+				m.Notices.raw[k] = append(json.RawMessage(nil), v...)
+			}
+		}
+		for _, k := range project.Notices.keyOrder {
+			if !slices.Contains(m.Notices.keyOrder, k) {
+				m.Notices.keyOrder = append(m.Notices.keyOrder, k)
+			}
+		}
+	}
+	m.ShowCacheMissNotices = m.GetNotices().CacheMisses
 	if project.ShowHardwareCursor != nil {
 		m.ShowHardwareCursor = cloneBoolPtr(project.ShowHardwareCursor)
 	}

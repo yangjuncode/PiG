@@ -13,7 +13,7 @@ import (
 )
 
 // updateCheckConcurrency limits parallel npm/git remote queries.
-const updateCheckConcurrency = 5
+const updateCheckConcurrency = 4
 
 // PackageUpdate describes an available update for a configured package.
 // Mirrors upstream PackageUpdate (package-manager.ts).
@@ -52,6 +52,7 @@ func parseNpmSpec(spec string) (name, version string) {
 	return m[1], m[2]
 }
 
+// Ports packages/coding-agent/src/core/package-manager.ts (gitHasAvailableUpdate, getRemoteGitHead, getGitUpstreamRef, runGitRemoteCommand, parseNpmSpec).
 // GitHasAvailableUpdate compares local HEAD against remote HEAD via
 // `git ls-remote`. Mirrors upstream GitHasAvailableUpdate.
 func GitHasAvailableUpdate(installedPath string) bool {

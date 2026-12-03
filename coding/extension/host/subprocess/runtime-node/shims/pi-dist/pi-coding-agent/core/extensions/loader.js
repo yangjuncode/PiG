@@ -6,11 +6,12 @@ import * as fs from "node:fs";
 import { createRequire } from "node:module";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
+import { mcpNamespace } from "../../../pi-mcp/index.js";
 import { CONFIG_DIR_NAME, getAgentDir, isBunBinary, isBundledNode } from "../../config.js";
-import { resolvePath } from "../../utils/paths.js";
+import { canonicalizePath, pathsEqual, resolvePath } from "../../utils/paths.js";
 import { createEventBus } from "../event-bus.js";
 import { execCommand } from "../exec.js";
-import { McpServerRegistry, mcpNamespace, validateMcpServerConfig } from "../mcp-servers.js";
+import { McpServerRegistry, validateMcpServerConfig } from "../mcp-servers.js";
 import { readPiManifest } from "../pi-manifest.js";
 import { createSyntheticSourceInfo, getSyntheticPathSource, isSyntheticPath } from "../source-info.js";
 import { time } from "../timings.js";
@@ -53,10 +54,11 @@ function getAliases() {
     const piCodingAgentEntry = packageIndex;
     const piAgentCoreEntry = resolveWorkspaceOrImport("agent/dist/index.js", "@earendil-works/pi-agent-core");
     const piTuiEntry = resolveWorkspaceOrImport("tui/dist/index.js", "@earendil-works/pi-tui");
-    // Extensions resolve the pi-ai root to the compat entrypoint (a strict
-    // superset of the core entrypoint): existing extensions using the old
-    // global API keep working at runtime until compat is removed.
-    const piAiCompatEntry = resolveWorkspaceOrImport("ai/dist/compat.js", "@earendil-works/pi-ai/compat");
+    // Extensions resolve the pi-ai root to the extension view: the compat
+    // entrypoint (a strict superset of the core entrypoint) plus TypeBox's Type,
+    // Static and TSchema, so extensions using the old global API and pi-ai's
+    // former TypeBox re-exports keep working.
+    const piAiCompatEntry = path.resolve(__dirname, "pi-ai-extension-view.js");
     const piAiModelsEntry = resolveWorkspaceOrImport("ai/dist/models.js", "@earendil-works/pi-ai/models");
     const piAiOauthEntry = resolveWorkspaceOrImport("ai/dist/oauth.js", "@earendil-works/pi-ai/oauth");
     const piAiProvidersEntry = resolveWorkspaceOrImport("ai/dist/providers/all.js", "@earendil-works/pi-ai/providers/all");
@@ -96,7 +98,7 @@ export function clearExtensionCache() {
 }
 function useExtensionCacheCwd(cwd) {
     const resolvedCwd = resolvePath(cwd);
-    if (extensionCacheCwd !== undefined && extensionCacheCwd !== resolvedCwd) {
+    if (extensionCacheCwd !== undefined && !pathsEqual(extensionCacheCwd, resolvedCwd)) {
         clearExtensionCache();
     }
     extensionCacheCwd = resolvedCwd;
@@ -163,6 +165,8 @@ export function createExtensionRuntime() {
             eventBusUnsubscribers.add(trackedUnsubscribe);
             return trackedUnsubscribe;
         },
+        // Nothing can show an error yet. The runner replaces this when it is created.
+        reportError: () => { },
         // Pre-bind: queue registrations so bindCore() can flush them once the
         // model registry is available. bindCore() replaces both with direct calls.
         registerProvider: (name, config, extensionPath = "<unknown>") => {
@@ -189,6 +193,7 @@ export function createExtensionRuntime() {
  * Registration methods write to the extension object.
  * Action methods delegate to the shared runtime.
  */
+const DEFAULT_MARKDOWN_MESSAGE_TYPES = ["user", "assistant", "assistant-thinking"];
 function createExtensionAPI(extension, runtime, cwd, eventBus) {
     const pendingFlagValues = new Map();
     const pendingRuntimeChanges = [];
@@ -280,9 +285,12 @@ function createExtensionAPI(extension, runtime, cwd, eventBus) {
             assertActive();
             extension.messageRenderers.set(customType, renderer);
         },
-        registerMarkdownTransformer(transformer) {
+        registerMarkdownTransformer(transformer, options) {
             assertActive();
-            extension.markdownTransformer = transformer;
+            extension.markdownTransformer = {
+                transformer,
+                messageTypes: new Set(options?.messageTypes ?? DEFAULT_MARKDOWN_MESSAGE_TYPES),
+            };
         },
         registerEntryRenderer(customType, renderer) {
             assertActive();
@@ -424,7 +432,22 @@ function createExtensionAPI(extension, runtime, cwd, eventBus) {
             },
             on(channel, handler) {
                 assertActive();
-                const unsubscribe = runtime.trackEventBusSubscription(eventBus.on(channel, handler));
+                // Report a throwing handler like other extension errors. The event bus would print it with
+                // console.error, which draws over the interactive TUI (#11264).
+                const reportingHandler = async (data) => {
+                    try {
+                        await handler(data);
+                    }
+                    catch (error) {
+                        runtime.reportError({
+                            extensionPath: extension.path,
+                            event: `events:${channel}`,
+                            error: error instanceof Error ? error.message : String(error),
+                            stack: error instanceof Error ? error.stack : undefined,
+                        });
+                    }
+                };
+                const unsubscribe = runtime.trackEventBusSubscription(eventBus.on(channel, reportingHandler));
                 if (state === "loading")
                     loadingUnsubscribers.push(unsubscribe);
                 return unsubscribe;
@@ -481,7 +504,7 @@ async function loadExtensionModule(extensionPath, cacheToken) {
         moduleCache: false,
         ...resolutionOptions,
     });
-    const module = await jiti.import(extensionPath, { default: true });
+    const module = await jiti.import(canonicalizePath(extensionPath), { default: true });
     const factory = module;
     if (typeof factory !== "function") {
         return undefined;

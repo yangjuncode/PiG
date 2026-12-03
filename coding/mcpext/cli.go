@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf16"
 
 	"github.com/MichaelKinsy/PiG/coding/extension"
 	"github.com/MichaelKinsy/PiG/internal/jsnumber"
@@ -41,6 +42,8 @@ type McpCommandOptions struct {
 	ConfigDirName string
 	// Credentials defaults to `mcp-auth.json` in AgentDir.
 	Credentials *McpOAuthCredentialStore
+	// ProviderToken returns the token of a pi provider, refreshed when expired, for servers with `auth.provider`; "" when the provider has none. Nil sends no token.
+	ProviderToken func(ctx context.Context, provider string) string
 	// OpenURL opens the sign-in URL in the platform browser. Nil opens nothing.
 	OpenURL func(url string)
 	// IsProjectTrusted reports whether the project at cwd is trusted; an error ends the command with exit code 1. Nil means untrusted.
@@ -95,8 +98,8 @@ func (c *mcpCLI) help() string {
   %[2]s mcp add <server> [options] --url <url>
   %[2]s mcp remove <server> [-l]
   %[2]s mcp list [--json]
-  %[2]s mcp login <server> [--timeout <seconds>]
-  %[2]s mcp logout <server>
+  %[2]s mcp login <server> [-l] [--timeout <seconds>]
+  %[2]s mcp logout <server> [-l]
 
 Configure and check MCP servers and sign in to OAuth servers without starting a session.
 Reads ~/%[3]s/agent/mcp.json and, in trusted projects, %[3]s/mcp.json.
@@ -108,7 +111,7 @@ Commands:
   login <server>          Sign in through the browser
   logout <server>         Delete the stored OAuth credentials
 
-Options for add and remove:
+Options for add, remove, login, and logout:
   -l, --local             Use %[3]s/mcp.json in the current project instead of the global file
 
 Options for add:
@@ -125,6 +128,11 @@ Options for add:
                           Fixed OAuth callback port
   --oauth-client-name <name>
                           Client name sent when registering with the OAuth server
+  --oauth-client-registration <mode>
+                          auto (default), cimd, or dcr
+  --oauth-auth-server-metadata-url <url>
+                          Explicit OAuth authorization server metadata URL
+  --oauth-scope <scope>   OAuth scope to request during sign-in
   --exposure <mode>       codemode (default), deferred, direct, or hidden
   --description <text>    What the server offers, shown in the system prompt
 
@@ -144,8 +152,10 @@ type serverReport struct {
 	enabled   bool
 	exposure  string
 	transport string
-	state     string
-	tools     []string
+	// authProvider is the pi provider whose token the server receives, from `auth.provider`.
+	authProvider string
+	state        string
+	tools        []string
 	// toolExposure lists the tools whose exposure differs from the server's, in tool order.
 	toolExposure [][2]string
 	// resources is whether the server offers resources; they are not listed.
@@ -162,12 +172,21 @@ func (r serverReport) toolExposureOf(tool string) (string, bool) {
 	return "", false
 }
 
+// authProviderOf is the pi provider named by an HTTP server's `auth.provider`, or "".
+func authProviderOf(entry McpServerEntry) string {
+	if entry.Config.IsHTTP() && entry.Config.Auth != nil {
+		return entry.Config.Auth.Provider
+	}
+	return ""
+}
+
 func (c *mcpCLI) newConnection(entry McpServerEntry, credentials *McpOAuthCredentialStore) (*Connection, error) {
 	return NewConnection(ConnectionOptions{
 		Entry:           entry,
 		Cwd:             c.options.Cwd,
 		CreateTransport: CreateDefaultTransport,
 		Credentials:     credentials,
+		ProviderToken:   c.options.ProviderToken,
 		Log:             NewMcpServerLog(filepath.Join(c.options.AgentDir, "mcp.log")),
 		OnTools:         func(*Connection) {},
 	})
@@ -201,7 +220,8 @@ func (p parsedOptions) has(name string) bool {
 func (c *mcpCLI) parseOptions(args []string, known map[string]optionKind, maxPositionals int) (parsedOptions, bool) {
 	parsed := parsedOptions{values: map[string]string{}, flags: map[string]bool{}, lists: map[string][]string{}}
 	for index := 0; index < len(args); index++ {
-		arg := args[index]
+		typed := args[index]
+		arg := typed
 		if alias, ok := optionAliases[arg]; ok {
 			arg = alias
 		}
@@ -218,9 +238,10 @@ func (c *mcpCLI) parseOptions(args []string, known map[string]optionKind, maxPos
 			continue
 		}
 		name := arg[2:]
+		// pig divergence (D645): the known options are own entries, so `--constructor`, `--toString` or `--__proto__` is an unknown option; Pi's `known[name]` on a plain object finds the inherited member and takes the option, with the argument after it, as known.
 		kind, ok := known[name]
 		if !ok {
-			c.error(fmt.Sprintf("Unknown option %s.\n%s", arg, c.helpHint()))
+			c.error(fmt.Sprintf("Unknown option %s.\n%s", typed, c.helpHint()))
 			return parsedOptions{}, false
 		}
 		if kind == optionFlag {
@@ -295,7 +316,7 @@ func RunMcpCommand(ctx context.Context, args []string, options McpCommandOptions
 		}
 		return c.list(ctx, loaded, parsed.flags["json"], untrustedNote, credentials)
 	case "login", "logout":
-		known := map[string]optionKind{}
+		known := map[string]optionKind{"local": optionFlag}
 		if command == "login" {
 			known["timeout"] = optionValue
 		}
@@ -304,7 +325,7 @@ func RunMcpCommand(ctx context.Context, args []string, options McpCommandOptions
 			return 1
 		}
 		if len(parsed.positional) == 0 || parsed.positional[0] == "" || len(parsed.positional) > 1 {
-			c.error(fmt.Sprintf("Usage: %s mcp %s <server>\n%s", c.app, command, c.helpHint()))
+			c.error(fmt.Sprintf("Usage: %s mcp %s <server> [-l]\n%s", c.app, command, c.helpHint()))
 			return 1
 		}
 		name := parsed.positional[0]
@@ -325,7 +346,19 @@ func RunMcpCommand(ctx context.Context, args []string, options McpCommandOptions
 			if configured == "" {
 				configured = "none"
 			}
-			c.error(fmt.Sprintf(`No MCP server named "%s".%s Configured: %s.`, name, note, configured))
+			suggestion := ""
+			if index := slices.IndexFunc(names, func(candidate string) bool { return editDistance(candidate, name) <= 2 }); index >= 0 {
+				suggestion = fmt.Sprintf(` Did you mean "%s"?`, names[index])
+			}
+			c.error(fmt.Sprintf(`No MCP server named "%s".%s%s Configured: %s.`, name, suggestion, note, configured))
+			return 1
+		}
+		if parsed.flags["local"] && entry.Scope != "project" {
+			c.error(fmt.Sprintf(`MCP server "%s" is defined in %s, not in the project; omit --local.`, name, entry.Source))
+			return 1
+		}
+		if provider := authProviderOf(*entry); provider != "" {
+			c.error(fmt.Sprintf(`MCP server "%s" uses the credentials of provider "%s". Run "%s auth %s %s".`, name, provider, c.app, command, provider))
 			return 1
 		}
 		connection, err := c.newConnection(*entry, credentials)
@@ -378,6 +411,28 @@ func (c *mcpCLI) trusted() (bool, error) {
 	return c.options.IsProjectTrusted(c.options.Cwd)
 }
 
+// editDistance is the Levenshtein distance between a and b in UTF-16 code units, as Pi's editDistance counts them. It suggests a configured server name for a mistyped one.
+func editDistance(a, b string) int {
+	ua, ub := utf16.Encode([]rune(a)), utf16.Encode([]rune(b))
+	previous := make([]int, len(ub)+1)
+	for j := range previous {
+		previous[j] = j
+	}
+	for i := 1; i <= len(ua); i++ {
+		current := make([]int, len(ub)+1)
+		current[0] = i
+		for j := 1; j <= len(ub); j++ {
+			cost := 1
+			if ua[i-1] == ub[j-1] {
+				cost = 0
+			}
+			current[j] = min(previous[j]+1, current[j-1]+1, previous[j-1]+cost)
+		}
+		previous = current
+	}
+	return previous[len(ub)]
+}
+
 // parsePairs parses the `KEY=VALUE` pairs of a repeatable option into an object in insertion order. It returns false after reporting a malformed pair.
 func (c *mcpCLI) parsePairs(option string, pairs []string) (*orderedjson.Object, bool) {
 	record := orderedjson.New()
@@ -395,18 +450,21 @@ func (c *mcpCLI) parsePairs(option string, pairs []string) (*orderedjson.Object,
 func (c *mcpCLI) add(args []string, projectConfig string) int {
 	usage := fmt.Sprintf("Usage: %s mcp add <server> [options] (--url <url> | -- <command> [args...])\n%s", c.app, c.helpHint())
 	parsed, ok := c.parseOptions(args, map[string]optionKind{
-		"local":                optionFlag,
-		"url":                  optionValue,
-		"env":                  optionList,
-		"cwd":                  optionValue,
-		"header":               optionList,
-		"bearer-token-env-var": optionValue,
-		"oauth-client-id":      optionValue,
-		"oauth-client-secret":  optionValue,
-		"oauth-callback-port":  optionValue,
-		"oauth-client-name":    optionValue,
-		"exposure":             optionValue,
-		"description":          optionValue,
+		"local":                          optionFlag,
+		"url":                            optionValue,
+		"env":                            optionList,
+		"cwd":                            optionValue,
+		"header":                         optionList,
+		"bearer-token-env-var":           optionValue,
+		"oauth-client-id":                optionValue,
+		"oauth-client-secret":            optionValue,
+		"oauth-callback-port":            optionValue,
+		"oauth-client-name":              optionValue,
+		"oauth-client-registration":      optionValue,
+		"oauth-auth-server-metadata-url": optionValue, // pig additive (D663): expose existing oauth.authServerMetadataUrl config on CLI add
+		"oauth-scope":                    optionValue, // pig additive (D663): expose existing oauth.scope config on CLI add
+		"exposure":                       optionValue,
+		"description":                    optionValue,
 	}, 2)
 	if !ok {
 		return 1
@@ -421,7 +479,7 @@ func (c *mcpCLI) add(args []string, projectConfig string) int {
 		c.error(usage)
 		return 1
 	}
-	httpOnly := []string{"header", "bearer-token-env-var", "oauth-client-id", "oauth-client-secret", "oauth-callback-port", "oauth-client-name"}
+	httpOnly := []string{"header", "bearer-token-env-var", "oauth-client-id", "oauth-client-secret", "oauth-callback-port", "oauth-client-name", "oauth-client-registration", "oauth-auth-server-metadata-url", "oauth-scope"}
 	stdioOnly := []string{"env", "cwd"}
 	misplacedOptions := httpOnly
 	if hasURL {
@@ -459,6 +517,15 @@ func (c *mcpCLI) add(args []string, projectConfig string) int {
 		}
 		if clientName, ok := parsed.values["oauth-client-name"]; ok {
 			_ = oauth.SetValue("clientName", clientName)
+		}
+		if registration, ok := parsed.values["oauth-client-registration"]; ok {
+			_ = oauth.SetValue("clientRegistration", registration)
+		}
+		if metadataURL, ok := parsed.values["oauth-auth-server-metadata-url"]; ok {
+			_ = oauth.SetValue("authServerMetadataUrl", metadataURL)
+		}
+		if scope, ok := parsed.values["oauth-scope"]; ok {
+			_ = oauth.SetValue("scope", scope)
 		}
 		_ = config.SetValue("url", serverURL)
 		if headers.Len() > 0 {
@@ -599,11 +666,12 @@ func (c *mcpCLI) report(ctx context.Context, entry McpServerEntry, credentials *
 	}
 	report := serverReport{
 		name: entry.Name, scope: scope, source: entry.Source, override: entry.Override,
-		enabled:   config.Enabled == nil || *config.Enabled,
-		exposure:  string(exposureOf(entry)),
-		transport: describeTransport(entry),
-		state:     "disabled",
-		tools:     []string{},
+		enabled:      config.Enabled == nil || *config.Enabled,
+		exposure:     string(exposureOf(entry)),
+		transport:    describeTransport(entry),
+		authProvider: authProviderOf(entry),
+		state:        "disabled",
+		tools:        []string{},
 	}
 	if !report.enabled {
 		return report
@@ -641,6 +709,9 @@ func (r serverReport) jsonObject() *orderedjson.Object {
 	_ = object.SetValue("enabled", r.enabled)
 	_ = object.SetValue("exposure", r.exposure)
 	_ = object.SetValue("transport", r.transport)
+	if r.authProvider != "" {
+		_ = object.SetValue("authProvider", r.authProvider)
+	}
 	_ = object.SetValue("state", r.state)
 	_ = object.SetValue("tools", r.tools)
 	if len(r.toolExposure) > 0 {
@@ -724,7 +795,11 @@ func (c *mcpCLI) list(ctx context.Context, loaded LoadedMcpConfig, asJSON bool, 
 			c.log("  project override: " + report.override)
 		}
 		if report.state == string(StateNeedsAuth) {
-			c.log(fmt.Sprintf("  sign in with: %s mcp login %s", c.app, report.name))
+			if report.authProvider != "" {
+				c.log("  sign in with: /login " + report.authProvider + " in " + c.app)
+			} else {
+				c.log(fmt.Sprintf("  sign in with: %s mcp login %s", c.app, report.name))
+			}
 		}
 		if len(report.tools) > 0 {
 			tools := make([]string, len(report.tools))
@@ -803,7 +878,7 @@ func (c *mcpCLI) login(ctx context.Context, entry McpServerEntry, connection *Co
 	})
 	cancelSignIn()
 	if err != nil {
-		if _, ok := errors.AsType[*McpSignInCancelledError](err); ok {
+		if _, ok := errors.AsType[*oauth.McpSignInCancelledError](err); ok {
 			c.error(fmt.Sprintf(`Sign-in to MCP server "%s" was cancelled or not completed within %d seconds.`, name, int64(jsnumber.Round(timeoutMs/1000))))
 		} else {
 			c.error(fmt.Sprintf(`Sign-in to MCP server "%s" failed: %s`, name, err))

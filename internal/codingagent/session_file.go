@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"runtime"
 	"slices"
@@ -189,7 +190,8 @@ func (sm *SessionManager) Open(path string, cwdOverride ...string) (*Session, er
 		// _setSessionFile: a path existsSync rejects, for any stat failure, starts a new Session there.
 		info, statErr := os.Stat(resolved)
 		if statErr == nil && info.Size() > 0 {
-			return nil, fmt.Errorf("Session file is not a valid pi session: %s", resolved)
+			// pig divergence (D2): the message names pig where Pi's names pi ("Product name in messages").
+			return nil, fmt.Errorf("Session file is not a valid pig session: %s", resolved)
 		}
 		cwd := sm.cwd
 		if len(cwdOverride) > 0 {
@@ -256,7 +258,8 @@ func restoreSessionFileEntries(path string, records []FileEntry) (*Session, erro
 func restoreSessionEntries(path string, records []FileEntry, persist bool) (*Session, error) {
 	header, valid := records[0].(SessionHeader)
 	if !valid {
-		return nil, fmt.Errorf("Session file is not a valid pi session: %s", path)
+		// pig divergence (D2): the message names pig where Pi's names pi ("Product name in messages").
+		return nil, fmt.Errorf("Session file is not a valid pig session: %s", path)
 	}
 	session, err := newSessionFromEntries(header.CWD, header.ID, records)
 	if err != nil {
@@ -285,15 +288,17 @@ func restoreSessionEntries(path string, records []FileEntry, persist bool) (*Ses
 	return session, nil
 }
 
-// errNoSessionRecords and errSessionNeedsMigration end a streaming load early: the file holds no session records, or its version needs the
-// whole-file migration.
+// errNoSessionRecords, errSessionNeedsMigration and errSessionUnsnapshotted end a streaming load early: the file holds no session records,
+// its version needs the whole-file migration, or the load could make no private snapshot of the file.
 var (
 	errNoSessionRecords      = errors.New("session: no records")
 	errSessionNeedsMigration = errors.New("session: needs migration")
+	errSessionUnsnapshotted  = errors.New("session: no snapshot")
 )
 
 // loadPersistedSession reads a persisted session file as LoadEntriesFromFile and restoreSessionFileEntries do, but keeps message bodies only
-// for the active context (see entrySlot): each other entry is indexed by where its line lies. empty reports a file with no session records, which
+// for the active context (see entrySlot): each other entry is indexed by where its line lies in the session's snapshot of the file. A load that
+// can make no snapshot reads the whole file and keeps its entries in memory instead. empty reports a file with no session records, which
 // the caller handles as LoadEntriesFromFile's empty result. A file whose version needs migration is migrated and rewritten first.
 // 读持久化会话文件；版本要迁移的先迁移再解析。
 func loadPersistedSession(path string) (session *Session, empty bool, err error) {
@@ -313,10 +318,23 @@ func loadPersistedSession(path string) (session *Session, empty bool, err error)
 			return nil, false, err
 		}
 		session, err = streamSessionFile(path)
-		if errors.Is(err, errNoSessionRecords) || errors.Is(err, errSessionNeedsMigration) {
-			// The rewrite left a file the stream cannot index; keep the migrated entries resident.
+		if errors.Is(err, errNoSessionRecords) || errors.Is(err, errSessionNeedsMigration) || errors.Is(err, errSessionUnsnapshotted) {
+			// The rewrite left a file the stream cannot index or snapshot; keep the migrated entries resident.
 			session, err = restoreSessionEntries(path, records, false)
 		}
+		return session, false, err
+	case errors.Is(err, errSessionUnsnapshotted):
+		// The records of the file are indexed by where their lines lie, and only a snapshot that no other program can change keeps those places
+		// true. Without one the session holds what it loaded, as Pi does: its entries are read into memory, the bodies the context does not need
+		// packed into the session's compressed blocks.
+		records, err := LoadEntriesFromFile(path)
+		if err != nil {
+			return nil, false, err
+		}
+		if len(records) == 0 {
+			return nil, true, nil
+		}
+		session, err = restoreSessionEntries(path, records, false)
 		return session, false, err
 	}
 	return session, false, err
@@ -348,8 +366,8 @@ func streamSessionFileBatched(path string, batching lineBatching) (*Session, err
 	}
 	defer func() { _ = file.Close() }()
 	// The lines are read from the snapshot when it is a clone, and copied into it as they are read otherwise, so the snapshot holds the bytes
-	// the index locates. Without a snapshot, the records are read back from the session file.
-	var source io.Reader = file
+	// the index locates. A load that can make no snapshot indexes nothing: loadPersistedSession reads the whole file instead.
+	var source io.Reader
 	snapshot, cloned := cloneSessionSnapshot(file, path)
 	var copier *snapshotCopier
 	if cloned {
@@ -357,6 +375,8 @@ func streamSessionFileBatched(path string, batching lineBatching) (*Session, err
 	} else if snapshot, _ = newSessionSnapshot(path); snapshot != nil {
 		copier = startSnapshotCopy(snapshot)
 		source = io.TeeReader(file, copier)
+	} else {
+		return nil, errSessionUnsnapshotted
 	}
 	kept := false
 	defer func() {
@@ -376,7 +396,17 @@ func streamSessionFileBatched(path string, batching lineBatching) (*Session, err
 		}
 		return s.applyIndexLine(prepared, line, off)
 	}
-	err = forEachPreparedLine(reader, batching, func(line []byte, off int64, prepared *preparedLine) error {
+	visitLine := func(line []byte, off int64, prepared *preparedLine, streamedLen int64) error {
+		if streamedLen > 0 {
+			if s == nil {
+				// First record in file was a huge custom entry, not a session header.
+				return errNoSessionRecords
+			}
+			if restoreErr == nil {
+				restoreErr = s.applyStreamedIndexLine(prepared, off, streamedLen)
+			}
+			return nil
+		}
 		// An object line after the header is valid exactly when its first decode in indexLine reports no syntax error, so it is not validated twice.
 		if s != nil && isObjectLine(line) {
 			if restoreErr == nil {
@@ -404,9 +434,14 @@ func streamSessionFileBatched(path string, batching lineBatching) (*Session, err
 		}
 		restoreErr = index(line, off, prepared)
 		return nil
-	})
+	}
+	var fallbackSource io.ReaderAt = snapshot
+	if !cloned {
+		fallbackSource = copier
+	}
+	err = forEachPreparedLineStream(reader, fallbackSource, batching, visitLine)
 	if err != nil {
-		if errors.Is(err, errNoSessionRecords) || errors.Is(err, errSessionNeedsMigration) {
+		if errors.Is(err, errNoSessionRecords) || errors.Is(err, errSessionNeedsMigration) || errors.Is(err, errSessionUnsnapshotted) {
 			return nil, err
 		}
 		if pathErr, ok := errors.AsType[*fs.PathError](err); ok {
@@ -433,6 +468,15 @@ func streamSessionFileBatched(path string, batching lineBatching) (*Session, err
 	}
 	if restoreErr != nil {
 		return nil, restoreErr
+	}
+	if snapshot == nil {
+		// The copy of the file into its snapshot, or the snapshot of the line the file lacked, failed.
+		return nil, errSessionUnsnapshotted
+	}
+	if s.leafID != nil {
+		// Detach the leaf from the field the lines wrote it to: the session keeps no pointer into itself.
+		leaf := *s.leafID
+		s.leafID = &leaf
 	}
 	s.hasConversation = s.stats.stats.UserMessages > 0 || s.stats.stats.AssistantMessages > 0
 	s.path, s.flushed, s.backing, s.snapshot, kept = path, true, path, snapshot, true
@@ -467,9 +511,41 @@ func defaultLineBatching() lineBatching {
 // receives nil. It returns the first error in line order: visit's, or then the read's. It returns once every goroutine it started has ended.
 // 对每行做“预处理（可并行）→按行序 visit”的流水；visit 出错即以首个错收尾。
 func forEachPreparedLine(r io.Reader, batching lineBatching, visit func(line []byte, off int64, prepared *preparedLine) error) error {
+	return forEachPreparedLineStream(r, nil, batching, func(line []byte, off int64, prepared *preparedLine, _ int64) error {
+		return visit(line, off, prepared)
+	})
+}
+
+func forEachPreparedLineStream(r io.Reader, fallback io.ReaderAt, batching lineBatching, visit func(line []byte, off int64, prepared *preparedLine, streamedLen int64) error) error {
+	readFallback := func(off, lineLen int64) ([]byte, error) {
+		if fallback == nil {
+			return nil, errStreamFallback
+		}
+		if lineLen < 0 || lineLen > int64(math.MaxInt) {
+			return nil, fmt.Errorf("session: read: record length %d out of range", lineLen)
+		}
+		buf := make([]byte, int(lineLen))
+		if _, err := fallback.ReadAt(buf, off); err != nil {
+			return nil, fmt.Errorf("session: read: %w", err)
+		}
+		return buf, nil
+	}
 	depth, workers := batching.depth, batching.workers
 	if workers < 2 {
-		return forEachJSONLLineOffset(r, func(line []byte, off int64) error { return visit(line, off, nil) })
+		if fallback == nil {
+			return forEachJSONLLineOffset(r, func(line []byte, off int64) error { return visit(line, off, nil, 0) })
+		}
+		return forEachStreamLine(r,
+			func(line []byte, off int64) error { return visit(line, off, nil, 0) },
+			func(prepared *preparedLine, off, lineLen int64) error { return visit(nil, off, prepared, lineLen) },
+			func(off, lineLen int64) error {
+				line, err := readFallback(off, lineLen)
+				if err != nil {
+					return err
+				}
+				return visit(line, off, nil, 0)
+			},
+		)
 	}
 	// Each batch goes to ordered, for visit in order, and to work, for a worker to prepare; done closes when it is prepared. A batch visit has
 	// finished goes back through free for reuse. At most depth batches wait in ordered, so the read stays at most depth+2 batches ahead of visit.
@@ -513,13 +589,42 @@ func forEachPreparedLine(r io.Reader, batching lineBatching, visit func(line []b
 			batch = next()
 			return true
 		}
-		err := forEachJSONLLineOffset(r, func(line []byte, off int64) error {
-			batch.add(line, off)
+		onLine := func(line []byte, off int64) error {
+			if len(line) >= batching.batchBytes && len(batch.lines) > 0 {
+				if !send() {
+					return errIndexStopped
+				}
+			}
+			batch.add(line, off, batching.batchBytes)
 			if len(batch.buf) >= batching.batchBytes && !send() {
 				return errIndexStopped
 			}
 			return nil
-		})
+		}
+		var err error
+		if fallback == nil {
+			err = forEachJSONLLineOffset(r, onLine)
+		} else {
+			err = forEachStreamLine(r, onLine,
+				func(prepared *preparedLine, off, lineLen int64) error {
+					if len(batch.lines) > 0 && !send() {
+						return errIndexStopped
+					}
+					batch.addStreamed(prepared, off, lineLen)
+					if !send() {
+						return errIndexStopped
+					}
+					return nil
+				},
+				func(off, lineLen int64) error {
+					line, readErr := readFallback(off, lineLen)
+					if readErr != nil {
+						return readErr
+					}
+					return onLine(line, off)
+				},
+			)
+		}
 		if errors.Is(err, errIndexStopped) {
 			return
 		}
@@ -530,7 +635,13 @@ func forEachPreparedLine(r io.Reader, batching lineBatching, visit func(line []b
 	for batch := range ordered {
 		<-batch.done
 		for k, line := range batch.lines {
-			if err = visit(batch.buf[line.start:line.end], line.off, &batch.prepared[k]); err != nil {
+			if line.streamedLen > 0 {
+				if err = visit(nil, line.off, &batch.prepared[k], line.streamedLen); err != nil {
+					break
+				}
+				continue
+			}
+			if err = visit(batch.buf[line.start:line.end], line.off, &batch.prepared[k], 0); err != nil {
 				break
 			}
 		}
@@ -568,36 +679,67 @@ type lineBatch struct {
 
 // 批内一行的原始记录（批处理流水线的最小单位）。
 type batchLine struct {
-	start, end int
-	off        int64
+	start, end  int
+	off         int64
+	streamedLen int64
 }
 
-// 往批里加一行。
-func (b *lineBatch) add(line []byte, off int64) {
+// add copies line into the batch, which forEachPreparedLine ends once it holds batchBytes, so it is sized for that and the line that crosses it in one allocation
+// rather than grown by doubling, which allocates about three times the bytes a batch holds for every batch not reused.
+// 往批里加一行：容量一次 Grow 到 batchBytes 规模，避免翻倍扩容的三倍浪费。
+func (b *lineBatch) add(line []byte, off int64, batchBytes int) {
+	if cap(b.buf)-len(b.buf) < len(line) {
+		b.buf = slices.Grow(b.buf, max(batchBytes, len(b.buf))+len(line)-len(b.buf))
+	}
 	start := len(b.buf)
 	b.buf = append(b.buf, line...)
 	b.lines = append(b.lines, batchLine{start: start, end: len(b.buf), off: off})
 }
 
+func (b *lineBatch) addStreamed(prepared *preparedLine, off, lineLen int64) {
+	b.lines = append(b.lines, batchLine{off: off, streamedLen: lineLen})
+	b.prepared = append(b.prepared, *prepared)
+}
+
 // 对批内各行做预处理（可并行的解码部分在这里做掉）。
 func (b *lineBatch) prepare() {
+	if len(b.lines) == 1 && b.lines[0].streamedLen > 0 {
+		return
+	}
 	b.prepared = slices.Grow(b.prepared[:0], len(b.lines))[:len(b.lines)]
+	previous := ""
 	for k, line := range b.lines {
-		b.prepared[k] = prepareIndexLine(b.buf[line.start:line.end])
+		p := &b.prepared[k]
+		*p = prepareIndexLineAfter(b.buf[line.start:line.end], previous)
+		switch p.state {
+		case lineMessage:
+			previous = p.base.ID
+		case lineEntry:
+			previous = p.entry.Base().ID
+		}
 	}
 }
 
 // 重置批状态供复用（保留已分配的容器）。
 func (b *lineBatch) reset() {
 	clear(b.prepared)
-	b.buf, b.lines, b.prepared, b.err, b.done = b.buf[:0], b.lines[:0], b.prepared[:0], nil, make(chan struct{})
+	if cap(b.buf) > maxRetainedLineBuffer {
+		b.buf = nil
+	} else {
+		b.buf = b.buf[:0]
+	}
+	b.lines, b.prepared, b.err, b.done = b.lines[:0], b.prepared[:0], nil, make(chan struct{})
 }
 
 // indexLine adds the record of one line after the header as newSessionFromEntries adds a decoded record. A message or custom message is not
-// kept decoded; setBranchLocked reads back the ones the active context needs.
+// kept decoded; setBranchLocked reads back the ones the active context needs. The leaf is the id of the line before it.
 // 行索引登记：需要的行解码保留；setBranchLocked 按需回读。
 func (s *Session) indexLine(line []byte, off int64) error {
-	prepared := prepareIndexLine(line)
+	previous := ""
+	if s.leafID != nil {
+		previous = *s.leafID
+	}
+	prepared := prepareIndexLineAfter(line, previous)
 	return s.applyIndexLine(&prepared, line, off)
 }
 
@@ -608,7 +750,7 @@ type preparedLine struct {
 	state preparedLineState
 	// base is a message's base members, and slot its slot without a cold part.
 	base SessionEntryBase
-	slot entrySlot
+	slot pendingSlot
 	// account is the accounting decode of a message, added to the stats when counted.
 	account sessionAccountingEntry
 	counted bool
@@ -630,27 +772,35 @@ const (
 
 // prepareIndexLine reads what indexing line needs from the line alone. One decode serves the base members and the accounting when both
 // decode; otherwise each decodes on its own, as the full load does.
-// 索引行的预处理：共享解码的行一次解码，其余各自解码。
-func prepareIndexLine(line []byte) preparedLine {
+func prepareIndexLine(line []byte) preparedLine { return prepareIndexLineAfter(line, "") }
+
+// prepareIndexLineAfter is prepareIndexLine for a line that follows the line whose id is previous (see walkIndexProbeAfter).
+// 索引行的预处理：共享解码的行一次解码，其余各自解码；previous 供
+// walkIndexProbeAfter 判定 parentId 自引用等行内关系。
+func prepareIndexLineAfter(line []byte, previous string) preparedLine {
 	if !jsonvalid.Valid(line) {
 		// JSON.parse throws on the line, so the load skips it.
 		return preparedLine{}
 	}
-	probe, ok := walkIndexProbe(line)
+	probe, ok := walkIndexProbeAfter(line, previous)
 	var err error
 	if !ok {
-		err = json.Unmarshal(line, &probe)
+		// The decoder takes the probe's address, so it decodes into a probe of its own: probe itself stays off the heap for the lines the walk reads.
+		var decoded indexProbe
+		if err = json.Unmarshal(line, &decoded); err == nil {
+			probe = decoded
+		}
 	}
-	if err == nil && (probe.Type == "message" || probe.Type == "custom_message") {
+	if err == nil && isLazyIndexedType(probe.Type) {
 		if timestamp, ok := rawJSONString(probe.Timestamp); ok {
 			base := sessionentry.WithJSValues(line, SessionEntryBase{Type: probe.Type, ID: probe.ID, ParentID: probe.ParentID, Timestamp: timestamp})
 			return prepareMessageLine(base, probe.sessionAccountingEntry, true, line)
 		}
 	}
-	// A record the probe read as another entry type decodes once, as that type: its type is not a message's, and not the header's.
-	other := err == nil && probe.Type != "message" && probe.Type != "custom_message" && probe.Type != "session"
+	// A record the probe read as another entry type decodes once, as that type: its type is not lazily indexed, and not the header's.
+	other := err == nil && !isLazyIndexedType(probe.Type) && probe.Type != "session"
 	var base SessionEntryBase
-	if !other && json.Unmarshal(line, &base) == nil && (base.Type == "message" || base.Type == "custom_message") {
+	if !other && json.Unmarshal(line, &base) == nil && isLazyIndexedType(base.Type) {
 		var account sessionAccountingEntry
 		decoded := json.Unmarshal(line, &account) == nil
 		return prepareMessageLine(sessionentry.WithJSValues(line, base), account, decoded, line)
@@ -670,7 +820,12 @@ func prepareIndexLine(line []byte) preparedLine {
 	return preparedLine{state: lineEntry, entry: entry}
 }
 
-// prepareMessageLine prepares a message or custom message line, which the index keeps without its body. account is its accounting decode,
+// isLazyIndexedType reports whether streamSessionFile indexes lines of typ by file offset and metadata without decoding and retaining their body.
+func isLazyIndexedType(typ string) bool {
+	return typ == typeMessage || typ == typeCustomMessage || typ == typeCustom || typ == typeBranchSummary
+}
+
+// prepareMessageLine prepares a lazily indexed entry line (message, custom_message, custom, or branch_summary), which the index keeps without its body. account is its accounting decode,
 // when decoded. The /tree search text is read when /tree first needs it (indexSearchTexts, after the selector's first paint), not here.
 // 消息行的预处理：/tree 搜索文本等惰性字段按需再算。
 func prepareMessageLine(base SessionEntryBase, account sessionAccountingEntry, decoded bool, line []byte) preparedLine {
@@ -690,6 +845,18 @@ func prepareMessageLine(base SessionEntryBase, account sessionAccountingEntry, d
 	return p
 }
 
+// applyStreamedIndexLine adds an oversized custom record that was validated and hashed in streaming mode without buffering its full line.
+func (s *Session) applyStreamedIndexLine(p *preparedLine, off, lineLen int64) error {
+	if p == nil || p.state != lineMessage {
+		return nil
+	}
+	slot := p.slot
+	s.locateHashedLocked(&slot.entrySlot, off, lineLen, p.hash)
+	s.noteTimestampLocked(s.appendSlotLocked(slot, p.base.ParentID, nil), p.base.Timestamp)
+	s.setLeafInPlace(p.base.ID)
+	return nil
+}
+
 // applyIndexLine adds the prepared record of line, at off in the file, to the index.
 // 把 line 的预处理记录（文件偏移 off）并入索引。
 func (s *Session) applyIndexLine(p *preparedLine, line []byte, off int64) error {
@@ -699,12 +866,12 @@ func (s *Session) applyIndexLine(p *preparedLine, line []byte, off int64) error 
 			s.stats.addDecoded(p.account, p.base.Type)
 		}
 		slot := p.slot
-		s.locateHashedLocked(&slot, off, len(line), p.hash)
+		s.locateHashedLocked(&slot.entrySlot, off, int64(len(line)), p.hash)
 		if slot.role() == "assistant" {
 			slot.facts = s.storeFactsLocked(p.facts)
 		}
 		s.noteTimestampLocked(s.appendSlotLocked(slot, p.base.ParentID, line), p.base.Timestamp)
-		s.leafID = leafOf(p.base.ID)
+		s.setLeafInPlace(p.base.ID)
 	case lineEntry:
 		entry := p.entry
 		base := entry.Base()
@@ -712,12 +879,23 @@ func (s *Session) applyIndexLine(p *preparedLine, line []byte, off int64) error 
 			s.stats.add(entry.Raw(), base.Type)
 		}
 		s.noteNameLocked(entry.Raw(), base.Type)
-		slot := newSlot(compactionWithoutRecord(entry, line))
-		s.locateLocked(&slot, off, line)
+		slot := newSlot(entryWithoutRedundantRecord(entry, line))
+		s.locateLocked(&slot.entrySlot, off, line)
 		s.addSlotLocked(slot, base.ParentID, line)
 		s.leafID = leafOf(base.ID)
 	}
 	return nil
+}
+
+// setLeafInPlace is s.leafID = leafOf(id) without allocating the leaf: the pointer is to s.leafStore, which the next line overwrites. It is
+// for indexing a file, whose load ends by detaching leafID (streamSessionFileBatched); nothing holds the leaf before then.
+func (s *Session) setLeafInPlace(id string) {
+	if sessionentry.IsNull(id) {
+		s.leafID = nil
+		return
+	}
+	s.leafStore = id
+	s.leafID = &s.leafStore
 }
 
 // accountsRecord reports whether the session accounting reads a record of entryType (sessionAccountingAccumulator.addDecoded); a record of
@@ -748,9 +926,8 @@ func rawJSONString(raw json.RawMessage) (string, bool) {
 	if len(raw) == 0 || string(raw) == "null" {
 		return "", true
 	}
-	var value string
-	if raw[0] != '"' || json.Unmarshal(raw, &value) != nil {
+	if raw[0] != '"' {
 		return "", false
 	}
-	return value, true
+	return decodeJSONString(raw)
 }

@@ -1,6 +1,8 @@
 // 中文导读：扩展 UI 阶段（agent-session-runtime.ts emitBeforeSwitch）。对应上游 upstream agent-session-runtime.ts emitBeforeSwitch。
 package codingagent
 
+// Ports packages/coding-agent/src/modes/interactive/interactive-mode.ts (session start, before-switch and before-fork extension UI phase).
+
 import (
 	"context"
 	"encoding/json"

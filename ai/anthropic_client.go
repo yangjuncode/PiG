@@ -6,6 +6,8 @@ package ai
 // Anthropic subscription (OAuth) tokens, plus the ANTHROPIC_AUTH_TOKEN bearer
 // branch of providers/anthropic.ts anthropicApiKeyAuth().resolve.
 
+// Ports packages/ai/src/api/anthropic-messages.ts (createClient, getBetaFeatures, isOAuthToken and the Claude Code tool-name mapping).
+
 import (
 	"context"
 	"encoding/json"
@@ -19,7 +21,7 @@ import (
 
 // claudeCodeVersion is the Claude Code release named in the user-agent of
 // OAuth-token requests.
-const claudeCodeVersion = "2.1.280"
+const claudeCodeVersion = "2.1.322"
 
 // claudeCodeSystemPrompt is the first system block of every OAuth-token request.
 const claudeCodeSystemPrompt = "You are Claude Code, Anthropic's official CLI for Claude."
@@ -272,6 +274,8 @@ type anthropicBetaInputs struct {
 	// nativeToolChanges reports that the request carries tool_addition or
 	// tool_removal blocks and deferred tool declarations.
 	nativeToolChanges bool
+	// messageThreads reports that the session uses message threads.
+	messageThreads bool
 }
 
 // getBetaFeatures mirrors upstream getBetaFeatures. A configured anthropic-beta
@@ -319,6 +323,9 @@ func getBetaFeatures(modelHeaders, optionsHeaders anthropicHeaders, inputs anthr
 	}
 	if inputs.nativeToolChanges {
 		features = append(features, inlineToolsBeta)
+	}
+	if inputs.messageThreads {
+		features = append(features, messageThreadsBeta)
 	}
 	return uniqueStrings(features)
 }

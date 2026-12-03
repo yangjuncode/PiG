@@ -8,6 +8,9 @@
 // pig-specific: upstream's interactive-mode.ts creates these inline;
 // pig needs a separate type because the UIContext interface lives in
 // coding/extension/ and the TUI lives in internal/.
+//
+// Ports packages/coding-agent/src/modes/interactive/interactive-mode.ts (createExtensionUIContext).
+// Ports packages/coding-agent/src/modes/interactive/components/extension-selector.ts (dialogTimeout: the timeout option that starts the selector's countdown).
 
 // 中文导读：extension.UIContext 到真实 TUI 的桥接。
 package codingagent
@@ -16,7 +19,6 @@ import (
 	"context"
 	"fmt"
 	"math"
-	"os"
 	"reflect"
 	"slices"
 	"sync"
@@ -36,6 +38,9 @@ import (
 // dispatched here via the UIBridge.
 type ExtUIContext struct {
 	m *InteractiveMode
+	// commit, when set, runs on the owner loop as a dialog this context opens resolves with a choice, before the dialog closes and before the
+	// paint that follows the key. It belongs to those dialogs alone: a dialog another context opens, stacked over or under them, never runs it.
+	commit func(choice string)
 }
 
 type specialLinesComponent struct {
@@ -272,10 +277,13 @@ func dialogTimeout(opts extension.ExtensionUIDialogOptions) time.Duration {
 	// The countdown shows whole seconds; a timeout beyond Duration's range
 	// counts down from its largest.
 	longest := time.Duration(math.MaxInt64) - time.Second
+	//portlint:allow numbers clamp of a timeout beyond Duration's range (about 292 years); CountdownTimer has no such bound but the countdown cannot reach it either
 	if timeout >= float64(longest/time.Millisecond) {
 		return longest
 	}
-	return time.Duration(timeout * float64(time.Millisecond))
+	// A fraction of a nanosecond past a whole second still counts the next second down (Math.ceil(timeoutMs / 1000)).
+	//portlint:allow numbers timeout is below longest here, so the product is within Duration's range and ceiled; the countdown shows whole seconds
+	return time.Duration(math.Ceil(timeout * float64(time.Millisecond)))
 }
 
 func (u *ExtUIContext) runDialog(
@@ -321,6 +329,10 @@ func (u *ExtUIContext) runDialog(
 				return
 			}
 			pending = false
+			// pig divergence (D270): the tree prompt's choice holds the frames of its close.
+			if commit := u.commit; commit != nil && !cancelled {
+				commit(value)
+			}
 			u.m.finishExtensionDialog(dialog)
 			resultCh <- extensionDialogResult{value: value, cancelled: cancelled}
 		}
@@ -385,16 +397,18 @@ func (u *ExtUIContext) runDialog(
 // standalone ExtensionSelectorComponent (NO filter input, fixed
 // title row, fixed hint row). A positive opts timeout counts down in the
 // title and cancels the selector when it expires.
-func (u *ExtUIContext) Select(ctx context.Context, title string, options []string, opts extension.ExtensionUIDialogOptions) (string, error) {
-	return u.selectWithStatus(ctx, title, options, opts, BlockedStatus{Kind: tui.ProgramStatusKindQuestion, Message: title})
+func dialogBlockedKind(kind, fallback tui.ProgramStatusKind) tui.ProgramStatusKind {
+	if kind != "" {
+		return kind
+	}
+	return fallback
 }
 
-// selectWithStatus is showExtensionSelector(title, options, opts, blocked): blocked is what the program reports while the selector waits.
-func (u *ExtUIContext) selectWithStatus(ctx context.Context, title string, options []string, opts extension.ExtensionUIDialogOptions, blocked BlockedStatus) (string, error) {
+func (u *ExtUIContext) Select(ctx context.Context, title string, options []string, opts extension.ExtensionUIDialogOptions) (string, error) {
 	sel := tui.NewExtensionSelectorComponent(title, options, nil, nil, tui.ExtensionSelectorOptions{OnToggleToolsExpanded: u.m.toggleAllTools})
 	return u.runDialog(ctx, sel, sel.HandleInput, func() (string, bool, bool) {
 		return sel.SelectedValue(), sel.Done(), sel.Cancelled()
-	}, dialogCountdown{timeout: dialogTimeout(opts), start: sel.StartCountdown, dispose: sel.Dispose}, blocked)
+	}, dialogCountdown{timeout: dialogTimeout(opts), start: sel.StartCountdown, dispose: sel.Dispose}, DialogBlockedStatus(dialogBlockedKind(opts.BlockedKind, tui.ProgramStatusKindQuestion), title))
 }
 
 // Confirm shows a Yes/No selector. Mirrors upstream's
@@ -404,7 +418,9 @@ func (u *ExtUIContext) Confirm(ctx context.Context, title, message string, opts 
 	if message != "" {
 		prompt = title + "\n" + message
 	}
-	result, err := u.selectWithStatus(ctx, prompt, []string{"Yes", "No"}, opts, BlockedStatus{Kind: tui.ProgramStatusKindPermission, Message: title})
+	confirmOpts := opts
+	confirmOpts.BlockedKind = dialogBlockedKind(opts.BlockedKind, tui.ProgramStatusKindPermission)
+	result, err := u.Select(ctx, prompt, []string{"Yes", "No"}, confirmOpts)
 	if err != nil {
 		return false, err
 	}
@@ -419,7 +435,7 @@ func (u *ExtUIContext) Input(ctx context.Context, title, placeholder string, opt
 	input := tui.NewExtensionInputComponent(title, placeholder, nil, nil)
 	return u.runDialog(ctx, input, input.HandleInput, func() (string, bool, bool) {
 		return input.Text(), input.Done(), input.Cancelled()
-	}, dialogCountdown{timeout: dialogTimeout(opts), start: input.StartCountdown, dispose: input.Dispose}, BlockedStatus{Kind: tui.ProgramStatusKindQuestion, Message: title})
+	}, dialogCountdown{timeout: dialogTimeout(opts), start: input.StartCountdown, dispose: input.Dispose}, DialogBlockedStatus(dialogBlockedKind(opts.BlockedKind, tui.ProgramStatusKindQuestion), title))
 }
 
 // Editor shows a multi-line editor in the editor slot. Mirrors upstream's
@@ -433,12 +449,12 @@ func (u *ExtUIContext) Editor(ctx context.Context, title, prefill string) (strin
 		func() { done, cancelled = true, true },
 		nil, u.m.externalEditorCommand())
 	ed.SetFocused(true)
-	ed.SetExternalEditor(func(command, content string, apply func(string)) {
-		u.m.openExternalEditorBuffer(ctx, command, content, apply)
+	ed.SetExternalEditor(func(command, content string, apply func(string), report func(string)) {
+		u.m.openExternalEditorBuffer(ctx, command, content, apply, report)
 	})
 	return u.runDialog(ctx, ed, ed.HandleInput, func() (string, bool, bool) {
 		return value, done, cancelled
-	}, dialogCountdown{}, BlockedStatus{Kind: tui.ProgramStatusKindQuestion, Message: title})
+	}, dialogCountdown{}, DialogBlockedStatus(tui.ProgramStatusKindQuestion, title))
 }
 
 // ─── Notifications & Status ──────────────────────────────────────────────────
@@ -453,11 +469,11 @@ func (u *ExtUIContext) Notify(message, kind string) {
 func (m *InteractiveMode) showExtensionNotify(message, notifyType string) {
 	switch notifyType {
 	case "error":
-		m.showError(message)
+		m.showErrorFrom(message, "extension")
 	case "warning":
-		m.showWarning(message)
+		m.showWarningFrom(message, "extension")
 	default:
-		m.showStatus(message)
+		m.showStatusFrom(message, "extension")
 	}
 }
 
@@ -687,9 +703,7 @@ func (m *InteractiveMode) setBuiltInHeader(expanded bool) {
 }
 
 func (u *ExtUIContext) SetTitle(title string) {
-	if u.m.tuiInst != nil {
-		_, _ = fmt.Fprintf(os.Stdout, "\033]0;%s\007", title)
-	}
+	u.m.setTerminalTitle(title)
 }
 
 // RunRemoteOverlay mounts remote custom UI as an overlay or editor-slot replacement and waits for its result. The owner loop mounts the component and transfers renderer focus; this caller drains its modal input lease off-loop while the component has focus. Normal completion restores the editor slot and focus before returning.
@@ -708,14 +722,32 @@ func (u *ExtUIContext) RunRemoteOverlay(opts extension.RemoteOverlayOptions, hos
 		if opts.Overlay || u.m.layout == nil {
 			h := u.m.tuiInst.ShowOverlay(overlay, remoteOverlayTUIOptions(opts))
 			u.bindOverlayControls(overlay, h, runOnOwner)
-			// upstream: interactive-mode.ts:2999 close() hides this overlay through its own handle, not the topmost one (Pi #10999).
-			cleanup = h.Hide
+			// upstream: interactive-mode.ts removeOverlay hides this overlay through its own handle, not the topmost one (Pi #10999),
+			// and clears the blocked status of an overlay that opted in. Reset removes it too, so a later cleanup finds it gone.
+			source := ""
+			if opts.Blocked != nil {
+				source = u.m.nextBlockingOverlaySource()
+			}
+			remove := func() {
+				if !u.m.deleteExtensionOverlay(h) {
+					return
+				}
+				h.Hide()
+				if source != "" {
+					u.m.programStatusReporter().SetBlocked(source, nil)
+				}
+			}
+			u.m.addExtensionOverlay(h, remove)
+			if source != "" {
+				u.m.programStatusReporter().SetBlocked(source, blockedStatusOf(opts.Blocked))
+			}
+			cleanup = remove
 		} else {
 			// Match upstream ctx.ui.custom(): the component joins the editor-slot dialog stack directly
 			// rather than being wrapped in a second modal shell (interactive-mode.ts pushExtensionDialog).
 			// upstream: showExtensionCustom restoreEditor puts back the editor text saved when the component opened.
-			savedText := u.m.editor.Text()
-			entry := &extensionDialog{component: overlay}
+			savedText := u.m.editor.GetExpandedText()
+			entry := &extensionDialog{component: overlay, blocked: blockedStatusOf(opts.Blocked)}
 			u.m.pushExtensionDialog(entry)
 			cleanup = func() {
 				u.m.removeExtensionDialog(entry)
@@ -732,6 +764,14 @@ func (u *ExtUIContext) RunRemoteOverlay(opts extension.RemoteOverlayOptions, hos
 	case <-ctx.Done():
 		return nil, false
 	}
+	// The call's own end and a retire of the overlay (Retire) both take the component off the screen; whichever comes first does, once.
+	cleanup = sync.OnceFunc(cleanup)
+	overlay.setRetire(func() {
+		runOnOwner(ctx, func() {
+			cleanup()
+			u.m.tuiInst.Render()
+		})
+	})
 	defer func() {
 		done := make(chan struct{})
 		runOnOwner(ctx, func() {
@@ -846,6 +886,9 @@ func (u *ExtUIContext) newRemoteOverlay(host extension.RemoteOverlayHost) *custo
 		if mouse, ok := host.(extension.RemoteOverlayMouseHost); ok {
 			overlay.SetOnMouse(mouse.OnMouse)
 		}
+		if viewport, ok := host.(extension.RemoteOverlayViewportHost); ok {
+			overlay.SetCapturesViewportInput(viewport.CapturesViewportInput)
+		}
 	}
 	overlay.onFocus = func(focused bool) { overlay.setInputActive(u.m, focused) }
 	return overlay
@@ -864,8 +907,13 @@ func (u *ExtUIContext) remoteOwnerLoop() (context.Context, func(context.Context,
 // that gains and loses it; published is the focus the extension assumes at mount.
 func (u *ExtUIContext) serveRemoteInput(ctx context.Context, runOnOwner func(context.Context, func()), overlay *customOverlay, host extension.RemoteOverlayHost, published bool) bool {
 	focusHost, _ := host.(extension.RemoteOverlayFocusHost)
+	invalidateHost, _ := host.(extension.RemoteOverlayInvalidateHost)
 	for !overlay.Done() {
 		inputCh, changed := overlay.inputRoute()
+		// Pi's TUI.invalidate reaches the component (tui.ts:951-954): each invalidation the owner loop counted is published here.
+		if n := overlay.takeInvalidations(); n > 0 && invalidateHost != nil {
+			invalidateHost.OnInvalidate(n)
+		}
 		if focused := inputCh != nil; focusHost != nil && focused != published {
 			published = focused
 			focusHost.OnFocus(focused)
@@ -899,23 +947,53 @@ func (u *ExtUIContext) serveRemoteInput(ctx context.Context, runOnOwner func(con
 
 // ─── Editor access ───────────────────────────────────────────────────────────
 
+// PasteToEditor simulates bracketed paste into the editor on the owner loop
+// and requests a coalesced render (upstream interactive-mode.ts pasteToEditor,
+// Pi 8c1afaae5). When runCtx is active it waits for the owner loop to apply
+// the edit so a following call on the same extension lane (e.g. getEditorText)
+// observes the updated editor snapshot without racing tui.Editor.
 func (u *ExtUIContext) PasteToEditor(text string) {
-	if u.m.editor != nil {
-		// Simulate bracketed paste per upstream
-		u.m.editor.HandleInput("\x1b[200~" + text + "\x1b[201~")
-		if u.m.tuiInst != nil {
-			u.m.tuiInst.Render()
+	apply := func() {
+		if u.m.editor != nil {
+			// Simulate bracketed paste per upstream
+			u.m.editor.HandleInput("\x1b[200~" + text + "\x1b[201~")
+			if u.m.tuiInst != nil {
+				u.m.requestRender()
+			}
 		}
 	}
+	if u.m.runCtx == nil {
+		apply()
+		return
+	}
+	_ = u.m.runOnMainAndWait(u.m.runCtx, func() error {
+		apply()
+		return nil
+	})
 }
 
+// SetEditorText replaces the editor text on the owner loop and requests a
+// coalesced render (upstream interactive-mode.ts setEditorText, Pi 8c1afaae5).
+// When runCtx is active it waits for the owner loop to apply the edit so a
+// following call on the same extension lane observes the updated editor text
+// without racing tui.Editor.
 func (u *ExtUIContext) SetEditorText(text string) {
-	if u.m.editor != nil {
-		u.m.editor.SetText(text)
-		if u.m.tuiInst != nil {
-			u.m.tuiInst.Render()
+	apply := func() {
+		if u.m.editor != nil {
+			u.m.editor.SetText(text)
+			if u.m.tuiInst != nil {
+				u.m.requestRender()
+			}
 		}
 	}
+	if u.m.runCtx == nil {
+		apply()
+		return
+	}
+	_ = u.m.runOnMainAndWait(u.m.runCtx, func() error {
+		apply()
+		return nil
+	})
 }
 
 // GetEditorText reads owner-published expanded text after binding, including paste contents. Before binding the caller owns the editor directly.

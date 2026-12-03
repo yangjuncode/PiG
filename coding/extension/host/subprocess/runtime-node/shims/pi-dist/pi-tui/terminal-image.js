@@ -2,6 +2,7 @@ import { execSync } from "node:child_process";
 import { homedir } from "node:os";
 import { isAbsolute } from "node:path";
 import { pathToFileURL } from "node:url";
+import { visibleWidth } from "../../pi-tui-utils-lazy.mjs";
 let cachedCapabilities = null;
 let capabilityOverrides = {};
 // Default cell dimensions - updated by TUI when terminal responds to query
@@ -54,9 +55,13 @@ function detectCapabilitiesFromEnvironment(tmuxForwardsHyperlink) {
     if (termProgram === "herdr") {
         return { images: "kitty", trueColor: hasTrueColorHint, hyperlinks: true };
     }
-    // Rex supports OSC 8 hyperlinks and only partially implements the Kitty graphics protocol
-    // (no Unicode placeholders), but enough to support Pi.
     if (termProgram === "rex") {
+        return { images: "kitty", trueColor: true, hyperlinks: true };
+    }
+    // Orca supports Kitty graphics but only advertises it through ORCA_IMAGE_PROTOCOL. Require
+    // both signals so Orca releases predating that advertisement keep the text fallback instead
+    // of reserving image rows that nothing renders.
+    if (termProgram === "orca" && process.env.ORCA_IMAGE_PROTOCOL === "kitty") {
         return { images: "kitty", trueColor: true, hyperlinks: true };
     }
     if (process.env.KITTY_WINDOW_ID || termProgram === "kitty") {
@@ -78,7 +83,10 @@ function detectCapabilitiesFromEnvironment(tmuxForwardsHyperlink) {
     if (process.env.WT_SESSION) {
         return { images: null, trueColor: true, hyperlinks: true };
     }
-    if (termProgram === "alacritty" || termProgram === "vscode" || termProgram === "zed") {
+    // Alacritty does not set TERM_PROGRAM. It sets TERM=alacritty when its terminfo entry is
+    // installed (otherwise xterm-256color) and ALACRITTY_WINDOW_ID on Unix and macOS.
+    const isAlacritty = termProgram === "alacritty" || term.startsWith("alacritty") || process.env.ALACRITTY_WINDOW_ID;
+    if (isAlacritty || termProgram === "vscode" || termProgram === "zed") {
         return { images: null, trueColor: true, hyperlinks: true };
     }
     if (terminalEmulator === "jetbrains-jediterm") {
@@ -157,13 +165,50 @@ export function isImageLine(line) {
     return line.includes(KITTY_PREFIX) || line.includes(ITERM2_PREFIX);
 }
 /**
- * Generate a random image ID for Kitty graphics protocol.
+ * Return the cells an image line draws over. Kitty places the image at the line and extends it
+ * downward; iTerm2 lines move the cursor up before drawing, so the image ends at the line.
+ */
+export function getImageLineExtent(line) {
+    const kittyStart = line.indexOf(KITTY_PREFIX);
+    if (kittyStart !== -1) {
+        const controls = /\x1b_G([^;]*);/.exec(line)?.[1] ?? "";
+        const columnValue = /(?:^|,)c=(\d+)(?:,|$)/.exec(controls)?.[1];
+        const columns = columnValue === undefined
+            ? getRegisteredKittyImageMetadataFromControls(controls)?.columns
+            : Number.parseInt(columnValue, 10);
+        const startCol = visibleWidth(line.slice(0, kittyStart));
+        const rows = getKittyImagePlacementRows(line) ?? 1;
+        return { firstRow: 0, lastRow: rows - 1, startCol, endCol: startCol + (columns ?? Infinity) };
+    }
+    const iterm2Start = line.indexOf(ITERM2_PREFIX);
+    if (iterm2Start === -1)
+        return undefined;
+    const before = line.slice(0, iterm2Start);
+    const moveUp = /\x1b\[(\d+)A$/.exec(before);
+    // Only a plain cell count is a known width; `auto`, pixel and percent widths depend on the image.
+    const columnValue = /[;=]width=(\d+)[;:]/.exec(line.slice(iterm2Start))?.[1];
+    // visibleWidth counts the cursor-up sequence as text, so measure only what precedes it.
+    const startCol = visibleWidth(moveUp ? before.slice(0, moveUp.index) : before);
+    return {
+        firstRow: moveUp ? -Number.parseInt(moveUp[1], 10) : 0,
+        lastRow: 0,
+        startCol,
+        endCol: startCol + (columnValue === undefined ? Infinity : Number.parseInt(columnValue, 10)),
+    };
+}
+/** Remove Kitty and iTerm2 image sequences, including iTerm2's cursor-up prefix, keeping the text. */
+export function stripImageSequences(line) {
+    return line.replace(/\x1b_G[^\x1b]*\x1b\\/g, "").replace(/(?:\x1b\[\d+A)?\x1b\]1337;File=[^\x07]*\x07/g, "");
+}
+/**
+ * Generate a random image ID in [1, 0x7fffffff] for Kitty graphics protocol.
  * Uses random IDs to avoid collisions between different module instances
  * (e.g., main app vs extensions).
  */
 export function allocateImageId() {
-    // Use random ID in range [1, 0xffffffff] to avoid collisions
-    return Math.floor(Math.random() * 0xfffffffe) + 1;
+    // Konsole parses Kitty graphics keys as signed 32-bit integers. Larger IDs read as 0, so the image
+    // is never stored and `d=I` deletes every such placement (#12548).
+    return Math.floor(Math.random() * 0x7fffffff) + 1;
 }
 export function encodeKitty(base64Data, options = {}) {
     const CHUNK_SIZE = 4096;
@@ -237,8 +282,12 @@ export function encodeITerm2(base64Data, options = {}) {
 }
 const kittyImageMetadata = new Map();
 let kittyTransmissionGeneration = 0;
+// Tallest registered image. Bounds backward searches for image lines above a
+// viewport: no image line further up than this can reach into it.
+let maxKittyImageRows = 0;
 export function registerKittyImageMetadata(metadata) {
     kittyTransmissionGeneration += 1;
+    maxKittyImageRows = Math.max(maxKittyImageRows, metadata.rows);
     kittyImageMetadata.delete(metadata.imageId);
     kittyImageMetadata.set(metadata.imageId, { ...metadata, transmissionGeneration: kittyTransmissionGeneration });
     if (kittyImageMetadata.size > 1000) {
@@ -246,6 +295,10 @@ export function registerKittyImageMetadata(metadata) {
         if (oldestImageId !== undefined)
             kittyImageMetadata.delete(oldestImageId);
     }
+}
+/** Return the row height of the tallest Kitty image registered so far. */
+export function getMaxKittyImageRows() {
+    return maxKittyImageRows;
 }
 function getRegisteredKittyImageMetadataFromControls(controls) {
     const imageId = /(?:^|,)i=(\d+)(?:,|$)/.exec(controls)?.[1];
@@ -563,6 +616,8 @@ export function renderImage(base64Data, imageDimensions, options = {}) {
     }
     return null;
 }
+/** Longest URL that {@link hyperlink} wraps in an OSC 8 sequence. Real links are far shorter. */
+const MAX_HYPERLINK_URL_LENGTH = 8192;
 /**
  * Wrap text in an OSC 8 hyperlink sequence.
  * The text is rendered as a clickable hyperlink in terminals that support OSC 8
@@ -570,10 +625,16 @@ export function renderImage(base64Data, imageDimensions, options = {}) {
  * In terminals that do not support OSC 8, the escape sequences are ignored
  * and only the plain text is displayed.
  *
+ * URLs longer than {@link MAX_HYPERLINK_URL_LENGTH} are not linked: wrapping re-opens the link on
+ * every line with the full URL, so a multi-megabyte URL would grow memory quadratically.
+ *
  * @param text - The visible text to display
  * @param url - The URL to link to
  */
 export function hyperlink(text, url) {
+    if (url.length > MAX_HYPERLINK_URL_LENGTH) {
+        return text;
+    }
     return `\x1b]8;;${url}\x1b\\${text}\x1b]8;;\x1b\\`;
 }
 /** Shorten home-prefixed absolute paths to ~/... for compact display. */

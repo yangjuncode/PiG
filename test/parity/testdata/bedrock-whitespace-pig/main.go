@@ -10,6 +10,7 @@ import (
 	"os"
 
 	"github.com/MichaelKinsy/PiG/ai"
+	"github.com/MichaelKinsy/PiG/ai/providers/bedrock"
 )
 
 type inputCase struct{ Name, Text string }
@@ -36,7 +37,11 @@ func main() {
 	for _, model := range []string{"anthropic.claude-sonnet-4-5-20250929-v1:0", "amazon.nova-lite-v1:0"} {
 		for _, tc := range cases {
 			messages := probe(model, tc.Text)
-			if err := json.NewEncoder(os.Stdout).Encode(map[string]any{"model": model, "case": tc.Name, "messages": messages}); err != nil {
+			if err := json.NewEncoder(os.Stdout).Encode(struct {
+				Model    string          `json:"model"`
+				Case     string          `json:"case"`
+				Messages json.RawMessage `json:"messages"`
+			}{model, tc.Name, messages}); err != nil {
 				panic(err)
 			}
 		}
@@ -56,7 +61,7 @@ func probe(model, text string) json.RawMessage {
 		_, _ = io.WriteString(w, `{"message":"captured request"}`)
 	}))
 	defer server.Close()
-	provider := ai.NewBedrockProvider(model, server.URL)
+	provider := bedrock.NewBedrockProvider(model, server.URL)
 	defer func() { _ = provider.Close() }()
 	request := ai.Context{Messages: []ai.Message{
 		ai.UserMessage{Content: ai.UserText(text)},

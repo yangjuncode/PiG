@@ -17,6 +17,7 @@ import (
 	"github.com/MichaelKinsy/PiG/coding/extension/host/inproc"
 	"github.com/MichaelKinsy/PiG/internal/jsstring"
 	"github.com/MichaelKinsy/PiG/internal/pigstrip"
+	"github.com/MichaelKinsy/PiG/internal/sortx"
 	"github.com/MichaelKinsy/PiG/tui"
 	"github.com/MichaelKinsy/PiG/tui/widthx"
 )
@@ -86,7 +87,7 @@ type ReloadDiag struct {
 	Themes       int
 	// Diagnostics is one human-readable line per warning/error gathered
 	// during reload. Mirrors upstream's `[Extension issues]`,
-	// `[Skill conflicts]`, `[Prompt conflicts]` sections.
+	// `[Skill warnings]`, `[Prompt conflicts]` sections.
 	Diagnostics []string
 	// Cells is the placement summary produced by the subprocess host. Empty
 	// when no subprocess host is active (e.g. headless commands).
@@ -228,6 +229,8 @@ type SlashContext struct {
 	// reports whether session_before_switch cancelled the switch. Mirrors
 	// upstream runtimeHost.importFromJsonl.
 	ImportSession func(inputPath, cwdOverride string) (cancelled bool, err error)
+	// ForkSession forks the session at sourcePath into cwd and switches to the fork (Pi switchToForkedSession); it returns the status Pi shows, and whether an extension vetoed the switch.
+	ForkSession func(sourcePath, cwd string) (status string, cancelled bool, err error)
 
 	// Manual context compaction.
 	// CompactSession triggers a manual compact on the current session.
@@ -245,6 +248,11 @@ type SlashContext struct {
 	ShowTrustSelector func(TrustSelectorOptions) (TrustSelection, bool)
 	// ShowExtensionEditor returns the text and true, or ("", false) when the editor is dismissed (Esc).
 	ShowExtensionEditor func(title, prefill string) (string, bool)
+	// HoldFramesOnChoice arms the owner loop to hold its frames when the next dialog resolves with a choice for which holdFor returns true,
+	// before the dialog closes and the paint that follows its key; the navigation that follows releases them when it returns. A later call
+	// replaces holdFor, and nil ends the arrangement and releases any hold. A tree navigation uses it so the first frame after its prompt is
+	// the fork point.
+	HoldFramesOnChoice func(holdFor func(choice string) bool)
 	// ShowBugReportSelector and ShowBugReportEditor are the /bug prompts. Upstream's bug-report.ts builds its own
 	// ExtensionSelectorComponent (with a description under the title) and ExtensionEditorComponent in the editor slot, outside
 	// the dialog stack, and reports no blocked status. Each returns the choice or text and true, or ("", false) on Esc.
@@ -515,7 +523,7 @@ func (r *SlashRegistry) All() []HelpCommandInfo {
 			Source:      SlashSourceExtension,
 		})
 	}
-	slices.SortFunc(out, func(a, b HelpCommandInfo) int { return cmp.Compare(a.Name, b.Name) })
+	sortx.Func(out, func(a, b HelpCommandInfo) int { return cmp.Compare(a.Name, b.Name) })
 	return out
 }
 
@@ -662,7 +670,7 @@ func defaultBuiltins() []BuiltinSlashCommand {
 		{Name: "thinking", Description: "Set thinking level", ArgumentHint: "<level>", TakesArguments: true, Handler: thinkingHandler},
 		{Name: "scoped-models", Description: "Enable/disable models for Ctrl+P cycling", Handler: scopedModelsHandler},
 		{Name: "export", Description: "Export session (HTML default, or specify path: .html/.jsonl)", TakesArguments: true, Handler: exportHandler},
-		{Name: "import", Description: "Import and resume a session from a JSONL file", TakesArguments: true, Handler: importHandler},
+		{Name: "import", Description: "Import a JSONL session, preserving its ID and working directory", TakesArguments: true, Handler: importHandler},
 		// pig divergence (D64): PiG shares through its own expiring gateway, not a GitHub gist.
 		{Name: "share", Description: "Share session with an unlisted 30-day link", Handler: shareHandler},
 		// pig divergence (D62): /bug exports a local archive for a PiG issue; it never uploads.
@@ -679,7 +687,7 @@ func defaultBuiltins() []BuiltinSlashCommand {
 		{Name: "logout", Description: "Remove provider authentication", Handler: logoutHandler},
 		{Name: "new", Description: "Start a new session", Handler: newHandler},
 		{Name: "compact", Description: "Manually compact the session context", TakesArguments: true, Handler: compactHandler},
-		{Name: "resume", Description: "Resume a different session", Handler: resumeHandler},
+		{Name: "resume", Description: "Resume another session", Handler: resumeHandler},
 		{Name: "reload", Description: "Reload keybindings, extensions, skills, prompts, themes, and context files", AdditiveArguments: func(rest string, _ bool) bool { return reloadExplainRequested(rest) }, Handler: reloadHandler},
 		{Name: "quit", Description: "Quit " + AppName, Handler: quitHandler},
 		// Hidden: dispatchable but absent from /help and autocomplete, matching
@@ -1046,7 +1054,7 @@ func sessionInfoRenderer(sc *SlashContext) func() string {
 		selectedModelKey = sc.SelectedModelKey()
 	}
 	return func() string {
-		bold := func(s string) string { return "\033[1m" + s + "\033[22m" }
+		bold := tui.ChalkBold
 		dim := func(s string) string { return tui.ActiveTheme().Fg("dim", s) }
 
 		var b strings.Builder

@@ -11,6 +11,7 @@ import (
 	"github.com/MichaelKinsy/PiG/coding/extension"
 	"github.com/MichaelKinsy/PiG/coding/extension/host/inproc"
 	"github.com/MichaelKinsy/PiG/internal/codingagent"
+	"github.com/MichaelKinsy/PiG/tui"
 )
 
 type projectTrustResolutionOptions struct {
@@ -28,6 +29,8 @@ type projectTrustResolutionOptions struct {
 	OnExtensionError func(string)
 	// ShadowedPiglet names a Piglet the project defines under the name this run selected and that project trust withheld.
 	ShadowedPiglet string
+	// ContextFilesTrustedOnly is set when the Piglet withholds an untrusted project's context files (D211).
+	ContextFilesTrustedOnly bool
 }
 
 func resolveProjectTrusted(ctx context.Context, opts projectTrustResolutionOptions) (bool, error) {
@@ -35,8 +38,16 @@ func resolveProjectTrusted(ctx context.Context, opts projectTrustResolutionOptio
 		return *opts.Override, nil
 	}
 	hasTrustResources := codingagent.HasTrustRequiringProjectResources(opts.CWD)
+	// pig additive (D211): a Piglet that withholds an untrusted project's context files makes a project that has one need a decision.
+	if !hasTrustResources && opts.ContextFilesTrustedOnly {
+		hasTrustResources = codingagent.HasProjectContextFile(opts.CWD)
+	}
 	if !hasTrustResources {
-		return true, nil
+		decision, err := opts.Store.Get(opts.CWD)
+		if err != nil {
+			return false, err
+		}
+		return decision == nil || *decision, nil
 	}
 	if opts.Runner != nil {
 		result, handlerErrors, err := inproc.EmitProjectTrust(opts.Runner, ctx, extension.ProjectTrustEvent{
@@ -84,7 +95,7 @@ func resolveProjectTrusted(ctx context.Context, opts projectTrustResolutionOptio
 	for _, option := range options {
 		labels = append(labels, option.Label)
 	}
-	selected, err := opts.UI.Select(ctx, formatProjectTrustPrompt(opts.CWD, opts.ShadowedPiglet), labels, extension.ExtensionUIDialogOptions{})
+	selected, err := opts.UI.Select(ctx, formatProjectTrustPrompt(opts.CWD, opts.ShadowedPiglet), labels, extension.ExtensionUIDialogOptions{BlockedKind: tui.ProgramStatusKindPermission})
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
 			return false, nil
@@ -124,11 +135,13 @@ func newStartupTrustUI(opts codingagent.StartupUIOptions) extension.UIContext {
 	return &startupTrustUI{UIContext: extension.NoopUIContext, opts: opts}
 }
 
-func (ui *startupTrustUI) Select(ctx context.Context, title string, options []string, _ extension.ExtensionUIDialogOptions) (string, error) {
+func (ui *startupTrustUI) Select(ctx context.Context, title string, options []string, opts extension.ExtensionUIDialogOptions) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	selected, ok, err := codingagent.ShowStartupSelector(title, options, ui.opts)
+	startupOpts := ui.opts
+	startupOpts.BlockedKind = opts.BlockedKind
+	selected, ok, err := codingagent.ShowStartupSelector(title, options, startupOpts)
 	if err != nil {
 		return "", err
 	}
@@ -138,8 +151,12 @@ func (ui *startupTrustUI) Select(ctx context.Context, title string, options []st
 	return options[selected], nil
 }
 
-func (ui *startupTrustUI) Confirm(ctx context.Context, title, message string, _ extension.ExtensionUIDialogOptions) (bool, error) {
-	selected, err := ui.Select(ctx, title+"\n"+message, []string{"Yes", "No"}, extension.ExtensionUIDialogOptions{})
+func (ui *startupTrustUI) Confirm(ctx context.Context, title, message string, opts extension.ExtensionUIDialogOptions) (bool, error) {
+	confirmOpts := opts
+	if confirmOpts.BlockedKind == "" {
+		confirmOpts.BlockedKind = tui.ProgramStatusKindPermission
+	}
+	selected, err := ui.Select(ctx, title+"\n"+message, []string{"Yes", "No"}, confirmOpts)
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
 			return false, nil
@@ -149,11 +166,13 @@ func (ui *startupTrustUI) Confirm(ctx context.Context, title, message string, _ 
 	return selected == "Yes", nil
 }
 
-func (ui *startupTrustUI) Input(ctx context.Context, title, placeholder string, _ extension.ExtensionUIDialogOptions) (string, error) {
+func (ui *startupTrustUI) Input(ctx context.Context, title, placeholder string, opts extension.ExtensionUIDialogOptions) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	value, ok, err := codingagent.ShowStartupInput(title, placeholder, ui.opts)
+	startupOpts := ui.opts
+	startupOpts.BlockedKind = opts.BlockedKind
+	value, ok, err := codingagent.ShowStartupInput(title, placeholder, startupOpts)
 	if err != nil {
 		return "", err
 	}

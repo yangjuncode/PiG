@@ -95,7 +95,9 @@ impl Host {
         let runner = thread::spawn(move || ext.run_with_socket(socket.to_str().unwrap()));
         let (stream, _) = listener.accept().unwrap();
         // A missing frame fails the test after 10 s instead of hanging it.
-        stream.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .unwrap();
         Self {
             stream,
             runner: Some(runner),
@@ -157,7 +159,13 @@ impl Host {
         self.state(id, "started", None);
     }
 
-    fn call(&mut self, parent: &str, method: &str, text: Option<(&str, &[u16])>) -> String {
+    fn call(
+        &mut self,
+        parent: &str,
+        method: &str,
+        text: Option<(&str, &[u16])>,
+        command_context: bool,
+    ) -> String {
         self.state(parent, "blocked", Some("host_call"));
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
@@ -171,6 +179,8 @@ impl Host {
         struct Call {
             method: String,
             parent_request_id: String,
+            #[serde(default)]
+            command_context: bool,
             args: Option<Box<RawValue>>,
         }
         #[derive(Deserialize)]
@@ -185,6 +195,11 @@ impl Host {
         assert!(self.calls.insert(frame.id.clone()), "reused call ID");
         assert_eq!(frame.call.method, method);
         assert_eq!(frame.call.parent_request_id, parent);
+        // A call made through a command handler's context carries the mark the host needs to accept the command-only session actions.
+        assert_eq!(
+            frame.call.command_context, command_context,
+            "{method} command context mark"
+        );
         if let Some((literal, units)) = text {
             let args = frame.call.args.expect("text arguments");
             // Exact literal guards against a mutually lossy encoder/decoder, double escaping, and WTF-8 bytes.
@@ -290,12 +305,12 @@ fn editor_text_typed_calls_preserve_utf16_on_the_wire() {
             ),
         ] {
             host.request(name, "tool_call", "roundtrip");
-            let call = host.call(name, "ui.getEditorText", None);
+            let call = host.call(name, "ui.getEditorText", None, false);
             // A pong must arrive while the handler is still waiting for this exact call_result.
             host.ping(name);
             host.reply(name, &call, Some(&format!(r#"{{"text":{input}}}"#)));
             for method in ["ui.setEditorText", "ui.pasteToEditor"] {
-                let call = host.call(name, method, Some((output, units)));
+                let call = host.call(name, method, Some((output, units)), false);
                 host.reply(name, &call, None);
             }
             host.response(name, json!({"result": {"units": units}}));
@@ -326,7 +341,7 @@ fn surrogate_ready_and_state_updates_keep_calls_and_heartbeat_live() {
                 host.send(&r#"{"type":"ready","ready":{"mode":"tui","state":{"hasUI":true,"editorText":TEXT}}}"#.replace("TEXT", ready));
                 host.ping("after-ready");
                 host.request("ready-read", "tool_call", "read");
-                let call = host.call("ready-read", "ui.getEditorText", None);
+                let call = host.call("ready-read", "ui.getEditorText", None, false);
                 // The authoritative getter result differs from the ready replica.
                 host.reply(
                     "ready-read",
@@ -342,7 +357,7 @@ fn surrogate_ready_and_state_updates_keep_calls_and_heartbeat_live() {
                 // Socket order is the barrier: the dispatcher processes the state update before the ping/request.
                 host.ping("after-state-update");
                 host.request("updated-read", "tool_call", "read");
-                let call = host.call("updated-read", "ui.getEditorText", None);
+                let call = host.call("updated-read", "ui.getEditorText", None, false);
                 host.ping("while-typed-call-pending");
                 host.reply("updated-read", &call, Some(r#"{"text":"😀"}"#));
                 host.response(
@@ -376,7 +391,7 @@ fn no_result_response_omits_result_after_typed_editor_calls() {
                 ("ui.setEditorText", r#""\ud83d""#, &[0xd83d][..]),
                 ("ui.pasteToEditor", r#""\ude00""#, &[0xde00][..]),
             ] {
-                let call = host.call("no-result", method, Some((literal, units)));
+                let call = host.call("no-result", method, Some((literal, units)), true);
                 host.reply("no-result", &call, None);
             }
             // Structural equality distinguishes {} from {"result":null}, not Option<Value> deserialization.
@@ -390,22 +405,28 @@ fn no_result_response_omits_result_after_typed_editor_calls() {
 #[test]
 fn run_with_socket_closes_its_connection_while_a_context_is_retained() {
     // A retained runtime process outlives this generation, and the host's Retire waits for the SDK to close its socket; a Context kept in module state must not hold it open (Go's RunWithConn closes on return).
-    isolated("run_with_socket_closes_its_connection_while_a_context_is_retained", || {
-        static KEPT: std::sync::Mutex<Vec<pig_sdk::Context>> = std::sync::Mutex::new(Vec::new());
-        let mut ext = Extension::new("retained-context");
-        ext.tool("keep", "Keep the context", empty_schema(), |ctx, _| {
-            KEPT.lock().unwrap().push(ctx.clone());
-            ToolResult::json(json!({"kept": true}))
-        });
-        let mut host = Host::start(ext);
-        let register: Value = serde_json::from_str(&host.read()).unwrap();
-        assert_eq!(register["type"], "register");
-        host.send(r#"{"type":"ready","ready":{"mode":"tui","state":{"hasUI":true}}}"#);
-        host.request("keep", "tool_call", "keep");
-        host.response("keep", json!({"result": {"kept": true}}));
-        // A socket left open fails the read with a timeout instead of hanging the test.
-        host.stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
-        host.shutdown();
-        assert_eq!(KEPT.lock().unwrap().len(), 1);
-    });
+    isolated(
+        "run_with_socket_closes_its_connection_while_a_context_is_retained",
+        || {
+            static KEPT: std::sync::Mutex<Vec<pig_sdk::Context>> =
+                std::sync::Mutex::new(Vec::new());
+            let mut ext = Extension::new("retained-context");
+            ext.tool("keep", "Keep the context", empty_schema(), |ctx, _| {
+                KEPT.lock().unwrap().push(ctx.clone());
+                ToolResult::json(json!({"kept": true}))
+            });
+            let mut host = Host::start(ext);
+            let register: Value = serde_json::from_str(&host.read()).unwrap();
+            assert_eq!(register["type"], "register");
+            host.send(r#"{"type":"ready","ready":{"mode":"tui","state":{"hasUI":true}}}"#);
+            host.request("keep", "tool_call", "keep");
+            host.response("keep", json!({"result": {"kept": true}}));
+            // A socket left open fails the read with a timeout instead of hanging the test.
+            host.stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            host.shutdown();
+            assert_eq!(KEPT.lock().unwrap().len(), 1);
+        },
+    );
 }

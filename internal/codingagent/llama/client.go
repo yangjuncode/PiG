@@ -342,12 +342,50 @@ func (c *LlamaClient) request(ctx context.Context, method, path string, body any
 	}
 	response, err := fetchJSON(ctx, method, c.ServerURL+path, headers, encoded)
 	if err != nil {
-		return nil, err
+		return nil, serverFailure(c.ServerURL, err)
 	}
 	if !response.ok() {
-		return nil, errors.New(errorMessage(response.payload, fmt.Sprintf("llama.cpp returned HTTP %d", response.status)))
+		return nil, &llamaHTTPError{status: response.status, payload: response.payload, message: errorMessage(response.payload, fmt.Sprintf("llama.cpp returned HTTP %d", response.status))}
 	}
 	return response.payload, nil
+}
+
+// llamaHTTPError is a non-2xx answer. Its text is Pi's: the server's error.message, else "llama.cpp returned HTTP <status>". The status and body stay for the one caller that asks
+// what kind of server answered (explainLlamaSwap).
+type llamaHTTPError struct {
+	status  int
+	payload any
+	message string
+}
+
+func (e *llamaHTTPError) Error() string { return e.message }
+
+// llamaSwapDocsURL is the "llama-swap" section of the llama.cpp page in the docs.
+const llamaSwapDocsURL = "https://github.com/MichaelKinsy/PiG/blob/main/docs/site/docs/llama-cpp.md#llama-swap"
+
+// explainLlamaSwap turns the 404 of /models/load or /models/unload into an explanation when the server is llama-swap. A 404 from a server that is not llama-swap keeps Pi's text.
+func (c *LlamaClient) explainLlamaSwap(ctx context.Context, err error) error {
+	var httpErr *llamaHTTPError
+	if !errors.As(err, &httpErr) || httpErr.status != http.StatusNotFound || !c.isLlamaSwap(ctx, httpErr.payload) {
+		return err
+	}
+	// pig divergence (D212): llama-swap has no /models/load or /models/unload, because it loads a model when a request names it; Pi's /llama ends in the bare "llama.cpp returned HTTP 404" and the user cannot tell why.
+	return fmt.Errorf("/llama cannot load or unload models on llama-swap: it loads a model when a request names it. Add llama-swap to models.json as an openai-completions provider with baseUrl %s/v1, then pick models with /model. See %s", c.ServerURL, llamaSwapDocsURL)
+}
+
+// isLlamaSwap reports whether the server that answered with payload is llama-swap: its error envelope names it in "src", or GET /running lists the running models as {"running": [...]}
+// (a llama.cpp router answers 404 there).
+func (c *LlamaClient) isLlamaSwap(ctx context.Context, payload any) bool {
+	if src, _ := stringField(payload, "src"); src == "llama-swap" {
+		return true
+	}
+	running, err := c.request(ctx, http.MethodGet, "/running", nil)
+	if err != nil {
+		return false
+	}
+	list, _ := objectField(running, "running")
+	_, isList := list.([]any)
+	return isList
 }
 
 // List mirrors LlamaClient.list.
@@ -397,13 +435,13 @@ func (c *LlamaClient) Props(ctx context.Context, model string) (LlamaServerProps
 // Load mirrors LlamaClient.load.
 func (c *LlamaClient) Load(ctx context.Context, model string) error {
 	_, err := c.request(ctx, http.MethodPost, "/models/load", map[string]string{"model": model})
-	return err
+	return c.explainLlamaSwap(ctx, err)
 }
 
 // Unload mirrors LlamaClient.unload.
 func (c *LlamaClient) Unload(ctx context.Context, model string) error {
 	_, err := c.request(ctx, http.MethodPost, "/models/unload", map[string]string{"model": model})
-	return err
+	return c.explainLlamaSwap(ctx, err)
 }
 
 // UnloadAndWait mirrors LlamaClient.unloadAndWait.
@@ -450,20 +488,18 @@ func (c *LlamaClient) Watch(ctx context.Context, onEvent func(LlamaModelEvent)) 
 func (c *LlamaClient) watch(ctx context.Context, onEvent func(LlamaModelEvent), onSent func()) error {
 	response, err := openStream(ctx, c.ServerURL+"/models/sse", c.headers(), onSent)
 	if err != nil {
-		return err
+		return serverFailure(c.ServerURL, err)
 	}
 	defer func() { _ = response.Body.Close() }()
 	if response.StatusCode < 200 || response.StatusCode > 299 {
 		return fmt.Errorf("llama.cpp SSE returned HTTP %d", response.StatusCode)
 	}
-	var decoder utf8StreamDecoder
-	buffer := ""
+	var parser llamaSSEParser
 	chunk := make([]byte, 32*1024)
 	for {
 		n, readErr := response.Body.Read(chunk)
 		if n > 0 {
-			buffer += strings.ReplaceAll(decoder.decode(chunk[:n]), "\r\n", "\n")
-			buffer = dispatchFrames(buffer, onEvent)
+			parser.push(chunk[:n], onEvent)
 		}
 		if errors.Is(readErr, io.EOF) {
 			return nil
@@ -477,39 +513,93 @@ func (c *LlamaClient) watch(ctx context.Context, onEvent func(LlamaModelEvent), 
 	}
 }
 
-// dispatchFrames emits every complete SSE frame in buffer and returns the
-// unconsumed remainder.
-func dispatchFrames(buffer string, onEvent func(LlamaModelEvent)) string {
-	for {
-		boundary := strings.Index(buffer, "\n\n")
-		if boundary < 0 {
-			return buffer
+// llamaSSEParser decodes SSE events from /models/sse in linear time, accepting
+// LF, CRLF (including split across chunks), and lone CR line endings (Pi da7e26cc8, #12451).
+type llamaSSEParser struct {
+	decoder       utf8StreamDecoder
+	pendingLine   strings.Builder
+	skipLeadingLF bool
+	data          []string
+}
+
+func (p *llamaSSEParser) push(chunk []byte, onEvent func(LlamaModelEvent)) {
+	text := p.decoder.decode(chunk)
+	if text == "" {
+		return
+	}
+	i := 0
+	if p.skipLeadingLF {
+		p.skipLeadingLF = false
+		if text[0] == '\n' {
+			i = 1
 		}
-		frame := buffer[:boundary]
-		buffer = buffer[boundary+2:]
-		var data []string
-		// upstream: coding-agent/src/extensions/llama/client.ts:LlamaModelEvent
-		for line := range strings.SplitSeq(frame, "\n") {
-			if rest, ok := strings.CutPrefix(line, "data:"); ok {
-				data = append(data, jsstring.TrimStart(rest))
+	}
+	start := i
+	for ; i < len(text); i++ {
+		ch := text[i]
+		if ch != '\r' && ch != '\n' {
+			continue
+		}
+		var line string
+		if p.pendingLine.Len() > 0 {
+			p.pendingLine.WriteString(text[start:i])
+			line = p.pendingLine.String()
+			p.pendingLine.Reset()
+		} else {
+			line = text[start:i]
+		}
+		p.processLine(line, onEvent)
+		if ch == '\r' {
+			if i+1 < len(text) {
+				if text[i+1] == '\n' {
+					i++
+				}
+			} else {
+				p.skipLeadingLF = true
 			}
 		}
-		joined := strings.Join(data, "\n")
-		if joined == "" {
-			continue
+		start = i + 1
+	}
+	if start < len(text) {
+		p.pendingLine.WriteString(text[start:])
+	}
+}
+
+func (p *llamaSSEParser) processLine(line string, onEvent func(LlamaModelEvent)) {
+	if line == "" {
+		if len(p.data) == 0 {
+			return
 		}
-		// Ignore malformed events; catalog polling remains authoritative.
-		var event any
-		// upstream: coding-agent/src/extensions/llama/client.ts:LlamaModelEvent
-		if json.Unmarshal([]byte(joined), &event) != nil {
-			continue
-		}
-		model, modelOK := stringField(event, "model")
-		name, nameOK := stringField(event, "event")
-		if modelOK && nameOK {
-			payload, _ := objectField(event, "data")
-			onEvent(LlamaModelEvent{Model: model, Event: name, Data: payload})
-		}
+		joined := strings.Join(p.data, "\n")
+		p.data = p.data[:0]
+		dispatchLlamaEventData(joined, onEvent)
+		return
+	}
+	if strings.HasPrefix(line, ":") {
+		return
+	}
+	// upstream: packages/coding-agent/src/extensions/llama/client.ts:watch
+	if rest, ok := strings.CutPrefix(line, "data:"); ok {
+		rest = strings.TrimPrefix(rest, " ")
+		p.data = append(p.data, rest)
+	}
+}
+
+func dispatchLlamaEventData(joined string, onEvent func(LlamaModelEvent)) {
+	if joined == "" {
+		return
+	}
+	// Ignore malformed events; catalog polling remains authoritative.
+	var event any
+	// upstream: coding-agent/src/extensions/llama/client.ts:LlamaModelEvent
+	if json.Unmarshal([]byte(joined), &event) != nil {
+		return
+	}
+	model, modelOK := stringField(event, "model")
+	name, nameOK := stringField(event, "event")
+	if modelOK && nameOK {
+		payload, _ := objectField(event, "data")
+		onEvent(LlamaModelEvent{Model: model, Event: name, Data: payload})
 	}
 }
 

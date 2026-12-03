@@ -14,6 +14,8 @@ type PendingProviderRegistration struct {
 	Name          string
 	Config        ProviderConfig
 	ExtensionPath string
+	// Outcome, when set, is told the registry's verdict when the queue drains: nil when it accepted the registration, its error when it rejected it. It is not called for an entry an unregistration removed first. A registration queued while an extension loads uses it to undo what the loader recorded for an extension whose registration the registry refused.
+	Outcome func(error)
 }
 
 type providerRegistrationQueue struct {
@@ -36,7 +38,8 @@ type ExtensionRuntime struct {
 	mu                           sync.Mutex
 	pendingNativeProviders       []PendingNativeProviderRegistration
 	staleMessage                 string
-	eventBusUnsubscribers        []*eventBusSubscription
+	eventBusHead, eventBusTail   *eventBusSubscription
+	eventBusRetained             int
 	factoryAPIs                  map[string]func(message string)
 	nativeBound                  bool
 	pendingProviderRegistrations *providerRegistrationQueue
@@ -46,6 +49,8 @@ type ExtensionRuntime struct {
 	// mcpServers holds the servers registered with API.RegisterMcpServer.
 	// upstream: types.ts:2117 (ExtensionRuntime.mcpServers)
 	mcpServers *McpServerRegistry
+	// mcpResourceClient serves mcp.listResources / listResourceTemplates / readResource to extensions.
+	mcpResourceClient McpResourceClient
 	// pendingVirtualModelRegistrations queues virtual models registered while extensions load, until the runner binds.
 	// upstream: types.ts:2097 (ExtensionRuntime.pendingVirtualModelRegistrations)
 	pendingVirtualModelRegistrations *virtualModelRegistrationQueue
@@ -56,6 +61,8 @@ type ExtensionRuntime struct {
 	// reportError delivers a diagnostic to the bound runner's error
 	// listeners, the channel each mode shows extension errors on.
 	reportError func(*ExtensionError)
+	// reportRuntimeError is Pi's runtime.reportError, set by the runner's constructor.
+	reportRuntimeError func(*ExtensionError)
 }
 
 // SetErrorReporter installs the bound runner's error reporting. pig additive
@@ -78,6 +85,27 @@ func (r *ExtensionRuntime) ReportError(err *ExtensionError) bool {
 	}
 	report(err)
 	return true
+}
+
+// SetRuntimeErrorReporter installs Pi's runtime.reportError: the runner's constructor sets it, and it reports to the runner's error listeners until the
+// runner is invalidated. It is not the D107 diagnostic reporter ([ExtensionRuntime.SetErrorReporter]), which reaches the listeners in every runner state.
+// upstream: types.ts:2219-2223 (ExtensionRuntimeState.reportError), runner.ts:411-414
+func (r *ExtensionRuntime) SetRuntimeErrorReporter(report func(*ExtensionError)) {
+	r.mu.Lock()
+	r.reportRuntimeError = report
+	r.mu.Unlock()
+}
+
+// ReportRuntimeError is the loader's `runtime.reportError(...)` call of a throwing pi.events handler. Before a runner exists the error is dropped, as in
+// Pi (loader.ts installs a no-op until the runner constructor replaces it).
+// upstream: loader.ts:537-549 (on)
+func (r *ExtensionRuntime) ReportRuntimeError(err *ExtensionError) {
+	r.mu.Lock()
+	report := r.reportRuntimeError
+	r.mu.Unlock()
+	if report != nil {
+		report(err)
+	}
 }
 
 // CreateExtensionRuntime creates the pre-bind provider registration state.
@@ -109,18 +137,27 @@ func (r *ExtensionRuntime) RegisterProvider(name string, config ProviderConfig, 
 	return register(name, config)
 }
 
+// QueueProviderRegistration queues the registration an extension makes while it loads, whether or not a registry is bound: Pi's loader queues it in the runtime of the load, which is not bound yet, and the services or the runner that binds applies it after every extension of the load finished, so a registration the registry rejects is a diagnostic of that binding and the extension stays loaded (loader.ts:217-218, agent-session-services.ts:157-169, runner.ts:471-487). A runtime that outlives a load (a reload, a host the owner bound before loading) is not bound again until its owner binds it, which applies the queue.
+//
+// upstream: loader.ts:217-218 (`runtime.registerProvider` of the loading runtime)
+func (r *ExtensionRuntime) QueueProviderRegistration(name string, config ProviderConfig, extensionPath string, outcome func(error)) {
+	r.mu.Lock()
+	r.pendingProviderRegistrations.entries = append(r.pendingProviderRegistrations.entries, PendingProviderRegistration{Name: name, Config: config, ExtensionPath: extensionPath, Outcome: outcome})
+	r.mu.Unlock()
+}
+
 // UnregisterProvider removes every queued registration of name before binding, and invokes the registry immediately afterward.
 // The optional extensionPath is accepted as upstream's second parameter; neither upstream branch reads it.
 // upstream: loader.ts:220 `unregisterProvider: (name) =>`, runner.ts:534
 func (r *ExtensionRuntime) UnregisterProvider(name string, extensionPath ...string) {
 	_ = extensionPath
 	r.mu.Lock()
+	// Pi's filter replaces the queue array; an already-running bind iteration retains its original array. A bound runtime holds a queue too when an extension registered while it loaded (QueueProviderRegistration), and an unregistration removes those, as Pi's loader does before the runner binds.
+	r.pendingProviderRegistrations = &providerRegistrationQueue{entries: slices.DeleteFunc(slices.Clone(r.pendingProviderRegistrations.entries), func(entry PendingProviderRegistration) bool { return entry.Name == name })}
+	r.pendingNativeProviders = slices.DeleteFunc(slices.Clone(r.pendingNativeProviders), func(entry PendingNativeProviderRegistration) bool {
+		return entry.carrier != nil && entry.carrier.ID == name
+	})
 	if !r.bound {
-		// Pi's filter replaces the queue array; an already-running bind iteration retains its original array.
-		r.pendingProviderRegistrations = &providerRegistrationQueue{entries: slices.DeleteFunc(slices.Clone(r.pendingProviderRegistrations.entries), func(entry PendingProviderRegistration) bool { return entry.Name == name })}
-		r.pendingNativeProviders = slices.DeleteFunc(slices.Clone(r.pendingNativeProviders), func(entry PendingNativeProviderRegistration) bool {
-			return entry.carrier != nil && entry.carrier.ID == name
-		})
 		r.mu.Unlock()
 		return
 	}
@@ -170,7 +207,11 @@ func (r *ExtensionRuntime) bindProviders(actions ProviderActions, report func(*E
 		}
 		entry := pending.entries[i]
 		r.mu.Unlock()
-		if err := actions.RegisterProvider(entry.Name, entry.Config); err != nil && report != nil {
+		err := actions.RegisterProvider(entry.Name, entry.Config)
+		if entry.Outcome != nil {
+			entry.Outcome(err)
+		}
+		if err != nil && report != nil {
 			report(&ExtensionError{ExtensionPath: entry.ExtensionPath, Event: "register_provider", Error: err.Error(), Stack: ErrorStack(err)})
 		}
 	}
@@ -198,4 +239,18 @@ func (r *ExtensionRuntime) bindVirtualModels(actions ProviderActions, report fun
 			report(&ExtensionError{ExtensionPath: entry.ExtensionPath, Event: "register_virtual_model", Error: err.Error(), Stack: ErrorStack(err)})
 		}
 	}
+}
+
+// SetMcpResourceClient sets the session's MCP resource provider (cleared on shutdown with nil).
+func (r *ExtensionRuntime) SetMcpResourceClient(client McpResourceClient) {
+	r.mu.Lock()
+	r.mcpResourceClient = client
+	r.mu.Unlock()
+}
+
+// McpResourceClient returns the registered MCP resource provider, or nil when MCP is absent.
+func (r *ExtensionRuntime) McpResourceClient() McpResourceClient {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.mcpResourceClient
 }

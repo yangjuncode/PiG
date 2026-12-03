@@ -106,6 +106,73 @@ type Env struct {
 	// (see [Click.Count]). While the run is not in fullscreen mode, where a
 	// terminal reports no mouse, it does nothing.
 	Click func(click Click)
+
+	// Wheel turns the mouse wheel over a cell of an extension's view, as a
+	// terminal's wheel report does in Pi's fullscreen mode: PiG offers the
+	// component that drew the view a wheel event, at the cell it names,
+	// carrying Wheel.Delta as the event's wheelDelta
+	// (tui-alt-screen.ts handleViewportInput offers a wheel event to the
+	// component under the pointer first). A scroll view, list or other
+	// component that takes the wheel then acts on it; one that leaves it
+	// does nothing, since PiG draws no scroll view of its own in a frontend
+	// run: a session scrolls what it draws. Like Click, it may be called
+	// from any goroutine and never blocks, PiG runs it on its owner loop, and
+	// after Close it does nothing. A wheel over a node that is no extension's
+	// view, a cell outside it, or while the run is not in fullscreen mode,
+	// where a terminal reports no mouse, does nothing.
+	//
+	// pig additive (D91): Pi has no frontend; this is the wheel counterpart
+	// of Click on an extension's view.
+	Wheel func(wheel Wheel)
+
+	// Interrupt aborts the active operation (agent turn, auto-retry countdown,
+	// compaction, branch summary, or running user bash command) through the
+	// same path as Escape while working. Like Send, it may be called from any
+	// goroutine and never blocks; PiG runs it on its owner loop. When idle, it
+	// is a no-op (it never triggers double-Esc /tree or clears the editor
+	// draft). After Close it does nothing.
+	// pig additive (D91).
+	Interrupt func()
+
+	// SubmitForm resolves an active inline [FormCard] mounted in RegionMain.
+	// Like Send, it may be called from any goroutine and never blocks; PiG runs
+	// it on its owner loop. Unknown or already-resolved form IDs do nothing.
+	// pig additive (D91).
+	SubmitForm func(submit FormSubmit)
+}
+
+// FormSubmit is the frontend's resolution of an inline [FormCard].
+// pig additive (D91).
+type FormSubmit struct {
+	FormID    string
+	Submitted bool
+	Values    map[string]any
+	Notes     map[string]string
+}
+
+// StructuredTranscriptOptions selects additive D91 transcript node kinds.
+// Sessions that do not implement [StructuredTranscriptSession] receive the
+// default flat node stream unchanged.
+// pig additive (D91).
+type StructuredTranscriptOptions struct {
+	// Toasts emits [Toast] nodes instead of [Lines] for host status/warning/error
+	// notices and extension ctx.ui.notify calls, omitting their leading spacers.
+	Toasts bool
+	// AssistantTurns emits one [AssistantTurn] node per assistant message
+	// (including nested Thinking/Markdown parts and empty turns on tool-call-only
+	// messages) instead of flat sibling MarkdownText/Thinking/Lines nodes.
+	AssistantTurns bool
+	// FormCards enables mounting inline [FormCard] nodes in RegionMain alongside
+	// the live [Editor] in RegionDock for FormDialog calls with Inline=true.
+	FormCards bool
+}
+
+// StructuredTranscriptSession is an optional interface a frontend [Session] may
+// implement to opt into additive D91 structured transcript nodes.
+// pig additive (D91).
+type StructuredTranscriptSession interface {
+	Session
+	StructuredTranscript() StructuredTranscriptOptions
 }
 
 // ActionKind is what an [Action] does.
@@ -192,6 +259,24 @@ type Click struct {
 	// the component with that clickCount unless the click PiG counted
 	// last at that cell already reached it: that was this click.
 	Count int
+}
+
+// Wheel is a turn of the mouse wheel over cell Row, Column of the lines of
+// node Node, counted from 0, as a terminal reports it at that cell. Node,
+// Row, Column and ViewPath name the cell exactly as they do in [Click].
+type Wheel struct {
+	Node        string
+	Row, Column int
+	// ViewPath names a node of Node's [View] by the index of each child
+	// from the root, as in [Click.ViewPath]; the wheel lands on that view
+	// node's first cell, at its Row and Column. Nil: Row and Column count in
+	// Node's lines.
+	ViewPath []int
+	// Delta is the lines to scroll, in the unit and with the sign of Pi's
+	// wheelDelta (TuiMouseEvent.wheelDelta): positive scrolls down, negative
+	// up. It is the member's own count, such as the lines of one notch or of
+	// an accelerated spin; PiG applies none, and a Delta of 0 does nothing.
+	Delta int
 }
 
 // Session draws one interactive run. PiG calls every method on its owner
@@ -604,6 +689,11 @@ type MarkdownText struct {
 	// the text; a frontend may show them with the message. They are shared
 	// with PiG and must not be modified.
 	Images []ViewImage
+	// MessageID is the persisted session entry ID (empty while unsaved).
+	// Timestamp is the message creation time (zero when unknown).
+	// pig additive (D91).
+	MessageID string
+	Timestamp time.Time
 }
 
 // Thinking is one run of an assistant message's thinking blocks, a part of
@@ -715,6 +805,11 @@ type Working struct {
 	Frames []string
 	// Interval is how long each frame shows.
 	Interval time.Duration
+	// StartedAt is when the active operation started (zero when unknown).
+	// Interruptible reports whether Env.Interrupt() will abort the active operation.
+	// pig additive (D91).
+	StartedAt     time.Time
+	Interruptible bool
 }
 
 // Footer is the session summary that PiG's terminal renderer draws as
@@ -780,6 +875,16 @@ type ContextUsage struct {
 	Unknown bool
 	// ContextWindow is the model's context window in tokens.
 	ContextWindow int
+	// PromptTokens is the prompt-only token count (input + cacheRead + cacheWrite + trailing),
+	// and PromptPercent is PromptTokens / ContextWindow * 100. Both are zero while Unknown.
+	// pig additive (D91).
+	PromptTokens  int
+	PromptPercent float64
+	// AutoCompactThresholdPercent is the effective auto-compaction trigger threshold as a
+	// percentage of ContextWindow ((ContextWindow - ReserveTokens) / ContextWindow * 100),
+	// or 0 when AutoCompact is disabled or ContextWindow is 0.
+	// pig additive (D91).
+	AutoCompactThresholdPercent float64
 }
 
 // RoutedModel is the model and thinking level that a virtual model routed
@@ -798,4 +903,99 @@ func (Selector) frontendNode()     {}
 func (Settings) frontendNode()     {}
 func (Working) frontendNode()      {}
 func (Footer) frontendNode()       {}
-func (Overlay) frontendNode()      {}
+
+// ToastLevel classifies an ephemeral status or notification banner.
+// pig additive (D91).
+type ToastLevel string
+
+const (
+	ToastInfo    ToastLevel = "info"
+	ToastWarning ToastLevel = "warning"
+	ToastError   ToastLevel = "error"
+)
+
+// Toast is an ephemeral status or notification message emitted by PiG's host
+// (showStatus, showWarning, showError) or an extension (ctx.ui.notify).
+// pig additive (D91).
+type Toast struct {
+	Level  ToastLevel
+	Text   string
+	Lines  []string
+	Source string
+}
+
+// FormOption is one selectable option in a [FormField].
+// pig additive (D91).
+type FormOption struct {
+	Value       string
+	Label       string
+	Description string
+}
+
+// FormField describes one input control inside a [FormSection].
+// pig additive (D91).
+type FormField struct {
+	ID          string
+	Kind        string // "radio" | "checkbox" | "text" | "textarea" | "number" | "select"
+	Label       string
+	Description string
+	Required    bool
+	Default     any
+	Placeholder string
+	AllowOther  bool
+	Options     []FormOption
+}
+
+// FormSection groups related fields inside a [FormCard].
+// pig additive (D91).
+type FormSection struct {
+	ID          string
+	Title       string
+	Description string
+	Fields      []FormField
+}
+
+// FormCard is an active interactive form mounted in RegionMain alongside a live
+// [Editor] in RegionDock. The frontend resolves it via [Env.SubmitForm].
+// pig additive (D91).
+type FormCard struct {
+	FormID     string
+	Title      string
+	Sections   []FormSection
+	SubmitText string
+	TimeoutAt  time.Time
+}
+
+// TurnUsage holds one assistant turn's token, cost, and duration metrics.
+// pig additive (D91).
+type TurnUsage struct {
+	Input, Output, CacheRead, CacheWrite int
+	Cost                                 float64
+	Duration                             time.Duration
+}
+
+// AssistantPart is one ordered Thinking or MarkdownText block inside an [AssistantTurn].
+// pig additive (D91).
+type AssistantPart struct {
+	ID       string
+	Thinking *Thinking
+	Markdown *MarkdownText
+}
+
+// AssistantTurn groups one assistant message's ordered parts (Thinking and
+// MarkdownText blocks, optional terminal error, and per-turn usage) under a
+// single RegionMain node. Emitted even with empty Parts on tool-call-only turns.
+// pig additive (D91).
+type AssistantTurn struct {
+	MessageID     string
+	Timestamp     time.Time
+	Streaming     bool
+	Parts         []AssistantPart
+	TerminalError []string
+	TurnUsage     *TurnUsage
+}
+
+func (Overlay) frontendNode()       {}
+func (Toast) frontendNode()         {}
+func (FormCard) frontendNode()      {}
+func (AssistantTurn) frontendNode() {}

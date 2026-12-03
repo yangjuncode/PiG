@@ -67,7 +67,13 @@ func WriteStandaloneReceipt(exe, version, source string) error {
 		return fmt.Errorf("stage standalone receipt: %w", err)
 	}
 	tmpPath := tmp.Name()
-	defer func() { _ = os.Remove(tmpPath) }()
+	// Every return below, including a failed CA read, must release the handle
+	// before unlinking the name: Windows cannot remove an open file. The
+	// explicit Close further down reports its error; this one is a no-op then.
+	defer func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+	}()
 	transportCA := ""
 	if data, err := readUpdateTransportCA(); err != nil {
 		return err
@@ -83,11 +89,9 @@ func WriteStandaloneReceipt(exe, version, source string) error {
 		content += "update-ca-sha256=" + transportCA + "\n"
 	}
 	if _, err := tmp.WriteString(content); err != nil {
-		_ = tmp.Close()
 		return fmt.Errorf("write standalone receipt: %w", err)
 	}
 	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
 		return fmt.Errorf("sync standalone receipt: %w", err)
 	}
 	if err := tmp.Close(); err != nil {
@@ -162,10 +166,10 @@ func validateStandaloneReceipt(exe string) error {
 		return fmt.Errorf("standalone receipt executable %s does not match %s", receipt.ExecutablePath, exe)
 	}
 	if InstalledPigVersion == "" {
-		return fmt.Errorf("running Pig release identity is unavailable")
+		return fmt.Errorf("running PiG release identity is unavailable")
 	}
 	if receipt.PigVersion != InstalledPigVersion {
-		return fmt.Errorf("standalone receipt release %s does not match running Pig %s", receipt.PigVersion, InstalledPigVersion)
+		return fmt.Errorf("standalone receipt release %s does not match running PiG %s", receipt.PigVersion, InstalledPigVersion)
 	}
 	if receipt.UpdateSource != UpdateSourceURL() {
 		return fmt.Errorf("standalone receipt update source %s does not match configured source %s", receipt.UpdateSource, UpdateSourceURL())

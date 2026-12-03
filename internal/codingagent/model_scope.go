@@ -6,12 +6,10 @@ package codingagent
 import (
 	"context"
 	"fmt"
-	"io"
-	"os"
 	"slices"
 	"strings"
 
-	"github.com/MichaelKinsy/PiG/internal/jsstring"
+	"github.com/MichaelKinsy/PiG/internal/jsstring/localecompare"
 	"github.com/MichaelKinsy/PiG/internal/minimatch"
 )
 
@@ -50,22 +48,6 @@ func ResolveModelScopeWithDiagnostics(ctx context.Context, patterns []string, ru
 	return ResolveModelScopeFromModels(patterns, models), nil
 }
 
-// ResolveModelScope is ResolveModelScopeWithDiagnostics that writes each diagnostic to stderr as a yellow "Warning: " line and returns only the scope (model-resolver.ts:372-382 resolveModelScope, console.warn(chalk.yellow(...))).
-func ResolveModelScope(ctx context.Context, patterns []string, runtime ModelScopeRuntime) ([]ScopedModel, error) {
-	return resolveModelScopeWarningTo(ctx, os.Stderr, chalkModifiersEnabled(), patterns, runtime)
-}
-
-func resolveModelScopeWarningTo(ctx context.Context, w io.Writer, color bool, patterns []string, runtime ModelScopeRuntime) ([]ScopedModel, error) {
-	result, err := ResolveModelScopeWithDiagnostics(ctx, patterns, runtime)
-	if err != nil {
-		return nil, err
-	}
-	for _, diagnostic := range result.Diagnostics {
-		_, _ = fmt.Fprintln(w, formatReportedDiagnostic(AgentSessionRuntimeDiagnostic{Type: "warning", Message: diagnostic.Message}, color))
-	}
-	return result.ScopedModels, nil
-}
-
 // ResolveModelScopeFromModels resolves a scope without refreshing or reading authentication.
 func ResolveModelScopeFromModels(patterns []string, models []RuntimeModel) ResolveModelScopeResult {
 	result := ResolveModelScopeResult{}
@@ -87,7 +69,7 @@ func ResolveModelScopeFromModels(patterns []string, models []RuntimeModel) Resol
 				providers = append(providers, model.Provider)
 			}
 		}
-		collator := jsstring.NewCollator()
+		collator := localecompare.NewCollator()
 		slices.SortStableFunc(providers, collator.CompareString)
 		diagnostic("ambiguous", fmt.Sprintf(`Pattern "%s" matches several providers: %s. Use provider/id to choose one.`, pattern, strings.Join(providers, ", ")), pattern)
 	}

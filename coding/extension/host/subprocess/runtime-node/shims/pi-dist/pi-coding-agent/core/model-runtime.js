@@ -435,14 +435,25 @@ export class ModelRuntime {
             await this.synchronizeCredentialState(providerId, "removeRuntimeApiKey", undefined, signal);
         });
     }
+    /**
+     * Wait until credential writes already in progress finish, such as an OAuth refresh started by a
+     * background catalog refresh. Call before the process exits so a rotated token is not lost.
+     */
+    settleCredentialWrites() {
+        return this.credentials.settled();
+    }
     listCredentials(options) {
         return this.credentials.list(options);
     }
     getProviderAuthStatus(providerId) {
         if (this.credentials.hasRuntimeApiKey(providerId))
             return { configured: true, source: "runtime" };
-        if (this.snapshot.storedProviders.has(providerId))
-            return { configured: true, source: "stored" };
+        // A stored credential owns the provider, so it is configured only when it resolves. A failing
+        // `!command` key leaves it unresolved, and requests fail with it (#12164). The source still says
+        // that a stored credential exists, so the UI can tell this apart from no credential at all.
+        if (this.snapshot.storedProviders.has(providerId)) {
+            return { configured: this.snapshot.configuredProviders.has(providerId), source: "stored" };
+        }
         const configured = configuredRequestAuthStatus(this.config.getProvider(providerId), this.extensionProviders.get(providerId));
         if (configured)
             return configured;
@@ -489,7 +500,7 @@ export class ModelRuntime {
             assertChatModel(model);
             const prepared = await this.prepareRequest(model, options);
             return prepared.provider.stream(prepared.model, transcript, prepared.options);
-        });
+        }, undefined, options?.signal);
     }
     complete(model, context, options) {
         return this.stream(model, context, options).result();
@@ -513,13 +524,13 @@ export class ModelRuntime {
                 const { apiKey, headers, env, ...rest } = options ?? {};
                 const auth = route.model.provider === model.provider ? { apiKey, headers, env } : {};
                 return this.streamSimple(route.model, context, { ...rest, ...auth, maxTokens, reasoning });
-            });
+            }, undefined, options?.signal);
         }
         return lazyStream(model, async () => {
             assertChatModel(model);
             const prepared = await this.prepareRequest(model, options);
             return prepared.provider.streamSimple(prepared.model, transcript, prepared.options);
-        });
+        }, undefined, options?.signal);
     }
     completeSimple(model, context, options) {
         return this.streamSimple(model, context, options).result();
@@ -532,7 +543,7 @@ export class ModelRuntime {
                 throw new ModelsError("provider", `Provider ${model.provider} does not support deferred responses`);
             }
             return prepared.provider.fetchDeferred(prepared.model, handle, prepared.options);
-        });
+        }, undefined, options?.signal);
     }
     async fetchDeferred(model, handle, options) {
         return this.streamDeferred(model, handle, options).result();

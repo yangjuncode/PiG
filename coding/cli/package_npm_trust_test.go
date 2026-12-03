@@ -35,7 +35,7 @@ func TestPackageNpmCommandUsesResolvedTrust(t *testing.T) {
 					if removeErr := os.RemoveAll(filepath.Join(agentDir, "npm", "node_modules")); removeErr != nil {
 						t.Fatal(removeErr)
 					}
-					_, missing := packagemanager.EnsureConfiguredPackagesInstalled(cwd, sm.AgentDir(), sm)
+					_, missing := ensureConfiguredPackagesInstalled(cwd, sm.AgentDir(), sm)
 					if len(missing) != 0 {
 						t.Fatalf("missing packages: %v", missing)
 					}
@@ -277,7 +277,7 @@ func TestPackageNpmCommandDefaultsRespectTrust(t *testing.T) {
 		if got := packagemanager.DefaultNpmCommand(sm); !slices.Equal(got, []string{"npm"}) {
 			t.Fatalf("default command = %v", got)
 		}
-		if got, err := packagemanager.GetGitDependencyInstallArgs(sm); err != nil || !slices.Equal(got, []string{"install", "--omit=dev", "--legacy-peer-deps"}) {
+		if got, err := packagemanager.GetGitDependencyInstallArgs(sm); err != nil || !slices.Equal(got, []string{"install", "--omit=dev", "--legacy-peer-deps", "--no-audit", "--no-fund"}) {
 			t.Fatalf("default dependency args = %v, %v", got, err)
 		}
 	}

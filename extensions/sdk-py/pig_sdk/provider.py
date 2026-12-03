@@ -177,6 +177,8 @@ class Provider:
     # ``(model, request, options: ProviderOperationOptions) -> dict``: the provider's image generation, and its classification (``request`` is ``{"state", "questions"}``).
     generate_images: Callable[[dict, dict, ProviderOperationOptions], dict] | None = None
     classify: Callable[[dict, dict, ProviderOperationOptions], dict] | None = None
+    # Pi ``Provider.refreshModelsAuth``: ``"credential"`` (the default) or ``"configured"``, which runs the network phase of a catalog refresh without the credential and without an OAuth refresh first.
+    refresh_models_auth: str | None = None
 
 
 def _method(provider, method):
@@ -205,6 +207,8 @@ def declaration(provider, key):
         result["baseUrl"] = provider.base_url
     if provider.headers is not None:
         result["headers"] = provider.headers
+    if provider.refresh_models_auth is not None:
+        result["refreshModelsAuth"] = provider.refresh_models_auth
     if provider.auth.api_key:
         result["auth"]["apiKey"] = {"name": provider.auth.api_key.name}
     if provider.auth.oauth:
@@ -279,18 +283,7 @@ def dispatch_provider(extension, ctx, request):
     if method == "auth.oauth.toAuth":
         return fn(args["credential"])
     if method == "refreshModels":
-        def publish(publication):
-            value = {} if publication.persist is OMITTED else {"persist": publication.persist}
-            token = uuid.uuid4().hex
-            if publication.update:
-                with extension._provider_lock:
-                    extension._provider_updates[token] = publication.update
-            try:
-                return callback("publish", {"publication": value, **({"token": token} if publication.update else {})})
-            finally:
-                with extension._provider_lock:
-                    extension._provider_updates.pop(token, None)
-        return fn(RefreshModelsContext(publish, args.get("credential"), args.get("stored"), args.get("allowNetwork", False), args.get("force"), signal, args.get("baseUrl")))
+        return fn(refresh_context(extension, callback, args, signal))
     if method in ("generateImages", "classify"):
         return fn(args["model"], args["context"], ProviderOperationOptions(args.get("options") or {}, signal))
     options = ProviderStreamOptions(args.get("options") or {}, signal)
@@ -312,11 +305,36 @@ def dispatch_provider(extension, ctx, request):
     )
 
 
+def refresh_context(extension, callback, args, signal):
+    """RefreshModelsContext of a refresh request: publish sends the publication's persistence and the token of its update to the host as a publish callback of the request, and the host runs the update here by token (the "update" provider_sync request) while it applies the publication."""
+    def publish(publication):
+        value = {} if publication.persist is OMITTED else {"persist": publication.persist}
+        token = uuid.uuid4().hex
+        if publication.update:
+            with extension._provider_lock:
+                extension._provider_updates[token] = publication.update
+        try:
+            return callback("publish", {"publication": value, **({"token": token} if publication.update else {})})
+        finally:
+            with extension._provider_lock:
+                extension._provider_updates.pop(token, None)
+    return RefreshModelsContext(publish, args.get("credential"), args.get("stored"), args.get("allowNetwork", False), args.get("force"), signal, args.get("baseUrl"))
+
+
 def dispatch_operation(extension, ctx, request):
-    """Run the image or classifier implementation of a provider config that a provider_operation request names (types.ts:1896-1898). An error is the request's error."""
+    """Run the image, classifier or refreshModels implementation of a provider config that a provider_operation request names (types.ts:1896-1898, 1930). An error is the request's error."""
     args = request.get("args") or {}
     provider = request.get("tool", "")
     kind = args.get("kind")
+    if kind == "refreshModels":
+        refresh = (extension._provider_operations.get(provider) or {}).get("refreshModels")
+        if refresh is None:
+            raise RuntimeError(f"Provider {provider} has no refreshModels")
+
+        def callback(method, params):
+            return ctx._call("provider.callback", {"provider": provider, "method": method, "params": params}).get("result")
+
+        return refresh(refresh_context(extension, callback, args.get("context") or {}, ctx._cancelled))
     if kind not in ("images", "classifiers"):
         raise RuntimeError(f"Unknown provider operation {kind!r}")
     implementation = (extension._provider_operations.get(provider) or {}).get(kind, {}).get(args.get("api"))
@@ -404,7 +422,7 @@ def remote_provider(context, decl):
                 finally:
                     cleanup()
                 stream.mark_started(error)
-                stream.push(_model_stream_error_event(error, model))
+                stream._enqueue(_model_stream_error_event(error, model), False)
                 with extension._model_stream_lock:
                     extension._model_streams.pop(stream_id, None)
                 with extension._request_threads_lock:
@@ -422,6 +440,7 @@ def remote_provider(context, decl):
     for wire, field_name in (("generateImages", "generate_images"), ("classify", "classify")):
         if wire in methods:
             setattr(provider, field_name, lambda model, request, options=None, wire=wire: invoke(wire, {"model": model, "context": request, "options": options.values if options else {}}, signal=options.signal if options else None))
+    provider.refresh_models_auth = decl.get("refreshModelsAuth")
     if "getAllModels" in methods:
         provider.get_all_models = lambda: invoke("getAllModels")
     for wire, field_name in (("filterModels", "filter_models"), ("filterAllModels", "filter_all_models")):

@@ -327,7 +327,8 @@ func TestCoreTaskRejectsRuntimeOperationsAfterTheInvocationEndsAndStopsItsWatche
 		if watch, err = rt.WatchDocErased(ctx, notes); err != nil {
 			return err
 		}
-		watch.Start(func(_ context.Context, value durable.JsonObject, _ []durable.Op) error {
+		watch.Start(func(_ context.Context, change durable.WatchCall[durable.JsonObject]) error {
+			value := change.Value
 			mu.Lock()
 			defer mu.Unlock()
 			delivered = append(delivered, fmt.Sprint(value.Value("text")))
@@ -353,7 +354,7 @@ func TestCoreTaskRejectsRuntimeOperationsAfterTheInvocationEndsAndStopsItsWatche
 		t.Fatalf("watching an absent document gives no watch: %v", absent)
 	}
 	end := awaitClosed(t, watch)
-	if end.Reason != "stopped" {
+	if end.Kind != durable.WatchStopped {
 		t.Fatalf("the watch ends stopped with the invocation: %+v", end)
 	}
 	mu.Lock()
@@ -793,7 +794,7 @@ func TestCoreRegistrySnapshotToolsPairEachToolWithItsExtensionInInstallOrder(t *
 	})
 	h, registry, root := openTasksRegistry(t, task.Erased())
 	schema := func(name string) *durable.ToolRegistration {
-		return &durable.ToolRegistration{ToolSchema: ai.ToolSchema{Name: name, Description: name, Parameters: map[string]any{"type": "object", "properties": map[string]any{}}}}
+		return &durable.ToolRegistration{Name: name, Description: name, Parameters: map[string]any{"type": "object", "properties": map[string]any{}}}
 	}
 	for _, extension := range []*durable.Extension{
 		{Name: "first", Tools: []*durable.ToolRegistration{schema("a"), schema("b")}},

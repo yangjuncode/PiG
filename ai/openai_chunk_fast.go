@@ -29,6 +29,9 @@ type openAIChunkDecoder struct {
 	// parsesAsValue is validJSONParsesAsValue of the record the last decode read: false when it holds a number with an exponent or of more
 	// than 300 characters. A record the decode reads is valid JSON, so this stands in for the provider event observer's own scan.
 	parsesAsValue bool
+	// allChoicesHaveFinishReason is true when every choice in the decoded record already carried a finish_reason member
+	// (or choices was absent/empty), so openai 7.59.0's normalizeChatCompletionStream is a no-op for the record.
+	allChoicesHaveFinishReason bool
 }
 
 //perf:hot
@@ -133,6 +136,7 @@ func (d *openAIChunkDecoder) decode(data string) (oaiChunk, bool) {
 		chunk.Model = d.model
 	}
 	d.parsesAsValue = !p.inexact
+	d.allChoicesHaveFinishReason = !p.missingFinishReason
 	return chunk, true
 }
 
@@ -147,7 +151,7 @@ func foldsToChunkField(key string) bool {
 }
 
 func foldsToChoiceField(key string) bool {
-	for _, field := range [...]string{"delta", "finish_reason", "index", "usage"} {
+	for _, field := range [...]string{"delta", "finish_reason", "index", "native_finish_reason", "usage"} {
 		if namesAlike(key, field) {
 			return true
 		}
@@ -156,7 +160,7 @@ func foldsToChoiceField(key string) bool {
 }
 
 func foldsToDeltaField(key string) bool {
-	for _, field := range [...]string{"role", "content", "tool_calls", "reasoning_details", "reasoning_content", "reasoning", "reasoning_text"} {
+	for _, field := range [...]string{"role", "content", "tool_calls", "reasoning_details", "reasoning_content", "reasoning", "reasoning_text", "reasoning_opaque"} {
 		if namesAlike(key, field) {
 			return true
 		}
@@ -196,9 +200,10 @@ func (p *chunkScanner) choice() (oaiChunkChoice, bool) {
 	if !p.byte('{') {
 		return choice, false
 	}
-	var seen [3]bool
+	var seen [4]bool
 	p.ws()
 	if p.byte('}') {
+		p.missingFinishReason = true
 		return choice, true
 	}
 	for {
@@ -220,6 +225,8 @@ func (p *chunkScanner) choice() (oaiChunkChoice, bool) {
 			slot = 1
 		case "index":
 			slot = 2
+		case "native_finish_reason":
+			slot = 3
 		case "usage":
 			return choice, false
 		default:
@@ -255,6 +262,15 @@ func (p *chunkScanner) choice() (oaiChunkChoice, bool) {
 				return choice, false
 			}
 			choice.Index = index
+		case 3:
+			if p.literal("null") {
+				break
+			}
+			native, ok := p.str()
+			if !ok {
+				return choice, false
+			}
+			choice.NativeFinishReason = native
 		default:
 			if !p.scalar() {
 				return choice, false
@@ -264,7 +280,13 @@ func (p *chunkScanner) choice() (oaiChunkChoice, bool) {
 		if p.byte(',') {
 			continue
 		}
-		return choice, p.byte('}')
+		if !p.byte('}') {
+			return choice, false
+		}
+		if !seen[1] {
+			p.missingFinishReason = true
+		}
+		return choice, true
 	}
 }
 
@@ -273,7 +295,7 @@ func (p *chunkScanner) delta() (oaiDelta, bool) {
 	if !p.byte('{') {
 		return delta, false
 	}
-	var seen [6]bool
+	var seen [7]bool
 	p.ws()
 	if p.byte('}') {
 		return delta, true
@@ -302,6 +324,8 @@ func (p *chunkScanner) delta() (oaiDelta, bool) {
 			slot, target = 3, &delta.Reasoning
 		case "reasoning_text":
 			slot, target = 4, &delta.ReasoningText
+		case "reasoning_opaque":
+			slot, target = 6, &delta.ReasoningOpaque
 		case "tool_calls":
 			if seen[5] {
 				return delta, false
@@ -355,6 +379,8 @@ type chunkScanner struct {
 	arena *openAIChunkDecoder
 	// inexact marks a number with an exponent or of more than 300 characters, which may overflow a float64.
 	inexact bool
+	// missingFinishReason marks a decoded choice that omitted finish_reason.
+	missingFinishReason bool
 }
 
 func (p *chunkScanner) peek() byte {

@@ -15,11 +15,12 @@ import (
 
 	"github.com/MichaelKinsy/PiG/ai"
 	"github.com/MichaelKinsy/PiG/internal/jsloop"
+	"github.com/MichaelKinsy/PiG/internal/orderedjson"
 	"github.com/MichaelKinsy/PiG/internal/procpolicy"
 )
 
-// Tool-call execution for one assistant message. Mirrors upstream
-// packages/agent/src/agent-loop.ts executeToolCalls and its helpers.
+// Tool-call execution for one assistant message.
+// Ports packages/agent/src/agent-loop.ts (executeToolCalls and its helpers).
 //
 // 本文件实现"一次 assistant 回复里全部工具调用"的执行管线，分三段：
 //   prepareToolCall（查工具 → 参数归一化 → schema 校验 → before 钩子）
@@ -69,11 +70,12 @@ func (r *loopRun) toolCtx() context.Context {
 // 批次入口：只要有一个调用指向声明了 ToolModeSequential 的工具，整批
 // 退化为顺序执行——因为该工具的语义可能依赖"看不到并发中的兄弟调用"。
 func (r *loopRun) executeToolCalls(assistant *AssistantMessage, calls []pendingToolCall) executedToolCallBatch {
-	ctx := WithToolCallHookContext(r.toolCtx(), r.toolCallHookContext(assistant))
 	if r.h.cfg.ToolExecution == ToolModeSequential || r.hasSequentialToolCall(calls) {
+		// The hooks of these calls run one at a time, so they receive the run's own messages, as Pi's hooks do (hookView).
+		ctx := WithToolCallHookContext(r.toolCtx(), r.toolCallHookContext(assistant, hookView(r.context)))
 		return r.executeToolCallsSequential(ctx, calls)
 	}
-	return r.executeToolCallsParallel(ctx, calls)
+	return r.executeToolCallsParallel(r.toolCtx(), assistant, calls)
 }
 
 func (r *loopRun) hasSequentialToolCall(calls []pendingToolCall) bool {
@@ -87,11 +89,14 @@ func (r *loopRun) hasSequentialToolCall(calls []pendingToolCall) bool {
 
 // executeToolCallsSequential prepares, executes, and finalizes each call
 // before the next one starts, emitting each call's tool-result message as soon
-// as the call is finalized.
+// as the call is finalized. An aborted run does not end the batch early: the
+// calls it had not reached are still started and answered (prepareToolCall),
+// so no call is left without a result (Pi 4438c58ba, #9986).
 func (r *loopRun) executeToolCallsSequential(ctx context.Context, calls []pendingToolCall) executedToolCallBatch {
 	finalized := make([]finalizedToolCall, 0, len(calls))
 	messages := make([]ToolResultMessage, 0, len(calls))
 	for _, call := range calls {
+		call = r.h.stripIntentField(call)
 		r.h.emitToolExecutionStart(call)
 		var f finalizedToolCall
 		// prepare 通过：执行 + after 钩子定稿。
@@ -110,9 +115,6 @@ func (r *loopRun) executeToolCallsSequential(ctx context.Context, calls []pendin
 		r.h.emitToolExecutionEnd(f)
 		messages = append(messages, r.appendToolResult(f))
 		finalized = append(finalized, f)
-		if ctx.Err() != nil {
-			break
-		}
 	}
 	return executedToolCallBatch{messages: messages, terminate: shouldTerminateToolBatch(finalized)}
 }
@@ -138,16 +140,24 @@ func (r *loopRun) executeToolCallsSequential(ctx context.Context, calls []pendin
 // prefix — including a file-mutation-queue registration — in call order,
 // before any call's async work begins, and Go's per-call goroutines below
 // have no equivalent guarantee on their own (see QueueOrderable).
-func (r *loopRun) executeToolCallsParallel(ctx context.Context, calls []pendingToolCall) executedToolCallBatch {
+// executeToolCallsParallel runs the calls at once. Every call is handed the run's own messages (hookView), as Pi hands every call
+// currentContext (prepareToolCall, and each call's closure under Promise.all): what a before hook, a tool or an after hook replaces in
+// place, the batch's other calls and the next request see. The run does not read or write that array from the start of the first
+// call's tool to the end of the last call's after hooks. The before hooks run one after another here. The after hooks of a call start
+// once the hooks of every call that settled before it returned or invoked their first extension handler (finalizeCalledTool), so the
+// batch's hooks write the array one at a time. The tools run at the same time, which Pi's never do (one thread): a tool that reads or
+// writes the messages while another call's tool or after hook does shares memory with that code and synchronizes with it.
+func (r *loopRun) executeToolCallsParallel(ctx context.Context, assistant *AssistantMessage, calls []pendingToolCall) executedToolCallBatch {
 	outcomes := make([]toolCallOutcome, 0, len(calls))
 	callCtxs := make([]context.Context, 0, len(calls))
 	// 阶段一：按调用源顺序串行 prepare。顺序在此固定，之后 goroutine
 	// 的到达顺序不再影响同路径资源的排队序。
 	var registration registrationOrder
 	for _, call := range calls {
+		call = r.h.stripIntentField(call)
 		r.h.emitToolExecutionStart(call)
-		outcome := r.h.prepareToolCall(ctx, call)
-		callCtx := ctx
+		callCtx := WithToolCallHookContext(ctx, r.toolCallHookContext(assistant, hookView(r.context)))
+		outcome := r.h.prepareToolCall(callCtx, call)
 		if outcome.prepared != nil {
 			// 声明了 QueueOrderable 的工具（文件写入类）：此刻就在
 			// 变更队列占好位，票据随 ctx 传给 Execute。
@@ -177,9 +187,6 @@ func (r *loopRun) executeToolCallsParallel(ctx context.Context, calls []pendingT
 		}
 		outcomes = append(outcomes, outcome)
 		callCtxs = append(callCtxs, callCtx)
-		if ctx.Err() != nil {
-			break
-		}
 	}
 
 	// 阶段二：已准备的调用每个一个 goroutine 并发执行；prepare 失败
@@ -325,6 +332,7 @@ func (h *loopHost) finalizeCalledTool(ctx context.Context, prepared preparedTool
 func (r *loopRun) failToolCallsFromTruncatedMessage(calls []pendingToolCall) executedToolCallBatch {
 	messages := make([]ToolResultMessage, 0, len(calls))
 	for _, call := range calls {
+		call = r.h.stripIntentField(call)
 		r.h.emitToolExecutionStart(call)
 		finalized := immediateToolCall(call, errorToolResult(`Tool call "`+call.name+
 			`" was not executed: the response hit the output token limit, so its arguments may be truncated. Re-issue the tool call with complete arguments.`))
@@ -398,17 +406,24 @@ func (h *loopHost) prepareToolCall(ctx context.Context, call pendingToolCall) to
 // Mirrors upstream prepareToolCall, whose config is ToolCallHooks and whose
 // tools default to the context's (.upstream/v0.99.1/packages/agent/src/agent-loop.ts:707-716).
 //
-// 执行前的全部裁决，任何一步不过都会以 finalized（带 isError 的结果）
-// 短路返回，根本不到 Execute：
-//  1. findTool 查名字，查无此工具 → 立即错误结果；
-//  2. ArgumentPreparer 归一化旧式参数形状（在 schema 校验之前）；
-//  3. schema 校验（优先 ArgumentSchema()，退回 Schema().Parameters）；
-//  4. 逐个跑 BeforeToolCall 钩子：Block 拦截、Args 改写（不再校验）；
-//  5. ctx 已取消 → "Operation aborted"。
+// Once aborted, it skips preparation and the hooks: the answer is "Operation
+// aborted" before the tool lookup, the argument preparation, the validation
+// and the before hooks. Callers still record this result, so no call is left
+// without one (Pi 4438c58ba agent-loop.ts:716-725, #9986).
+//
+// 执行前的全部裁决（abort 最先判，已取消直接返回错误结果）：
+//  1. ctx 已取消 → "Operation aborted"；
+//  2. findTool 查名字，查无此工具 → 立即错误结果；
+//  3. ArgumentPreparer 归一化旧式参数形状（在 schema 校验之前）；
+//  4. schema 校验（优先 ArgumentSchema()，退回 Schema().Parameters）；
+//  5. 逐个跑 BeforeToolCall 钩子：Block 拦截、Args 改写（不再校验）。
 //
 // defer recover 把 prepare 阶段的 panic 也变成错误结果——工具侧的崩溃
 // 不允许掀翻整个 run。
 func prepareToolCall(ctx context.Context, tools []AgentTool, hooks ToolCallHooks, call pendingToolCall) (outcome toolCallOutcome) {
+	if ctx.Err() != nil {
+		return immediateOutcome(call, errorToolResult("Operation aborted"))
+	}
 	tool := findTool(tools, call.name)
 	if tool == nil {
 		return immediateOutcome(call, errorToolResult("Tool "+call.name+" not found"))
@@ -427,26 +442,49 @@ func prepareToolCall(ctx context.Context, tools []AgentTool, hooks ToolCallHooks
 	if preparer, ok := tool.(ArgumentPreparer); ok {
 		prepared, err := preparer.PrepareArguments(args)
 		if err != nil {
-			return immediateOutcome(call, errorToolResult(err.Error()))
+			res := errorToolResult(err.Error())
+			if detailed, ok := errors.AsType[DetailedError](err); ok {
+				if d := detailed.ToolResultDetails(); d != nil {
+					res.Details = d
+				}
+			}
+			return immediateOutcome(call, res)
 		}
 		if len(prepared) > 0 {
 			args = prepared
 		}
 	}
-	var validationErr error
-	// 校验路径二选一：工具自带原始 ArgumentSchema 就按原文校验；
+	// Pi validates tool.parameters itself, in the member order the tool authored them (validation.ts:59: getValidator(tool.parameters).parse).
+	// 校验 schema 二选一：工具自带 ArgumentSchema() 就按原文校验；
 	// 否则用 Schema().Parameters 的声明式参数描述。
+	var parameters json.RawMessage
 	if schemaTool, ok := tool.(interface{ ArgumentSchema() json.RawMessage }); ok {
-		args, validationErr = ai.ValidateToolArgumentsJSON(call.name, schemaTool.ArgumentSchema(), args)
+		parameters = schemaTool.ArgumentSchema()
+	} else if declared := tool.Schema(); declared.Parameters != nil {
+		encoded, err := declared.ParametersJSON()
+		if err != nil {
+			return immediateOutcome(call, errorToolResult(err.Error()))
+		}
+		parameters = encoded
 	} else {
-		args, validationErr = ai.ValidateToolArgumentsSchema(call.name, tool.Schema().Parameters, args)
+		parameters = json.RawMessage("{}")
 	}
+	validated, validationErr := ai.ValidateToolArgumentsJSON(call.name, parameters, args)
 	if validationErr != nil {
-		return immediateOutcome(call, errorToolResult(validationErr.Error()))
+		if lenient, ok := tool.(LenientArgumentValidator); ok && lenient.LenientValidation() {
+			// Tool owns its own validation/recovery: keep prepared args untouched.
+		} else {
+			return immediateOutcome(call, errorToolResult(validationErr.Error()))
+		}
+	} else {
+		args = validated
 	}
 	for _, hook := range hooks.before() {
 		hookResult := hook(ctx, call.id, call.name, args)
-		if hookResult.Err != nil {
+		// upstream awaits the hook to its end and then finds the signal aborted (agent-loop.ts:747-753): the answer is the abort's. A Go hook
+		// that stops waiting because the run was aborted returns the context's own error (a handler in another process is not awaited past the
+		// abort); that is the abort, not an error the hook threw, which upstream's catch still reports under an aborted signal.
+		if hookResult.Err != nil && (ctx.Err() == nil || !errors.Is(hookResult.Err, ctx.Err())) {
 			return immediateOutcome(call, errorToolResult(hookResult.Err.Error()))
 		}
 		if ctx.Err() != nil {
@@ -468,9 +506,6 @@ func prepareToolCall(ctx context.Context, tools []AgentTool, hooks ToolCallHooks
 			// 完成，改写是钩子的责任。
 			args = hookResult.Args
 		}
-	}
-	if ctx.Err() != nil {
-		return immediateOutcome(call, errorToolResult("Operation aborted"))
 	}
 	return toolCallOutcome{prepared: &preparedToolCall{call: call, tool: tool, args: args}}
 }
@@ -586,6 +621,11 @@ func executeTool(ctx context.Context, prepared preparedToolCall, onUpdate ToolUp
 			result, err = AgentToolResult{}, errors.New(thrownMessage(recovered))
 		}
 	}()
+	// A tool awaits real work, so the task of Pi's loop that started it ends here (jsloop.Task). What the tool runs is not the run's own, so it sees no Task.
+	if task := jsloop.TaskFrom(ctx); task != nil {
+		task.End()
+		ctx = jsloop.WithTask(ctx, nil)
+	}
 	// Pi's loop turns while a tool awaits its I/O, so the timer callbacks an extension queued run (jsloop.Turns). A tool that runs in an extension (ExtensionTool) turns the loop only if its own code awaits, which the extension runtime reports itself: it marks the calls of a timer that fires after the handler returned.
 	if extension, ok := prepared.tool.(ExtensionTool); !ok || !extension.RunsInExtension() {
 		defer jsloop.TurnsFrom(ctx).Wait()()
@@ -709,12 +749,58 @@ func isNullishJSON(raw json.RawMessage) bool {
 	return len(raw) == 0 || string(bytes.TrimSpace(raw)) == "null"
 }
 
+func (h *loopHost) stripIntentField(call pendingToolCall) pendingToolCall {
+	tool := h.findTool(call.name)
+	if tool == nil {
+		return call
+	}
+	provider, ok := tool.(IntentFieldProvider)
+	if !ok {
+		return call
+	}
+	field := provider.IntentField()
+	if field == "" || len(call.args) == 0 {
+		return call
+	}
+	stripped, intent := extractIntentField(json.RawMessage(call.args), field)
+	call.args = toolCallArguments(stripped)
+	call.intent = intent
+	return call
+}
+
+// extractIntentField extracts a top-level string key from raw JSON object bytes and returns
+// the object without that key (preserving remaining key order) plus the string value.
+// Returns (raw, "") without allocation if field is absent or not a JSON string.
+func extractIntentField(raw json.RawMessage, field string) (json.RawMessage, string) {
+	if field == "" || len(raw) == 0 || !bytes.Contains(raw, []byte(field)) {
+		return raw, ""
+	}
+	obj, err := orderedjson.Parse(raw)
+	if err != nil {
+		return raw, ""
+	}
+	valRaw, ok := obj.Get(field)
+	if !ok {
+		return raw, ""
+	}
+	var intent string
+	if err := json.Unmarshal(valRaw, &intent); err != nil {
+		return raw, ""
+	}
+	obj.Delete(field)
+	encoded, err := obj.MarshalJSON()
+	if err != nil {
+		return raw, intent
+	}
+	return json.RawMessage(encoded), intent
+}
+
 func (h *loopHost) emitToolExecutionStart(call pendingToolCall) {
 	label := ""
 	if tool := h.findTool(call.name); tool != nil {
 		label = tool.Label()
 	}
-	h.emit(ToolExecutionStartEvent{ToolCallID: call.id, ToolName: call.name, ToolLabel: label, Args: json.RawMessage(call.args)})
+	h.emit(ToolExecutionStartEvent{ToolCallID: call.id, ToolName: call.name, ToolLabel: label, Args: json.RawMessage(call.args), Intent: call.intent})
 }
 
 func (h *loopHost) emitToolExecutionEnd(finalized finalizedToolCall) {
@@ -736,6 +822,7 @@ func (f finalizedToolCall) durationMs() *int64 {
 	if !f.executed {
 		return nil
 	}
+	//portlint:allow numbers agent-loop.ts:826-852 Math.round(durationMs): a time.Duration is a finite non-negative nanosecond count, so the quotient is finite and in int64 range, and math.Round equals Math.round off negative halves
 	return new(int64(math.Round(float64(f.duration) / float64(time.Millisecond))))
 }
 

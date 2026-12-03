@@ -50,8 +50,7 @@ var cliLeakIncidental = map[string][]string{
 		"- bash: Execute bash commands (ls, grep, find, etc.)",
 		"- Use bash for file operations like ls, rg, find",
 		"PiG documentation (read only when the user asks",
-		"read the docs and examples",
-		"Always read pig .md files completely",
+		"read the relevant docs and examples in full",
 	},
 }
 
@@ -107,7 +106,7 @@ func cliLeakSurfaces(agentDir string) []cliLeakSurface {
 			for name, value := range stripLeakProviderEnv {
 				t.Setenv(name, value)
 			}
-			return modelProviders(captureStdout(func() { printModelList(codingagent.NewModelRegistry(agentDir), "") }))
+			return modelProviders(captureStdout(func() { printModelTable(codingagent.NewModelRegistry(agentDir), "") }))
 		}},
 	}
 }
@@ -202,6 +201,9 @@ func TestStripLeakGate(t *testing.T) {
 		sessionCommands := 0
 		for _, list := range sessionLists {
 			for _, id := range pigstrip.Known(list) {
+				if pigstrip.Has(list, id) {
+					continue // this build compiles the ID out: an API's leak names are the providers this binary registers, so it has none
+				}
 				patterns, err := leakgate.Names(list, id)
 				if err != nil {
 					t.Fatal(err)
@@ -254,6 +256,9 @@ func TestStripLeakGate(t *testing.T) {
 				if slices.Contains(keep, id) {
 					continue
 				}
+				if pigstrip.Has(list, id) {
+					continue // this build compiles the ID out: an API's leak names are the providers this binary registers, so it has none
+				}
 				patterns, err := leakgate.Names(list, id)
 				if err != nil {
 					t.Fatal(err)
@@ -298,6 +303,9 @@ func TestStripLeakGate(t *testing.T) {
 				stdout = modelProviders(stdout)
 			}
 			for _, stripped := range compiledOut {
+				if stripped.list == pigstrip.ListAPIs && pigstrip.Has(stripped.list, stripped.id) {
+					continue // this test binary compiles the API out, so it knows no provider that uses only it
+				}
 				patterns, err := leakgate.Names(stripped.list, stripped.id)
 				if err != nil {
 					t.Fatal(err)

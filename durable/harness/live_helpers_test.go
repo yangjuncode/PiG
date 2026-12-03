@@ -34,7 +34,7 @@ func busyLive() *delta.Object {
 	)
 }
 
-// endRun (live.ts:88-95): the run's inputs settle and `run` goes only when taskId owns the run, but `generation` and `tools` always go.
+// endRun (live.ts): the run's inputs settle and `run` goes only when taskId owns the run, and an end without an answer records runFailure there too; `generation` and `tools` always go.
 //
 // mutation-checked: ending any task's run, keeping generation, keeping tools, skipping the settlement and keeping run each fail a case.
 func TestEndRunSettlesAndRemovesTheRunOnlyForItsOwner(t *testing.T) {
@@ -50,11 +50,14 @@ func TestEndRunSettlesAndRemovesTheRunOnlyForItsOwner(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			live, tx := busyLive(), &settleRecorder{}
-			if err := EndRun(tx, live, tc.taskId, settlement); err != nil {
+			if err := EndRun(tx, live, tc.taskId, runUnanswered(RunFaulted, nil)); err != nil {
 				t.Fatal(err)
 			}
 			if !slices.Equal(tx.settled, tc.wantSettled) || (len(tx.settled) > 0 && tx.settlement != settlement) {
 				t.Fatalf("settled %v with %+v, want %v with %+v", tx.settled, tx.settlement, tc.wantSettled, settlement)
+			}
+			if live.Has("runFailure") == tc.wantRun {
+				t.Fatalf("runFailure present = %v, want %v", live.Has("runFailure"), !tc.wantRun)
 			}
 			if live.Has("run") != tc.wantRun {
 				t.Fatalf("run present = %v, want %v", live.Has("run"), tc.wantRun)
@@ -156,4 +159,32 @@ func TestSettleSchedulerOutcomeOnlyTouchesWhatTheTaskOwns(t *testing.T) {
 			t.Fatal("the status of the faulted compaction task is still listed")
 		}
 	})
+}
+
+// FindSlot (live.ts findSlot, Pi 32c71a6d4): returns a FoundSlot tagged FoundSlotModel for a model tool slot,
+// FoundSlotNested for a nested tool slot (via binary search on ascending taskId), and nil when absent.
+func TestFindSlotTagsModelAndNestedSlots(t *testing.T) {
+	live := liveDraftOf(
+		"tools", []any{
+			delta.JsonObjectOf("taskId", float64(10), "callId", "c1", "name", "read"),
+			delta.JsonObjectOf("taskId", float64(20), "callId", "c2", "name", "write"),
+		},
+		"nestedTools", []any{
+			delta.JsonObjectOf("taskId", float64(30), "callId", "n1", "name", "bash"),
+			delta.JsonObjectOf("taskId", float64(45), "callId", "n2", "name", "grep"),
+			delta.JsonObjectOf("taskId", float64(60), "callId", "n3", "name", "edit"),
+		},
+	)
+	if got := FindSlot(live, 20); got == nil || got.Kind != FoundSlotModel || got.Slot.Get("callId") != "c2" {
+		t.Fatalf("FindSlot(20) = %+v, want FoundSlotModel c2", got)
+	}
+	if got := FindSlot(live, 45); got == nil || got.Kind != FoundSlotNested || got.Slot.Get("callId") != "n2" {
+		t.Fatalf("FindSlot(45) = %+v, want FoundSlotNested n2", got)
+	}
+	if got := FindSlot(live, 99); got != nil {
+		t.Fatalf("FindSlot(99) = %+v, want nil", got)
+	}
+	if got := FindSlot(liveDraftOf(), 10); got != nil {
+		t.Fatalf("FindSlot(empty, 10) = %+v, want nil", got)
+	}
 }

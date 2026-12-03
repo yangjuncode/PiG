@@ -25,8 +25,9 @@ func TestStreamedHighlightEqualsAWholeRun(t *testing.T) {
 	}
 	theme := ActiveTheme()
 	steps, resumed := 0, 0
-	for _, c := range corpus {
-		if !SupportsLanguage(c.Lang) {
+	for i, c := range corpus {
+		// Under the race detector every fourth sample runs (race_on_test.go).
+		if !SupportsLanguage(c.Lang) || raceEnabled && i%4 != 0 {
 			continue
 		}
 		hlMu.Lock()
@@ -42,16 +43,16 @@ func TestStreamedHighlightEqualsAWholeRun(t *testing.T) {
 				end++
 			}
 			code := c.Code[:end]
-			if base, _ := hlFindResume(code, c.Lang, true, theme); base.prefix != "" {
+			if base, _ := hlFindResume(code, c.Lang, theme, false); base.prefix != "" {
 				resumed++
 				// A point follows at least one scan iteration; its count is where the resumed run continues counting.
-				if base.iterations == 0 {
+				if base.point.Iterations == 0 {
 					t.Fatalf("%s (%s): the resume state at %d bytes holds no iteration count", c.ID, c.Lang, len(base.prefix))
 				}
 			}
 			steps++
-			got := highlightCodeLines(code, c.Lang, true)
-			want := highlightCodeUncached(highlightRegistry(), code, c.Lang, true, theme)
+			got := highlightCodeLines(code, c.Lang)
+			want := highlightCodeUncached(highlightRegistry(), code, c.Lang, theme)
 			if !slices.Equal(got, want) {
 				t.Fatalf("%s (%s) at %d of %d bytes:\n got %q\nwant %q", c.ID, c.Lang, end, len(c.Code), got, want)
 			}
@@ -99,8 +100,8 @@ func TestStreamedHighlightKeepsBlocksAndThemesApart(t *testing.T) {
 				for end < len(block) && !utf8.RuneStart(block[end]) {
 					end++
 				}
-				got := highlightCodeLines(block[:end], lang, true)
-				want := highlightCodeUncached(highlightRegistry(), block[:end], lang, true, ActiveTheme())
+				got := highlightCodeLines(block[:end], lang)
+				want := highlightCodeUncached(highlightRegistry(), block[:end], lang, ActiveTheme())
 				if !slices.Equal(got, want) {
 					t.Fatalf("%s step %d theme %s:\n got %q\nwant %q", lang, step, ActiveTheme().Name, got, want)
 				}

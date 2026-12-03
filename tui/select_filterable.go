@@ -130,6 +130,7 @@ func (f *FilterableList) SetCursor(idx int) {
 	if idx >= 0 && idx < len(f.filtered) {
 		f.cursor = idx
 		f.fixScroll()
+		f.Invalidate()
 	}
 }
 
@@ -197,7 +198,7 @@ func (f *FilterableList) HandleMouse(event TuiMouseEvent) *TuiMouseDispatchResul
 	if f.EnableSearch {
 		if event.Y == 0 {
 			if event.Type == MousePress && event.Button == MouseButtonLeft {
-				return &TuiMouseDispatchResult{TuiMouseEventResult: TuiMouseEventResult{Handled: true, Focus: true}}
+				return &TuiMouseDispatchResult{Handled: true, Focus: true}
 			}
 			return nil
 		}
@@ -220,7 +221,7 @@ func (f *FilterableList) HandleMouse(event TuiMouseEvent) *TuiMouseDispatchResul
 		if changed {
 			f.Invalidate()
 		}
-		return &TuiMouseDispatchResult{TuiMouseEventResult: TuiMouseEventResult{Handled: true, Render: new(changed)}}
+		return &TuiMouseDispatchResult{Handled: true, Render: new(changed)}
 	}
 	if event.Button != MouseButtonLeft || (event.Type != MousePress && event.Type != MouseClick) {
 		return nil
@@ -239,7 +240,7 @@ func (f *FilterableList) HandleMouse(event TuiMouseEvent) *TuiMouseDispatchResul
 		f.mousePressedIndex = itemIndex
 		f.cursor = itemIndex
 		f.Invalidate()
-		return &TuiMouseDispatchResult{TuiMouseEventResult: TuiMouseEventResult{Handled: true, Focus: true}}
+		return &TuiMouseDispatchResult{Handled: true, Focus: true}
 	}
 	clickedIndex := itemIndex
 	if f.mousePressedIndex >= 0 {
@@ -253,7 +254,7 @@ func (f *FilterableList) HandleMouse(event TuiMouseEvent) *TuiMouseDispatchResul
 		f.onSelect(f.selectedIndex)
 	}
 	f.Invalidate()
-	return &TuiMouseDispatchResult{TuiMouseEventResult: TuiMouseEventResult{Handled: true}}
+	return &TuiMouseDispatchResult{Handled: true}
 }
 
 // renderItem renders a single row. Mirrors upstream select-list.ts renderItem:
@@ -389,15 +390,13 @@ func normalizeToSingleLine(s string) string {
 	return strings.TrimSpace(string(out))
 }
 
-// CapturesSelectPageInput reports that the list handles tui.select.pageUp and tui.select.pageDown.
-func (f *FilterableList) CapturesSelectPageInput() bool { return true }
-
 // HandleInput updates the filter or moves the cursor.
 func (f *FilterableList) HandleInput(data string) {
 	// Route through the TUI keybinding registry so user overrides in
 	// ~/.pig/keybindings.json (tui.select.* / tui.input.*) take effect
 	// here. Mirrors upstream filterable-list.ts handleInput dispatch.
 	kb := GetTUIKeybindings()
+	pageIndex, isPage := GetSelectPageIndex(kb, data, f.cursor, len(f.filtered), f.MaxVisible)
 	// up and down are checked before confirm and cancel, as in upstream SelectList, so a key bound to two actions keeps the earlier one.
 	switch {
 	case f.EnableSearch && (data == "\x7f" || data == "\b"): // Backspace: filter edit
@@ -441,10 +440,10 @@ func (f *FilterableList) HandleInput(data string) {
 		if f.onCancel != nil {
 			f.onCancel()
 		}
-	case !f.EnableSearch && pageSelectionKey(kb, data):
-		// A list without search stands for upstream's SelectList, which moves by one visible page and does not wrap (Pi PR #7680).
+	case !f.EnableSearch && isPage:
+		// A list without search stands for upstream's SelectList, which moves by one visible page and does not wrap.
 		if len(f.filtered) > 0 {
-			f.cursor, _ = PageSelectionIndex(kb, data, f.cursor, len(f.filtered), f.MaxVisible)
+			f.cursor = pageIndex
 			f.fixScroll()
 		}
 	case f.EnableSearch && kb.Matches(data, KBSelectPageUp):

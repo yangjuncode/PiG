@@ -165,7 +165,11 @@ During initial theme detection and managed-tool setup, submitting keeps the text
 ### Fullscreen transcript
 
 These actions apply when `tuiMode` is `fullscreen`. They take precedence over
-editor actions that use the same key.
+editor actions that use the same key. While an overlay or a scrollable list such as
+autocomplete, `/settings`, or the model selector has focus, the scrolling and
+prompt-jump actions go to it instead of the transcript, so `tui.select.pageUp`
+and `tui.select.pageDown` move the list selection. Transcript search actions keep
+working.
 
 | Action | Default key | Effect |
 |---|---|---|
@@ -193,7 +197,7 @@ or `WSL_INTEROP`.
 
 | Action | macOS | Linux | WSL | Windows |
 |---|---|---|---|---|
-| `app.clipboard.pasteImage` | `ctrl+v` | `ctrl+v` | `alt+v` | `alt+v` |
+| `app.clipboard.pasteImage` | `ctrl+v` | `ctrl+v` | `alt+v, ctrl+v` | `alt+v, ctrl+v` |
 | `app.suspend` | `ctrl+z` | `ctrl+z` | `ctrl+z` | none |
 | `app.message.dequeue` | `alt+up` | `alt+up` | `alt+q` | `alt+q` |
 | `app.message.followUp` | `alt+enter` | `alt+enter` | `ctrl+q` | `ctrl+q` |

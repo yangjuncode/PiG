@@ -13,7 +13,8 @@ import (
 	"github.com/MichaelKinsy/PiG/internal/orderedjson"
 )
 
-func providerOptionsWire(o ai.StreamOptions) map[string]any {
+// encodeProviderOptions is the wire form of the options a provider's stream receives. It carries the caller's API key; the extension receives it as `apiKey`.
+func encodeProviderOptions(o ai.StreamOptions) map[string]any {
 	values := map[string]any{"apiKey": o.APIKey}
 	optional := map[string]any{"reasoning": o.Thinking, "reasoningEffort": o.ReasoningEffort, "effort": o.Effort, "thinkingDisplay": o.ThinkingDisplay, "cacheRetention": o.CacheRetention, "sessionId": o.SessionID, "transport": o.Transport}
 	for key, value := range optional {
@@ -105,11 +106,14 @@ func (h *Host) providerStreamCallback(me *managedExt, name string) extension.Pro
 		stream := ai.NewAssistantMessageEventStream()
 		fail := func(err error) {
 			reason := ai.StopReasonError
+			if parent.Err() != nil {
+				reason = ai.StopReasonAborted
+			}
 			_ = stream.Push(ai.ErrorEvent{Reason: reason, Error: &ai.AssistantMessage{API: model.ProviderMeta.API, Provider: model.ProviderMeta.ProviderID, Model: model.ID, Content: []ai.AssistantContentBlock{}, StopReason: reason, ErrorMessage: err.Error()}})
 			cancel()
 		}
 		//portlint:allow mapkeyorder the positional arguments of provider.stream(model, context, options) (models.ts:213), which the runtime reads by name; the model object inside keeps Pi's member order
-		args, err := json.Marshal(map[string]any{"model": extension.ModelValue{Model: model}, "context": map[string]any{"messages": transcript.Messages()}, "options": providerOptionsWire(options)})
+		args, err := json.Marshal(map[string]any{"model": extension.ModelValue{Model: model}, "context": map[string]any{"messages": transcript.Messages()}, "options": encodeProviderOptions(options)})
 		if err != nil {
 			fail(err)
 			return stream

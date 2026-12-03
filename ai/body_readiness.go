@@ -13,7 +13,6 @@ import (
 	"context"
 	"errors"
 	"io"
-	"iter"
 	"net"
 	"sync"
 
@@ -88,7 +87,7 @@ type observedBodyReadiness struct {
 
 func newObservedBodyReadiness(body *observedResponseBody) *observedBodyReadiness {
 	readiness := &observedBodyReadiness{body: body, waits: make(chan func(bodyReadSignal), 1), joined: make(chan struct{})}
-	readiness.next, readiness.stop = iter.Pull(readiness.reads)
+	readiness.next, readiness.stop = pull(readiness.reads)
 	//portlint:allow golifetime waitBody ends when Close closes waits, and Close waits on joined
 	go readiness.waitBody()
 	return readiness
@@ -99,7 +98,7 @@ func newObservedBodyReadiness(body *observedResponseBody) *observedBodyReadiness
 //perf:hot
 func (readiness *observedBodyReadiness) reads(yield func(bodyReadSignal) bool) {
 	readiness.read.yield = yield
-	readiness.read.owner = goroutineid.Current()
+	readiness.read.owner = goroutineid.Token()
 	// The coroutine ends when Close stops it, after waitBody delivered any read that was waiting; no read runs after it.
 	defer readiness.buffer.release()
 	var failed error

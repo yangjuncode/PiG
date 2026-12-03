@@ -4,6 +4,7 @@ package ciimages
 
 import (
 	"fmt"
+	"go/build"
 	"io/fs"
 	"maps"
 	"os"
@@ -20,10 +21,11 @@ import (
 
 const modulePath = "github.com/MichaelKinsy/PiG"
 
-// windowsOnlyTestPackages walks the root module for test files that only a
-// Windows build selects: a _windows_test.go name or a "//go:build windows" or
-// "//go:build !unix" line. A file whose constraint also needs a custom tag (integration, parity)
-// is not selected by a default go test and is left out.
+// windowsOnlyTestPackages walks the root module for test files that a Windows
+// build selects and a Linux build does not: a _windows_test.go name, or a build
+// constraint such as "windows", "!unix" or "!unix || darwin". A file whose
+// constraint also needs a custom tag (integration, parity) is not selected by a
+// default go test and is left out.
 func windowsOnlyTestPackages(t *testing.T, root string) []string {
 	t.Helper()
 	packages := map[string]bool{}
@@ -47,10 +49,7 @@ func windowsOnlyTestPackages(t *testing.T, root string) []string {
 		if !strings.HasSuffix(name, "_test.go") {
 			return nil
 		}
-		constraint := buildConstraint(t, file)
-		// "!unix" selects the file on Windows and on no Linux or macOS build.
-		windowsOnly := constraint == "windows" || constraint == "!unix" || strings.HasSuffix(name, "_windows_test.go") && (constraint == "" || constraint == "windows")
-		if windowsOnly {
+		if selectedByGOOS(t, "windows", file) && !selectedByGOOS(t, "linux", file) {
 			rel, err := filepath.Rel(root, filepath.Dir(file))
 			if err != nil {
 				return err
@@ -65,22 +64,20 @@ func windowsOnlyTestPackages(t *testing.T, root string) []string {
 	return slices.Sorted(maps.Keys(packages))
 }
 
-func buildConstraint(t *testing.T, file string) string {
+// selectedByGOOS reports whether a default go test build for goos compiles
+// file: the toolchain's file-name and build-constraint rules with no custom tag.
+func selectedByGOOS(t *testing.T, goos, file string) bool {
 	t.Helper()
-	data, err := os.ReadFile(file)
+	ctx := build.Default
+	ctx.GOOS = goos
+	if goos == "windows" {
+		ctx.CgoEnabled = false
+	}
+	ok, err := ctx.MatchFile(filepath.Dir(file), filepath.Base(file))
 	if err != nil {
 		t.Fatal(err)
 	}
-	for line := range strings.Lines(string(data)) {
-		line = strings.TrimSpace(line)
-		if constraint, ok := strings.CutPrefix(line, "//go:build "); ok {
-			return strings.TrimSpace(constraint)
-		}
-		if strings.HasPrefix(line, "package ") {
-			break
-		}
-	}
-	return ""
+	return ok
 }
 
 func runWindowsTestPackages(t *testing.T, env ...string) (string, error) {
@@ -142,7 +139,8 @@ func TestWindowsShardsTestEverySelectedPackage(t *testing.T) {
 	for shard := 1; shard <= shards; shard++ {
 		wantUnits = append(wantUnits, "cli-"+strconv.Itoa(shard))
 	}
-	wantUnits = append(wantUnits, "extension-host-1", "extension-host-2", "extension-host-3", "extension-conformance-1", "extension-conformance-2")
+	wantUnits = append(wantUnits, hostUnits(t)...)
+	wantUnits = append(wantUnits, "extension-conformance-1", "extension-conformance-2", "extension-conformance-3", "extension-conformance-4", "extension-conformance-5", "extension-conformance-6", "extension-conformance-7", "extension-conformance-8", "extension-conformance-9", "extension-conformance-10")
 	var gotUnits []string
 	for _, entry := range planFor(t, "merge_group", "").shards("windows") {
 		units := strings.Fields(entry)
@@ -235,8 +233,9 @@ func TestWindowsShardsTestEverySelectedPackage(t *testing.T) {
 	if !droppedCLI {
 		t.Errorf("native shards test %s whole as well as in its shards", cliPkg)
 	}
-	// The two jobs of each extension pair split the package's tests with test-shard-pattern.sh, so each test runs once.
-	for _, want := range []string{`extension-host-*) package=./coding/extension/host/subprocess shards=3`, `extension-conformance-*) package=./test/extension-conformance shards=2`, `test-shard-pattern.sh "${EXTENSION_SHARD##*-}" "$shards" "$package"`} {
+	// The jobs of each extension package split its tests with test-shard-pattern.sh, so each test runs once.
+	hostCount, hostPkg := hostShards(t)
+	for _, want := range []string{`extension-host-*) package=` + hostPkg + ` shards=` + strconv.Itoa(hostCount), `extension-conformance-*) package=./test/extension-conformance shards=10`, `test-shard-pattern.sh "${EXTENSION_SHARD##*-}" "$shards" "$package"`} {
 		found := false
 		for _, step := range job.Steps {
 			if strings.Contains(step.Run, want) && step.If == "startsWith(matrix.shard, 'extension-')" {
@@ -254,6 +253,34 @@ func TestWindowsShardsTestEverySelectedPackage(t *testing.T) {
 	}
 	if conformanceRun.MatchString(extensionRuns) {
 		t.Errorf("extension-host shard also tests %s, so the shards do not split the extension work", conformancePkg)
+	}
+	// The shared extension cell cache (testenv.SharedCellCacheDir) must live under RUNNER_TEMP (D:), not C:\Users\...\AppData\Local:
+	// every Node runtime materialization creates ~1,890 hard links and C: is several times slower for many small files on hosted Windows runners.
+	cellCacheOnTemp := false
+	for _, step := range job.Steps {
+		if strings.Contains(step.Run, "PIG_TEST_CELL_CACHE=") && strings.Contains(step.Run, "RUNNER_TEMP") {
+			cellCacheOnTemp = true
+		}
+	}
+	if !cellCacheOnTemp {
+		t.Errorf("windows job does not place PIG_TEST_CELL_CACHE under RUNNER_TEMP")
+	}
+	// The Windows extension-conformance weights section must match the workflow's 10 shards and pin tests to every shard.
+	weights, err := os.ReadFile(filepath.Join(repoRoot(t), "automation", "ci", "test-shard-weights.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	winConf := regexp.MustCompile(`(?m)^package \./test/extension-conformance\nshards 10\n((?:[0-9]+ \S+\n)*)`).FindSubmatch(weights)
+	if winConf == nil {
+		t.Fatalf("test-shard-weights.txt has no section for ./test/extension-conformance shards 10")
+	}
+	pinned := map[string]bool{}
+	for line := range strings.Lines(string(winConf[1])) {
+		shard, _, _ := strings.Cut(line, " ")
+		pinned[shard] = true
+	}
+	if len(pinned) != 10 {
+		t.Errorf("test-shard-weights.txt pins Windows extension-conformance tests to %d of 10 shards", len(pinned))
 	}
 }
 

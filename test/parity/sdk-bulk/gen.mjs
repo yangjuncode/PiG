@@ -17,14 +17,23 @@ import { pathToFileURL } from "node:url";
 const [srcDir, eawDir, outDir] = process.argv.slice(2);
 if (!srcDir || !eawDir || !outDir) throw new Error("usage: gen.mjs <tui/src> <get-east-asian-width> <out>");
 
-// Pi's utils.ts imports a bare "get-east-asian-width"; stage the sources next to a node_modules holding it.
+// Pi's utils.ts imports a bare "get-east-asian-width"; stage the sources next to a node_modules holding it. The staged dist sits where the
+// installed package keeps it (node_modules/@earendil-works/pi-tui/dist).
 const stage = fs.mkdtempSync(path.join(os.tmpdir(), "pig-vectors-"));
-fs.cpSync(path.join(srcDir, "dist"), path.join(stage, "src"), { recursive: true });
+const staged = path.join(stage, "node_modules", "@earendil-works", "pi-tui", "dist");
+fs.cpSync(path.join(srcDir, "dist"), staged, { recursive: true });
+// The installed dist is read-only when it comes from the build cache; the staged copy must stay removable.
+const makeWritable = (p) => {
+	const st = fs.lstatSync(p);
+	if (st.isSymbolicLink()) return;
+	fs.chmodSync(p, st.mode | 0o700);
+	if (st.isDirectory()) for (const entry of fs.readdirSync(p)) makeWritable(path.join(p, entry));
+};
+makeWritable(stage);
 fs.writeFileSync(path.join(stage, "package.json"), '{"type":"module"}');
 const piVersion = JSON.parse(fs.readFileSync(path.join(srcDir, "package.json"), "utf8")).version;
-fs.mkdirSync(path.join(stage, "node_modules"));
 fs.symlinkSync(path.resolve(eawDir), path.join(stage, "node_modules", "get-east-asian-width"));
-const load = (name) => import(pathToFileURL(path.join(stage, "src", name.replace(/\.ts$/, ".js"))).href);
+const load = (name) => import(pathToFileURL(path.join(staged, name.replace(/\.ts$/, ".js"))).href);
 const utils = await load("utils.ts");
 const keys = await load("keys.ts");
 const fuzzy = await load("fuzzy.ts");
@@ -32,7 +41,7 @@ const colors = await load("colors.ts");
 const keybindings = await load("keybindings.ts");
 const image = await load("terminal-image.ts");
 // CURSOR_MARKER lives in tui.ts, which pulls in the whole terminal stack; read its literal from the pinned source.
-const cursorMarker = new Function(`return ${/export const CURSOR_MARKER = ("[^"]*");/.exec(fs.readFileSync(path.join(stage, "src", "tui.js"), "utf8"))[1]}`)();
+const cursorMarker = new Function(`return ${/export const CURSOR_MARKER = ("[^"]*");/.exec(fs.readFileSync(path.join(staged, "tui.js"), "utf8"))[1]}`)();
 const meta = { pi: piVersion, node: process.version, unicode: process.versions.unicode };
 
 let seed = 0x9e3779b9;
@@ -246,11 +255,11 @@ for (let i = 0; i < 300; i++) {
 write("tui-colors.json", co);
 
 // ---------------------------------------------------------------- terminal capabilities, hyperlink
-const envKeys = ["TMUX", "TERM", "TERM_PROGRAM", "TERMINAL_EMULATOR", "COLORTERM", "KITTY_WINDOW_ID", "GHOSTTY_RESOURCES_DIR", "WEZTERM_PANE", "WARP_SESSION_ID", "WARP_TERMINAL_SESSION_UUID", "ITERM_SESSION_ID", "WT_SESSION", "PI_HYPERLINKS", "PI_IMAGE_PROTOCOL", "PI_TRUE_COLOR"];
+const envKeys = ["TMUX", "TERM", "TERM_PROGRAM", "TERMINAL_EMULATOR", "COLORTERM", "KITTY_WINDOW_ID", "ALACRITTY_WINDOW_ID", "GHOSTTY_RESOURCES_DIR", "WEZTERM_PANE", "WARP_SESSION_ID", "WARP_TERMINAL_SESSION_UUID", "ITERM_SESSION_ID", "WT_SESSION", "PI_HYPERLINKS", "PI_IMAGE_PROTOCOL", "PI_TRUE_COLOR"];
 const envPool = {
 	TMUX: ["/tmp/tmux-1/default,1,0"], TERM: ["xterm-256color", "tmux-256color", "screen", "screen-256color", "xterm-ghostty", "xterm-direct", "alacritty", "dumb", "XTERM-DIRECT", "TMUX", "Screen"],
 	TERM_PROGRAM: ["kitty", "ghostty", "WezTerm", "wezterm", "WarpTerminal", "iTerm.app", "alacritty", "vscode", "zed", "Apple_Terminal", "tmux"], TERMINAL_EMULATOR: ["JetBrains-JediTerm", "other"],
-	COLORTERM: ["truecolor", "24bit", "TrueColor", "yes", ""], KITTY_WINDOW_ID: ["1"], GHOSTTY_RESOURCES_DIR: ["/x"], WEZTERM_PANE: ["0"], WARP_SESSION_ID: ["s"], WARP_TERMINAL_SESSION_UUID: ["u"], ITERM_SESSION_ID: ["w0t0p0"], WT_SESSION: ["g"],
+	COLORTERM: ["truecolor", "24bit", "TrueColor", "yes", ""], KITTY_WINDOW_ID: ["1"], ALACRITTY_WINDOW_ID: ["1"], GHOSTTY_RESOURCES_DIR: ["/x"], WEZTERM_PANE: ["0"], WARP_SESSION_ID: ["s"], WARP_TERMINAL_SESSION_UUID: ["u"], ITERM_SESSION_ID: ["w0t0p0"], WT_SESSION: ["g"],
 	PI_HYPERLINKS: ["1", "0", "true", ""], PI_IMAGE_PROTOCOL: ["kitty", "KITTY", "iterm2", "ITerm2", "none", "0", "sixel", ""], PI_TRUE_COLOR: ["1", "0", "yes", ""],
 };
 const platformDesc = Object.getOwnPropertyDescriptor(process, "platform");

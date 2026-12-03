@@ -3,7 +3,9 @@ package tui
 
 import (
 	"strings"
+	"time"
 
+	"github.com/MichaelKinsy/PiG/extensions/sdk/frontend"
 	"github.com/MichaelKinsy/PiG/internal/jsstring"
 )
 
@@ -17,11 +19,15 @@ const (
 // Ports packages/coding-agent/src/modes/interactive/components/assistant-message.ts.
 type AssistantMessageComponent struct {
 	Container
-	contentContainer  *Container
-	thinking          string
-	text              string
-	hidden            bool // whether thinking trace is hidden
-	hiddenLabel       string
+	contentContainer *Container
+	thinking         string
+	text             string
+	hidden           bool // whether thinking trace is hidden
+	hiddenLabel      string
+	// ownedRuns is whether an extension owns the thinking runs (SetOwnedThinkingRuns); runDrawsNothing holds, per thinking run, whether
+	// its last render drew no rows.
+	ownedRuns         bool
+	runDrawsNothing   []bool
 	stopReason        string
 	errorMessage      string
 	hasToolCalls      bool // skip error/abort rendering when tools handle their own
@@ -46,9 +52,49 @@ type AssistantMessageComponent struct {
 	// spacers, thinkingRuns and terminalError are the children updateContent keeps across updates (see updateContent).
 	spacers           []*Spacer
 	thinkingRuns      []thinkingRunRegion
+	hiddenMemo        hiddenThinkingMemo
 	terminalError     []Component
 	terminalErrorLine string
 	terminalErrorPad  int
+	// rowBuf is the array renderBorrowedChild renders into.
+	rowBuf []string
+	// streamMemos is what the block's Markdown segments kept at the frame last drawn, held while the message streams (pinStreamMemos).
+	streamMemos []*markdownMemos
+	// messageID, timestamp and turnUsage carry persisted/per-turn metadata for D91 frontends.
+	messageID string
+	timestamp time.Time
+	turnUsage *frontend.TurnUsage
+}
+
+// SetMessageMeta updates the persisted session entry ID and creation timestamp
+// for D91 frontends. Terminal rendering is unchanged.
+// pig additive (D91).
+func (b *AssistantMessageComponent) SetMessageMeta(id string, ts time.Time) {
+	if b.messageID == id && b.timestamp.Equal(ts) {
+		return
+	}
+	b.messageID = id
+	b.timestamp = ts
+	b.invalidatable.Invalidate()
+}
+
+// SetTurnUsage records per-turn token/cost/duration metrics for D91 frontends.
+// Terminal rendering is unchanged.
+// pig additive (D91).
+func (b *AssistantMessageComponent) SetTurnUsage(u *frontend.TurnUsage) {
+	if u == nil && b.turnUsage == nil {
+		return
+	}
+	if u != nil && b.turnUsage != nil && *u == *b.turnUsage {
+		return
+	}
+	if u != nil {
+		cp := *u
+		b.turnUsage = &cp
+	} else {
+		b.turnUsage = nil
+	}
+	b.invalidatable.Invalidate()
 }
 
 func (b *AssistantMessageComponent) newMarkdown(text string) *Markdown {
@@ -89,12 +135,14 @@ type AssistantMessage struct {
 // assistant-message.ts; only the settings layer limits it to 0 or 1). markdownTransformers rewrite the text and the visible thinking of the block, in order, with the
 // block's streaming flag (markdown-transform.ts createMarkdownTransform); a host with a live transformer list uses
 // SetMarkdownTransform and SetThinkingMarkdownTransform instead.
-func NewAssistantMessageComponent(message *AssistantMessage, hideThinkingBlock bool, markdownTheme *MarkdownTheme, hiddenThinkingLabel string, outputPad *int, markdownTransformers []MarkdownTransformer) *AssistantMessageComponent {
+func NewAssistantMessageComponent(message *AssistantMessage, hideThinkingBlock bool, markdownTheme *MarkdownTheme, hiddenThinkingLabel string, outputPad *int, markdownTransformers []MarkdownTransformer, messageID, timestamp string) *AssistantMessageComponent {
 	b := &AssistantMessageComponent{
 		hidden:           hideThinkingBlock,
 		hiddenLabel:      thinkingHiddenLabel,
 		outputPad:        1,
 		contentContainer: NewContainer(),
+		messageID:        messageID,
+		timestamp:        parseMessageTimestamp(timestamp),
 	}
 	b.markdownTheme = markdownTheme
 	if hiddenThinkingLabel != "" {
@@ -106,8 +154,8 @@ func NewAssistantMessageComponent(message *AssistantMessage, hideThinkingBlock b
 	b.md = b.newMarkdown("")
 	b.Add(b.contentContainer)
 	if len(markdownTransformers) > 0 {
-		b.SetMarkdownTransform(createMarkdownTransform("assistant", func() bool { return b.isStreaming }, markdownTransformers))
-		b.SetThinkingMarkdownTransform(createMarkdownTransform("assistant-thinking", func() bool { return b.isStreaming }, markdownTransformers))
+		b.SetMarkdownTransform(createMarkdownTransform("assistant", func() bool { return b.isStreaming }, markdownTransformers, messageID, timestamp))
+		b.SetThinkingMarkdownTransform(createMarkdownTransform("assistant-thinking", func() bool { return b.isStreaming }, markdownTransformers, messageID, timestamp))
 	}
 	if message != nil {
 		b.UpdateContent(*message)
@@ -121,6 +169,9 @@ type MarkdownTransformContext struct {
 	MessageType    string
 	IsStreaming    bool
 	AvailableWidth int
+	// MessageID and Timestamp are the persisted entry's, empty for a live message.
+	MessageID string
+	Timestamp string
 }
 
 // MarkdownTransformer is upstream's MarkdownTransformer: it returns the rewritten markdown, or ok=false for a result that is
@@ -129,9 +180,9 @@ type MarkdownTransformer func(markdown string, context MarkdownTransformContext)
 
 // createMarkdownTransform is markdown-transform.ts createMarkdownTransform: each transformer sees the previous one's output; a
 // panic (upstream's thrown exception) or a non-string result keeps the current markdown and continues with the next transformer.
-func createMarkdownTransform(messageType string, isStreaming func() bool, transformers []MarkdownTransformer) func(string, int) string {
+func createMarkdownTransform(messageType string, isStreaming func() bool, transformers []MarkdownTransformer, messageID, timestamp string) func(string, int) string {
 	return func(markdown string, width int) string {
-		context := MarkdownTransformContext{MessageType: messageType, IsStreaming: isStreaming(), AvailableWidth: width}
+		context := MarkdownTransformContext{MessageType: messageType, IsStreaming: isStreaming(), AvailableWidth: width, MessageID: messageID, Timestamp: timestamp}
 		current := markdown
 		for _, transformer := range transformers {
 			func() {
@@ -175,10 +226,11 @@ func (b *AssistantMessageComponent) UpdateContent(message AssistantMessage, isSt
 }
 
 // FinishStreaming tells the block that its message is complete: its Markdown drops the memos that only speed up the
-// render of the next streamed delta. The rows are unchanged. A hidden thinking run shows its label, so its Markdown does
+// render of the next streamed delta, and the block lets go of the ones it held for the next frame. The rows are unchanged. A hidden thinking run shows its label, so its Markdown does
 // not render again and drops them now (Markdown.FinishStreaming keeps them for an undrawn text's next render).
 func (b *AssistantMessageComponent) FinishStreaming() {
 	b.finished = true
+	b.streamMemos = nil
 	run := 0
 	for _, segment := range b.segments {
 		segment.md.FinishStreaming()
@@ -228,7 +280,8 @@ func (b *AssistantMessageComponent) appendDelta(thinking bool, delta string) {
 	if len(b.content) == 0 || b.content[len(b.content)-1].Thinking != thinking {
 		b.content = append(b.content, AssistantSegment{Thinking: thinking})
 	}
-	b.content[len(b.content)-1].Text += delta
+	last := &b.content[len(b.content)-1]
+	last.Text = jsstring.Concat(last.Text, delta) // a high half ending one delta and a low half starting the next are one character, as in JavaScript
 	b.SetContent(b.content)
 }
 
@@ -296,6 +349,7 @@ func (b *AssistantMessageComponent) SetContent(content []AssistantSegment) {
 
 // Dispose releases this block's Markdown generations without allowing a late publication.
 func (b *AssistantMessageComponent) Dispose() {
+	b.streamMemos = nil
 	b.md.Dispose()
 	for _, segment := range b.segments {
 		segment.md.Dispose()
@@ -352,8 +406,9 @@ func (b *AssistantMessageComponent) SetMarkdownTransformState(fn func() string) 
 	b.updateContent()
 }
 
-// SetAsyncMarkdownTransforms installs separately contextualized text and thinking rewrites. Each retained segment owns its replaceable worker generation.
+// SetAsyncMarkdownTransforms installs separately contextualized text and thinking rewrites. Each retained segment owns its replaceable worker generation. A completion runs on a worker goroutine and only marks the block dirty (completionDirtying) before the transform's Invalidate: every rebuild of the block's content stays on the owner loop.
 func (b *AssistantMessageComponent) SetAsyncMarkdownTransforms(text, thinking *AsyncMarkdownTransform) {
+	text, thinking = completionDirtying(&b.invalidatable, text), completionDirtying(&b.invalidatable, thinking)
 	b.asyncText, b.asyncThinking = text, thinking
 	b.md.AsyncTransform = text
 	for _, seg := range b.segments {
@@ -363,6 +418,50 @@ func (b *AssistantMessageComponent) SetAsyncMarkdownTransforms(text, thinking *A
 		}
 	}
 	b.updateContent()
+}
+
+// SetOwnedThinkingRuns declares that an extension owns the thinking runs of this message. A run that is hidden, or whose rendering
+// draws no rows (an extension's transform rewrote it to nothing), then leaves no spacing: no spacer before it, none after it, and no
+// empty line standing in for a hidden one. It is Pi's hidden run with an empty label (assistant-message.ts updateContent `continue`), decided from what
+// the run draws at render time and not only from its visibility. Without ownership the block is Pi's frame for frame.
+// pig additive (D214): a subprocess extension cannot patch AssistantMessageComponent.updateContent as an in-process Pi extension can.
+func (b *AssistantMessageComponent) SetOwnedThinkingRuns(owned bool) {
+	if b.ownedRuns == owned {
+		return
+	}
+	b.ownedRuns = owned
+	b.runDrawsNothing = b.runDrawsNothing[:0]
+	b.updateContent()
+}
+
+// measureOwnedRuns renders each visible thinking run at width, so the spacing around a run that draws nothing is left out of the
+// content, and rebuilds the content when a run changed between drawing rows and drawing none. Only an owning extension's block measures.
+// A run whose rewrite is not published yet draws no rows, so it leaves no spacing until it does.
+func (b *AssistantMessageComponent) measureOwnedRuns(width int) {
+	changed := false
+	run := 0
+	for _, seg := range b.segments {
+		if !seg.thinking {
+			continue
+		}
+		index := run
+		run++
+		for len(b.runDrawsNothing) <= index {
+			b.runDrawsNothing = append(b.runDrawsNothing, false)
+		}
+		if b.thinkingRunHidden(index) {
+			continue // a hidden run draws nothing in an owned block: updateContent leaves it out
+		}
+		seg.md.SetDefaultColor(ActiveTheme().ThinkingText)
+		nothing := len(seg.md.Render(width)) == 0
+		if b.runDrawsNothing[index] != nothing {
+			b.runDrawsNothing[index] = nothing
+			changed = true
+		}
+	}
+	if changed {
+		b.updateContent()
+	}
 }
 
 // Thinking returns the accumulated thinking content.
@@ -390,8 +489,14 @@ func (b *AssistantMessageComponent) SetTerminalError(stopReason, errorMessage st
 	b.updateContent()
 }
 
-// Invalidate rebuilds the content so theme-baked colors follow the active theme (assistant-message.ts invalidate).
+// IsDirty reports the block's own invalidation, which every mutator of the block calls (updateContent ends in Container.Invalidate), and not Container.IsDirty's scan of the
+// content beneath it: a parent container stops asking once it read the block clean (kidInvalidation lists the exact type), so a settled
+// transcript costs no scan per block. TestAParentContainerShowsWhatAnyExportedMutatorChanged holds each mutator to that.
+func (b *AssistantMessageComponent) IsDirty() bool { return b.invalidatable.IsDirty() }
+
+// Invalidate rebuilds the content so theme-baked colors follow the active theme (assistant-message.ts invalidate). It runs on the goroutine that owns the block, as Pi's runs on its event loop; a transform worker marks the block dirty through SetAsyncMarkdownTransforms instead.
 func (b *AssistantMessageComponent) Invalidate() {
+	b.streamMemos = nil
 	b.Container.Invalidate()
 	b.updateContent()
 }
@@ -401,7 +506,49 @@ func (b *AssistantMessageComponent) Render(width int) []string {
 	if width < 1 {
 		width = 1
 	}
+	if b.ownedRuns {
+		b.measureOwnedRuns(width)
+	}
 	out := b.renderCopy(width)
+	b.pinStreamMemos()
+	return b.withZones(out)
+}
+
+// renderBorrowedChild is Render into an array the block keeps for its next render: the parent container that borrows it
+// copies the rows before the block renders again, so a streamed message does not allocate its whole row list each frame.
+// Only a container that holds the block as a child calls it, under that container's lock.
+func (b *AssistantMessageComponent) renderBorrowedChild(width int) []string {
+	if width < 1 {
+		width = 1
+	}
+	if b.ownedRuns {
+		b.measureOwnedRuns(width)
+	}
+	b.rowBuf = b.renderInto(width, b.rowBuf)
+	b.pinStreamMemos()
+	return b.withZones(b.rowBuf)
+}
+
+// pinStreamMemos holds what the block's Markdown segments kept at the frame just drawn, in place of what it held for the frame before, until the stream ends (FinishStreaming) or the block is invalidated or disposed. A Markdown lets go of its memos when its render returns, as markdown.ts holds its rendered blocks in a WeakRef, so a collection between two frames makes the next one render every block of the answer again; a message that streams draws again within a frame's time, so its block holds them for that frame. A collection that ends between a segment's render and this call has released that segment's memos, and its next render builds them again, as it does for a Markdown nothing holds.
+// pig additive (D112): the rows are the same with or without the memos; the block holds one frame's memos of its own segments and nothing older.
+func (b *AssistantMessageComponent) pinStreamMemos() {
+	if b.finished {
+		return
+	}
+	held := b.streamMemos[:0]
+	for _, segment := range b.segments {
+		if memos := segment.md.memosRef.Value(); memos != nil {
+			held = append(held, memos)
+		}
+	}
+	if len(held) < len(b.streamMemos) {
+		clear(b.streamMemos[len(held):])
+	}
+	b.streamMemos = held
+}
+
+// withZones adds the OSC 133 zone boundaries to out in place.
+func (b *AssistantMessageComponent) withZones(out []string) []string {
 	if b.hasToolCalls || len(out) == 0 {
 		return out
 	}
@@ -415,29 +562,41 @@ func (b *AssistantMessageComponent) Render(width int) []string {
 // streamed delta neither allocates them again nor makes the container render them again.
 func (b *AssistantMessageComponent) updateContent() {
 	children := b.childScratch[:0]
-	if len(b.segments) > 0 {
-		children = append(children, b.spacer(0))
-	}
+	// Spacers are added lazily, right before the next visible block: one before the first visible block and one after each visible
+	// thinking run that is followed by more visible content. A hidden run with an empty label renders nothing, including no spacing.
+	needsSpacer, spacerIndex := true, 0
 	run := 0
-	for i, seg := range b.segments {
+	for _, seg := range b.segments {
 		if seg.md.paddingX != b.outputPad {
 			seg.md.paddingX = b.outputPad
 			seg.md.Invalidate()
 		}
 		if !seg.thinking {
+			if needsSpacer {
+				children = append(children, b.spacer(spacerIndex))
+				needsSpacer = false
+			}
 			children = append(children, seg.md)
 			continue
 		}
 		hidden := b.thinkingRunHidden(run)
+		runIndex := run
+		run++
+		if hidden && (jsstring.Trim(b.hiddenLabel) == "" || b.ownedRuns) {
+			continue
+		}
+		if b.ownedRuns && runIndex < len(b.runDrawsNothing) && b.runDrawsNothing[runIndex] {
+			continue // an owning extension's run that draws no rows leaves no spacing either
+		}
 		if hidden && b.finished {
 			seg.md.dropStreamingMemos() // a run hidden after FinishStreaming does not render its Markdown again
 		}
-		children = append(children, b.thinkingRun(run, seg.md, hidden))
-		run++
-		// Upstream adds a spacer after a thinking run only when visible content follows it.
-		if i+1 < len(b.segments) {
-			children = append(children, b.spacer(run))
+		if needsSpacer {
+			children = append(children, b.spacer(spacerIndex))
 		}
+		children = append(children, b.thinkingRun(runIndex, seg.md, hidden))
+		// Spacing follows only when another visible block follows, which avoids a blank line before separately rendered tool executions.
+		needsSpacer, spacerIndex = true, run
 	}
 	children = append(children, b.terminalErrorChildren()...)
 	b.contentContainer.SetChildren(children...)
@@ -463,6 +622,27 @@ type thinkingRunRegion struct {
 	region     *MouseRegion
 }
 
+// hiddenThinkingMemo is the hidden-thinking text drawn for the inputs beside it: the theme's thinking colour, the label and whether chalk draws
+// modifiers (chalk's color level above zero).
+type hiddenThinkingMemo struct {
+	color, label string
+	plain        bool
+	text         string
+	set          bool
+}
+
+// hiddenThinkingText is the hidden-thinking label in the theme's thinking colour and italic. A click that hides or shows a run changes none of
+// its inputs, so the block keeps the text it built for them instead of building it again.
+func (b *AssistantMessageComponent) hiddenThinkingText() string {
+	color, plain := ActiveTheme().ThinkingText, chalkModifiersOff.Load()
+	memo := &b.hiddenMemo
+	if !memo.set || memo.color != color || memo.label != b.hiddenLabel || memo.plain != plain {
+		*memo = hiddenThinkingMemo{color: color, label: b.hiddenLabel, plain: plain, set: true,
+			text: ChalkItalic(color + b.hiddenLabel + FgClose(color))}
+	}
+	return memo.text
+}
+
 // thinkingRun is the mouse region of thinking run index: its Markdown, or the hidden-thinking label when hidden. A click toggles the
 // run's visibility.
 func (b *AssistantMessageComponent) thinkingRun(index int, md *Markdown, hidden bool) *MouseRegion {
@@ -472,7 +652,7 @@ func (b *AssistantMessageComponent) thinkingRun(index int, md *Markdown, hidden 
 	kept := &b.thinkingRuns[index]
 	hiddenText := ""
 	if hidden {
-		hiddenText = "\x1b[3m" + ActiveTheme().ThinkingText + b.hiddenLabel + FgClose(ActiveTheme().ThinkingText) + SGRItalicReset
+		hiddenText = b.hiddenThinkingText()
 	} else {
 		md.SetDefaultColor(ActiveTheme().ThinkingText)
 	}

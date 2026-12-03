@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/MichaelKinsy/PiG/ai"
+	"github.com/MichaelKinsy/PiG/internal/jsstring"
 )
 
 // toolDeclarations 把当前工具表转成写进系统消息的工具声明列表——模型
@@ -18,16 +19,27 @@ func toolDeclarations(current []AgentTool) []ai.ToolSchema {
 	return tools
 }
 
-// toolSchemas are the loadout's schemas as the tools return them. Comparing them needs no declaration copy, because
-// ai.DeclarationsEqual ignores prompt guidelines and ai.GetToolStateChanges copies only the declarations it adds.
+// schemaBorrower is implemented by a tool that can state its schema without copying the parameters: the schema it returns
+// shares them, and the caller reads them and never modifies them.
+type schemaBorrower interface{ BorrowedSchema() ai.ToolSchema }
+
+// toolSchemas are the loadout's schemas for comparison with the declared ones. They are borrowed where the tool offers it,
+// because comparing needs no copy: ai.DeclarationsEqual reads both sides and ignores prompt guidelines, and
+// ai.GetToolStateChanges copies only the declarations it adds. A borrowed schema is compared by content, as a copied one is, so a
+// tool that rebuilds its schema on every call is re-declared only when the content changed.
 //
-// 当前工具表的 schema 快照（差分计算的输入）：无需先拷 declaration——
-// DeclarationsEqual 比较时忽略 prompt guidelines，GetToolStateChanges
-// 也只拷它新增的那部分。
+// 当前工具表的 schema 快照（差分计算的输入）：工具实现 schemaBorrower
+// 时借用其 schema（零拷贝），否则取 Schema()；比较本身不需要拷贝
+// declaration——DeclarationsEqual 忽略 prompt guidelines，
+// GetToolStateChanges 也只拷它新增的那部分。
 func toolSchemas(current []AgentTool) []ai.ToolSchema {
 	schemas := make([]ai.ToolSchema, len(current))
 	for i, t := range current {
-		schemas[i] = t.Schema()
+		if borrower, ok := t.(schemaBorrower); ok {
+			schemas[i] = borrower.BorrowedSchema()
+		} else {
+			schemas[i] = t.Schema()
+		}
 	}
 	return schemas
 }
@@ -42,6 +54,7 @@ func systemMessages(messages []AgentMessage) []ai.Message {
 	return systems
 }
 
+// Ports packages/agent/src/agent-loop.ts (declareToolChanges, withToolChanges).
 // declareToolChanges replaces pending tool intent with the delta from the committed transcript to the executable loadout.
 //
 // 工具增删（扩展注册/卸载工具）发生在两次请求之间时，需要告诉模型
@@ -144,7 +157,8 @@ type systemMessageWire struct {
 
 func decodeSystemMessage(data []byte) (*ai.SystemMessage, error) {
 	var wire systemMessageWire
-	if err := json.Unmarshal(data, &wire); err != nil {
+	// A session line Pi wrote holds a lone UTF-16 surrogate of a tool as its escape, which encoding/json reads as U+FFFD.
+	if err := jsstring.UnmarshalKeepingSurrogates(data, &wire); err != nil {
 		return nil, err
 	}
 	content, err := decodeSystemContent(wire.Content)

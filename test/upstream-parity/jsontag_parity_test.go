@@ -77,7 +77,11 @@ func TestJSONTags_AllEventFieldsAreCamelCase(t *testing.T) {
 
 // allowedExtraJSONFieldDivergences names wire members PiG writes that Pi's interface does not declare. Each value is the
 // divergence that records it.
-var allowedExtraJSONFieldDivergences = map[string]map[string]string{}
+var allowedExtraJSONFieldDivergences = map[string]map[string]string{
+	"ToolExecutionStartEvent": {
+		"intent": "D665: opt-in extracted tool intent string (omitted unless a tool declares IntentField)",
+	},
+}
 
 // TestJSONTags_NoExtraGoFieldsBeyondUpstream asserts that every JSON-tagged
 // field on a Go event struct has a corresponding upstream TS field.
@@ -197,7 +201,7 @@ var variantSamples = map[string][]any{
 		extension.TurnEndEvent{Type: "turn_end", Message: extension.AgentMessage{Assistant: &agent.AssistantMessage{Role: "assistant"}}, BoundaryState: &extension.BoundaryState{Entries: []extension.SessionBoundaryDraft{{Type: extension.SessionBoundaryDraftCustom}}, Continue: true}},
 	},
 	"AgentBeforeSettleEvent": {
-		extension.AgentBeforeSettleEvent{Type: "agent_before_settle", BoundaryState: extension.BoundaryState{Entries: []extension.SessionBoundaryDraft{{Type: extension.SessionBoundaryDraftCustom}}, Continue: true}},
+		extension.AgentBeforeSettleEvent{Type: "agent_before_settle", Entries: []extension.SessionBoundaryDraft{{Type: extension.SessionBoundaryDraftCustom}}, Continue: true},
 	},
 }
 

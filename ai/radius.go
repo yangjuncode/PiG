@@ -8,6 +8,7 @@ package ai
 
 import (
 	"context"
+	"maps"
 	"sync"
 	"time"
 )
@@ -57,22 +58,57 @@ func newRadiusParts(options RadiusProviderOptions) *RadiusProvider {
 	}
 	gateway = NormalizeRadiusGatewayURL(gateway)
 	oauth := CreateRadiusOAuth(RadiusOAuthOptions{ID: id, Name: name, Gateway: gateway})
-	var baseline []*Model
-	if gateway == NormalizeRadiusGatewayURL(DefaultRadiusGateway) {
-		baseline = publishedRadiusModels(id)
+	// The published catalog is bound to id on the first GetModels/GetAllModels, not at registration: startup registers the provider without listing its models.
+	var baseline []AnyModel
+	var baselineOnce sync.Once
+	publishedBaseline := func() []AnyModel {
+		baselineOnce.Do(func() {
+			if gateway == NormalizeRadiusGatewayURL(DefaultRadiusGateway) {
+				for _, m := range publishedRadiusModels(id) {
+					baseline = append(baseline, m)
+				}
+				for _, c := range publishedRadiusClassifierModels(id) {
+					baseline = append(baseline, c)
+				}
+				for _, img := range publishedRadiusImageModels(id) {
+					baseline = append(baseline, img)
+				}
+			}
+		})
+		return baseline
 	}
 	var mu sync.RWMutex
 	// dynamic is the account's catalog; nil until one is known, and empty when the organization disabled every model.
-	var dynamic []*Model
-	setDynamic := func(models []*Model) func() {
+	var dynamic []AnyModel
+	setDynamic := func(models []AnyModel) func() {
 		if models == nil {
-			models = []*Model{} // an empty catalog is still a known one
+			models = []AnyModel{} // an empty catalog is still a known one
 		}
 		return func() {
 			mu.Lock()
 			dynamic = models
 			mu.Unlock()
 		}
+	}
+	getAllModels := func() ([]AnyModel, error) {
+		mu.RLock()
+		defer mu.RUnlock()
+		source := publishedBaseline()
+		if dynamic != nil {
+			source = dynamic
+		}
+		models := make([]AnyModel, 0, len(source))
+		for _, model := range source {
+			switch m := model.(type) {
+			case *Model:
+				models = append(models, cloneRadiusModel(m))
+			case *ClassifierModel:
+				models = append(models, cloneRadiusClassifierModel(m))
+			case *ImageModel:
+				models = append(models, cloneRadiusImageModel(m))
+			}
+		}
+		return models, nil
 	}
 	streams := PiMessagesAPI()
 	provider := &ModelsProvider{
@@ -82,25 +118,29 @@ func newRadiusParts(options RadiusProviderOptions) *RadiusProvider {
 			APIKey: EnvAPIKeyAuth(builtinAPIKeyNames()[RadiusProviderID], getAPIKeyEnvVars(RadiusProviderID)...),
 			OAuth: &OAuthAuth{
 				Name:    name,
+				Login:   oauthNativeLogin(oauth),
 				Refresh: oauthRefresh(oauth),
 				ToAuth:  oauthToAuth(id, oauth),
 			},
 		},
+		GetAllModels: getAllModels,
 		GetModels: func() ([]*Model, error) {
-			mu.RLock()
-			defer mu.RUnlock()
-			source := baseline
-			if dynamic != nil {
-				source = dynamic
+			all, err := getAllModels()
+			if err != nil {
+				return nil, err
 			}
-			models := make([]*Model, 0, len(source))
-			for _, model := range source {
-				models = append(models, cloneRadiusModel(model))
+			models := make([]*Model, 0, len(all))
+			for _, model := range all {
+				if chat, ok := model.(*Model); ok {
+					models = append(models, chat)
+				}
 			}
 			return models, nil
 		},
-		Stream:       streams.Stream,
-		StreamSimple: streams.StreamSimple,
+		Stream:         streams.Stream,
+		StreamSimple:   streams.StreamSimple,
+		Classify:       PiDecisionAPI().Classify,
+		GenerateImages: PiImageAPI().GenerateImages,
 	}
 	provider.RefreshModels = func(refresh RefreshModelsContext) error {
 		ctx := refresh.Signal
@@ -108,14 +148,15 @@ func newRadiusParts(options RadiusProviderOptions) *RadiusProvider {
 			ctx = context.Background()
 		}
 		if refresh.Stored != nil {
-			if ok, err := refresh.Publish(ModelsPublication{Update: setDynamic(storedRadiusModels(id, *refresh.Stored))}); !ok || err != nil {
+			if ok, err := refresh.Publish(ModelsPublication{Update: setDynamic(storedRadiusAllModels(id, *refresh.Stored))}); !ok || err != nil {
 				return err
 			}
 		}
 		// Import catalogs cached by the pre-ModelsStore Radius implementation.
 		if refresh.Stored == nil && refresh.Credential != nil && refresh.Credential.Type == CredentialOAuth {
 			if legacy := GetRadiusModels(id, refresh.Credential); len(legacy) > 0 {
-				if ok, err := refresh.Publish(ModelsPublication{Persist: radiusStoreEntry(legacy), Update: setDynamic(legacy)}); !ok || err != nil {
+				legacyAny := AnyModels(legacy)
+				if ok, err := refresh.Publish(ModelsPublication{Persist: radiusAllStoreEntry(legacyAny), Update: setDynamic(legacyAny)}); !ok || err != nil {
 					return err
 				}
 			}
@@ -127,14 +168,14 @@ func newRadiusParts(options RadiusProviderOptions) *RadiusProvider {
 		if err != nil || ctx.Err() != nil {
 			return err
 		}
-		refreshed := GetRadiusModelsFromConfig(id, config)
-		_, err = refresh.Publish(ModelsPublication{Persist: radiusStoreEntry(refreshed), Update: setDynamic(refreshed)})
+		refreshed := GetRadiusAllModelsFromConfig(id, config)
+		_, err = refresh.Publish(ModelsPublication{Persist: radiusAllStoreEntry(refreshed), Update: setDynamic(refreshed)})
 		return err
 	}
 	return &RadiusProvider{provider: provider, gateway: gateway, oauth: oauth}
 }
 
-// publishedRadiusModels is RADIUS_MODELS (the generated radius shard) bound to id. cloneRadiusModel makes the one copy of each catalog entry.
+// publishedRadiusModels is RADIUS_MODELS (the generated radius shard) bound to id, as views of the catalog entries: radius.ts builds the baseline once and getModels returns it (radius.ts:28, 42). The views share the catalog's collections, so they stay inside the provider's closure and are only read by GetModels, which gives every caller its own deep copy (cloneRadiusModel).
 func publishedRadiusModels(id string) []*Model {
 	var models []*Model
 	for i := range GeneratedModels {
@@ -144,7 +185,7 @@ func publishedRadiusModels(id string) []*Model {
 		}
 		model := generated.catalogView()
 		model.ProviderMeta.ProviderID = id
-		models = append(models, cloneRadiusModel(model))
+		models = append(models, model)
 	}
 	return models
 }
@@ -161,6 +202,17 @@ func (p *RadiusProvider) Auth() ProviderAuth { return p.provider.Auth }
 func (p *RadiusProvider) GetModels() []*Model {
 	models, _ := p.provider.GetModels() // the Radius catalog read cannot fail
 	return models
+}
+
+// GetAllModels returns the account's chat and classifier catalog once known, or the static baseline before. Each call returns new copies that the caller owns.
+func (p *RadiusProvider) GetAllModels() []AnyModel {
+	models, _ := p.provider.GetAllModels() // the Radius catalog read cannot fail
+	return models
+}
+
+// Classify classifies structured state through the Radius provider's pi-decision API.
+func (p *RadiusProvider) Classify(ctx context.Context, model *ClassifierModel, request ClassifierContext, options ClassifierOptions) (ClassifierResult, error) {
+	return p.provider.Classify(ctx, model, request, options)
 }
 
 // FindModel returns the effective model with id.
@@ -191,15 +243,25 @@ func radiusCredentialKey(credential *Credential) string {
 	return credential.Key
 }
 
-// storedRadiusModels keeps the stored chat models that belong to provider id (radius.ts: stored.models.filter(model.provider === id)).
-func storedRadiusModels(id string, entry ModelsStoreEntry) []*Model {
-	restored := []*Model{}
+// storedRadiusAllModels keeps the stored chat and classifier models that belong to provider id.
+func storedRadiusAllModels(id string, entry ModelsStoreEntry) []AnyModel {
+	restored := []AnyModel{}
 	for _, stored := range entry.Models {
-		if chat, ok := stored.(*Model); ok && chat.ProviderID() == id {
-			restored = append(restored, chat)
+		if stored != nil && stored.ProviderID() == id {
+			switch stored.(type) {
+			case *Model, *ClassifierModel, *ImageModel:
+				restored = append(restored, stored)
+			}
 		}
 	}
 	return restored
+}
+
+func radiusAllStoreEntry(models []AnyModel) *ModelsStoreEntry {
+	checkedAt := float64(time.Now().UnixMilli()) //portlint:allow clock matches Pi Date.now() radius auth check timestamp (radius.ts)
+	entry := &ModelsStoreEntry{Models: make([]AnyModel, 0, len(models)), CheckedAt: &checkedAt}
+	entry.Models = append(entry.Models, models...)
+	return entry
 }
 
 func radiusStoreEntry(models []*Model) *ModelsStoreEntry {
@@ -209,4 +271,78 @@ func radiusStoreEntry(models []*Model) *ModelsStoreEntry {
 		entry.Models = append(entry.Models, model)
 	}
 	return entry
+}
+
+// GenerateImages generates images through the Radius provider's pi-image API.
+func (p *RadiusProvider) GenerateImages(ctx context.Context, model *ImageModel, request ImagesContext, options ImagesOptions) (AssistantImages, error) {
+	return p.provider.GenerateImages(ctx, model, request, options)
+}
+
+func publishedRadiusClassifierModels(providerID string) []*ClassifierModel {
+	var models []*ClassifierModel
+	for i := range GeneratedClassifierModels {
+		if GeneratedClassifierModels[i].Provider != RadiusProviderID {
+			continue
+		}
+		copied := cloneRadiusClassifierModel(&GeneratedClassifierModels[i])
+		copied.Provider = providerID
+		models = append(models, copied)
+	}
+	return models
+}
+
+func publishedRadiusImageModels(providerID string) []*ImageModel {
+	var models []*ImageModel
+	for i := range GeneratedImageModels {
+		if GeneratedImageModels[i].Provider != RadiusProviderID {
+			continue
+		}
+		copied := cloneRadiusImageModel(&GeneratedImageModels[i])
+		copied.Provider = providerID
+		models = append(models, copied)
+	}
+	return models
+}
+
+func cloneRadiusClassifierModel(model *ClassifierModel) *ClassifierModel {
+	if model == nil {
+		return nil
+	}
+	copied := *model
+	copied.Input = append([]string(nil), model.Input...)
+	copied.InputLimits = model.InputLimits.Clone()
+	if model.Cost.Tiers != nil {
+		copied.Cost.Tiers = append([]CostTier(nil), model.Cost.Tiers...)
+	}
+	if model.Cost.ImageOutput != nil {
+		v := *model.Cost.ImageOutput
+		copied.Cost.ImageOutput = &v
+	}
+	if model.Headers != nil {
+		copied.Headers = make(map[string]string, len(model.Headers))
+		maps.Copy(copied.Headers, model.Headers)
+	}
+	copied.Compat = cloneRadiusSystemOneCompat(model.Compat)
+	return &copied
+}
+
+func cloneRadiusImageModel(model *ImageModel) *ImageModel {
+	if model == nil {
+		return nil
+	}
+	copied := *model
+	copied.Input = append([]string(nil), model.Input...)
+	copied.Output = append([]string(nil), model.Output...)
+	if model.Cost.Tiers != nil {
+		copied.Cost.Tiers = append([]CostTier(nil), model.Cost.Tiers...)
+	}
+	if model.Cost.ImageOutput != nil {
+		v := *model.Cost.ImageOutput
+		copied.Cost.ImageOutput = &v
+	}
+	if model.Headers != nil {
+		copied.Headers = make(map[string]string, len(model.Headers))
+		maps.Copy(copied.Headers, model.Headers)
+	}
+	return &copied
 }

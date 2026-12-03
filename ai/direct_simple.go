@@ -32,6 +32,13 @@ func StreamSimple(ctx context.Context, model *Model, transcript TranscriptContex
 func streamSimpleAs(ctx context.Context, api API, model *Model, transcript TranscriptContext, options StreamOptions) (*AssistantMessageEventStream, error) {
 	meta := model.ProviderMeta
 	meta.API = api
+	// upstream: compat.ts:290-293 (streamSimple resolves the api before the provider asserts any key)
+	if !directAPIKnown(api) {
+		return nil, NoAPIProviderError(api)
+	}
+	if err := strippedDirectAPIError(api, model, options.Env); err != nil {
+		return nil, err
+	}
 	key, err := directSimpleAPIKey(meta, options)
 	if err != nil {
 		// The module's streamSimple asserts the key before its stream exists (for example openai-completions.ts streamSimple), so lazyApi's setup rejects.
@@ -46,7 +53,7 @@ func streamSimpleAs(ctx context.Context, api API, model *Model, transcript Trans
 		// upstream: mistral-conversations.ts:streamSimple builds its MistralOptions from the base options and the reasoning level only: the raw promptMode and reasoningEffort of MistralOptions are not read.
 		options.PromptMode, options.ReasoningEffort = "", ""
 	}
-	applyOmittedReasoningFor(api, &options)
+	applyOmittedReasoningFor(api, model, &options)
 	if api == APIBedrockConverseStream {
 		// upstream: packages/ai/src/api/bedrock-converse-stream.ts:streamSimple builds BedrockOptions from buildBaseOptions, the tool choice and the reasoning level and budgets only: region, profile, bearer token, thinking display, interleaved thinking and request metadata are dropped, and without a reasoning level so are the budgets.
 		options.Region, options.Profile, options.BearerToken, options.ThinkingDisplay, options.InterleavedThinking, options.RequestMetadata, options.RequestMetadataOrder = "", "", "", "", nil, nil, nil
@@ -115,16 +122,16 @@ func directAPIProviderFor(api API, model *Model, key string, env ProviderEnv) (P
 	case APIAnthropicMessages:
 		return NewAnthropicProvider(AnthropicConfig{ModelMetadata: model, APIKey: key, Model: model.ID, ProviderID: meta.ProviderID, BaseURL: meta.BaseURL, ExtraHeaders: meta.Headers, Compat: meta.Compat, Env: env, DynamicHeaders: copilotHeaders, UseBearerAuth: copilotHeaders != nil}), nil
 	case APIOpenAICompletions:
-		return NewOpenAIProvider(OpenAIConfig{ModelMetadata: model, APIKey: key, Model: model.ID, ProviderID: meta.ProviderID, BaseURL: meta.BaseURL, ExtraHeaders: meta.Headers, Compat: meta.Compat, Env: env, ThinkingLevelMap: model.ThinkingLevelMap, SamplingParams: model.SamplingParams, SamplingParamsByThinkingLevel: model.SamplingParamsByThinkingLevel, DynamicHeaders: copilotHeaders}), nil
+		return NewOpenAIProvider(OpenAIConfig{ModelMetadata: model, APIKey: key, Model: model.ID, ProviderID: meta.ProviderID, BaseURL: meta.BaseURL, ExtraHeaders: meta.Headers, Compat: meta.Compat, Env: env, ThinkingLevelMap: model.ThinkingLevelMap, SamplingParams: model.SamplingParams, SamplingParamsByThinkingLevel: model.SamplingParamsByThinkingLevel, SamplingParamsOrder: model.SamplingParamsOrder, SamplingParamsByThinkingLevelOrder: model.SamplingParamsByThinkingLevelOrder, DynamicHeaders: copilotHeaders}), nil
 	case APIOpenAIResponses:
-		return NewOpenAIResponsesProvider(OpenAIResponsesConfig{ModelMetadata: model, APIKey: key, Model: model.ID, ProviderID: meta.ProviderID, BaseURL: meta.BaseURL, ExtraHeaders: meta.Headers, Compat: meta.Compat, Env: env, ThinkingLevelMap: model.ThinkingLevelMap, SamplingParams: model.SamplingParams, SamplingParamsByThinkingLevel: model.SamplingParamsByThinkingLevel, IsReasoning: meta.Reasoning, DynamicHeaders: copilotHeaders}), nil
+		return NewOpenAIResponsesProvider(OpenAIResponsesConfig{ModelMetadata: model, APIKey: key, Model: model.ID, ProviderID: meta.ProviderID, BaseURL: meta.BaseURL, ExtraHeaders: meta.Headers, Compat: meta.Compat, Env: env, ThinkingLevelMap: model.ThinkingLevelMap, SamplingParams: model.SamplingParams, SamplingParamsByThinkingLevel: model.SamplingParamsByThinkingLevel, SamplingParamsOrder: model.SamplingParamsOrder, SamplingParamsByThinkingLevelOrder: model.SamplingParamsByThinkingLevelOrder, IsReasoning: meta.Reasoning, DynamicHeaders: copilotHeaders}), nil
 	case APIAzureOpenAIResponses:
-		return NewAzureOpenAIResponsesProvider(AzureOpenAIResponsesConfig{ModelMetadata: model, APIKey: key, Model: model.ID, ProviderID: meta.ProviderID, BaseURL: meta.BaseURL, ExtraHeaders: meta.Headers, Compat: meta.Compat, IsReasoning: meta.Reasoning, Env: env, ThinkingLevelMap: model.ThinkingLevelMap, SamplingParams: model.SamplingParams, SamplingParamsByThinkingLevel: model.SamplingParamsByThinkingLevel}), nil
+		return NewAzureOpenAIResponsesProvider(AzureOpenAIResponsesConfig{ModelMetadata: model, APIKey: key, Model: model.ID, ProviderID: meta.ProviderID, BaseURL: meta.BaseURL, ExtraHeaders: meta.Headers, Compat: meta.Compat, IsReasoning: meta.Reasoning, Env: env, ThinkingLevelMap: model.ThinkingLevelMap, SamplingParams: model.SamplingParams, SamplingParamsByThinkingLevel: model.SamplingParamsByThinkingLevel, SamplingParamsOrder: model.SamplingParamsOrder, SamplingParamsByThinkingLevelOrder: model.SamplingParamsByThinkingLevelOrder}), nil
 	case APIOpenAICodexResponses:
 		return NewOpenAICodexResponsesProvider(OpenAICodexResponsesConfig{ModelMetadata: model, APIKey: key, Model: model.ID, ProviderID: meta.ProviderID, BaseURL: meta.BaseURL, ExtraHeaders: meta.Headers, Compat: meta.Compat, ThinkingLevelMap: model.ThinkingLevelMap}), nil
 	case APIBedrockConverseStream:
 		// pig additive (D92): the API constructors report a stripped API (strip.apis).
-		return NewBedrockAPIProvider(*model)
+		return NewOptionalAPIProvider(api, *model)
 	case APIGoogleGenerativeAI:
 		return NewGoogleProvider(GoogleConfig{ModelMetadata: model, APIKey: key, Model: model.ID, ProviderID: meta.ProviderID, BaseURL: meta.BaseURL, ExtraHeaders: meta.Headers, ThinkingLevelMap: model.ThinkingLevelMap}), nil
 	case APIGoogleVertex:
@@ -132,16 +139,41 @@ func directAPIProviderFor(api API, model *Model, key string, env ProviderEnv) (P
 	case APIMistralConversations:
 		return NewMistralAPIProvider(MistralConfig{ModelMetadata: model, APIKey: key, Model: model.ID, ProviderID: meta.ProviderID, BaseURL: meta.BaseURL, ExtraHeaders: meta.Headers, Reasoning: meta.Reasoning})
 	default:
-		return nil, fmt.Errorf("Provider %s has no API implementation for %s", meta.ProviderID, api)
+		return nil, NoAPIProviderError(api)
 	}
 }
 
-// ApplyOmittedReasoning sets the native thinking options a simple stream sends when `reasoning` is omitted: Anthropic disables thinking and Google and Vertex send `thinking: { enabled: false }` unless the caller supplied native thinking.
-func ApplyOmittedReasoning(model *Model, options *StreamOptions) {
-	applyOmittedReasoningFor(model.ProviderMeta.API, options)
+// directAPIKnown reports whether directAPIProviderFor builds a provider for api: the cases of its switch.
+func directAPIKnown(api API) bool {
+	switch api {
+	case APIAnthropicMessages, APIOpenAICompletions, APIOpenAIResponses, APIAzureOpenAIResponses, APIOpenAICodexResponses, APIBedrockConverseStream, APIGoogleGenerativeAI, APIGoogleVertex, APIMistralConversations:
+		return true
+	}
+	return false
 }
 
-func applyOmittedReasoningFor(api API, options *StreamOptions) {
+// ApplyOmittedReasoning sets the native thinking options a simple stream sends for its API: Anthropic disables thinking when `reasoning` is omitted, Google and Vertex send `thinking: { enabled: false }` unless the caller supplied native thinking, and OpenAI Codex computes `reasoningEffort` from `Thinking` alone (sending `"none"` on reasoning models when omitted/off so `configuration_update` keeps the prompt cache).
+func ApplyOmittedReasoning(model *Model, options *StreamOptions) {
+	applyOmittedReasoningFor(model.ProviderMeta.API, model, options)
+}
+
+func applyOmittedReasoningFor(api API, model *Model, options *StreamOptions) {
+	if api == APIOpenAICodexResponses {
+		// openai-codex-responses.ts streamSimple computes reasoningEffort from options.reasoning alone;
+		// a caller's raw ReasoningEffort must not leak through, and off/omitted is sent as effort "none"
+		// on reasoning models so with configuration_update items switching to off keeps the prompt cache (#12269).
+		options.ReasoningEffort = ""
+		clamped := ThinkingOff
+		if options.Thinking != "" {
+			clamped = ClampThinkingLevel(model, ModelThinkingLevel(options.Thinking))
+		}
+		if clamped != ThinkingOff {
+			options.ReasoningEffort = string(clamped)
+		} else if model != nil && model.ProviderMeta.Reasoning {
+			options.ReasoningEffort = "none"
+		}
+		return
+	}
 	if options.Thinking != "" {
 		return
 	}

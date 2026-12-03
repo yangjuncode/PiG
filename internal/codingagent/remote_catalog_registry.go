@@ -53,8 +53,38 @@ func (r *ModelRegistry) remoteOverlayReplaces(providerID string) bool {
 }
 
 // builtinBase is the built-in provider with its remote catalog overlay, or nil for a provider with no built-in model of any type.
+func (r *ModelRegistry) simpleFallback(id string, fallback ai.ModelsStreamFunction) ai.ModelsStreamFunction {
+	if fallback == nil {
+		return nil
+	}
+	if simple := r.apiSimpleStreamFor(id); simple != nil {
+		return simple
+	}
+	return fallback
+}
+
 func (r *ModelRegistry) builtinBase(id string, fallback ai.ModelsStreamFunction) *ai.ModelsProvider {
+	r.mu.RLock()
+	radius := r.radiusProviderLocked(id)
+	r.mu.RUnlock()
+	if radius != nil {
+		base := &ai.ModelsProvider{
+			ID:             radius.ID(),
+			Name:           radius.Name(),
+			Auth:           radius.Auth(),
+			GetModels:      func() ([]*ai.Model, error) { return radius.GetModels(), nil },
+			GetAllModels:   func() ([]ai.AnyModel, error) { return radius.GetAllModels(), nil },
+			Classify:       radius.Classify,
+			GenerateImages: radius.GenerateImages,
+			Stream:         fallback,
+			StreamSimple:   r.simpleFallback(id, fallback),
+		}
+		return base
+	}
 	base := builtinTypedBase(id, fallback)
+	if base != nil && fallback != nil {
+		base.StreamSimple = r.simpleFallback(id, fallback)
+	}
 	if base == nil || id == RadiusProviderID {
 		return base
 	}

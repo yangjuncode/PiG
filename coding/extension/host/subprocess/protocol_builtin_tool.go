@@ -20,6 +20,12 @@ import (
 // factory that dialled lazily.
 const CallBuiltinToolDefinition = "builtinTool.definition"
 
+// CallBuiltinToolPrepareArguments (ext→host) is `prepareArguments(args)` of the definition create<Tool>ToolDefinition(cwd, options) returns, for a tool whose
+// BuiltinToolDefinitionResult.PreparesArguments is set (edit: prepareEditArguments, edit.ts:103). Args is a BuiltinToolPrepareArgumentsArgs and the result the
+// prepared arguments as JSON. An override built from the definition carries the hook as `{ ...definition, execute }` does in Pi, and the host runs it
+// (RequestPrepareArguments) before it validates the override's arguments; the extension answers by asking the host for the built-in's own.
+const CallBuiltinToolPrepareArguments = "builtinTool.prepareArguments"
+
 // CallBuiltinToolExecute (ext→host) runs `execute(toolCallId, params, signal, onUpdate, ctx)` of the definition create<Tool>ToolDefinition(cwd, options)
 // returns. Args is a BuiltinToolExecuteArgs; the result is the AgentToolResult the tool resolved to, in Pi's shape. A tool that throws is an error reply
 // carrying the thrown message, and a tool that returns `isError: true` is a result, as in Pi.
@@ -31,7 +37,8 @@ const CallBuiltinToolExecute = "builtinTool.execute"
 // CallBuiltinToolLocalExec (ext→host) is `exec` of the BashOperations createLocalBashOperations(options) or createLocalPowerShellOperations() returns: the
 // command runs through the host's shell tool implementation, its output reaches the extension in order as RequestBuiltinToolExecData requests before the
 // reply, and the reply is Pi's `{ exitCode }`. Args is a BuiltinToolLocalExecArgs. A command Pi's exec rejects is an error reply with Pi's message
-// ("aborted", "timeout:<seconds>", a missing working directory). CallExecuteToolCancel, naming ExecuteID, is the exec's AbortSignal.
+// ("aborted", "timeout:<seconds>", a missing working directory). A timeout after the shell had already exited (background processes held the output pipes,
+// Pi #11613) carries Pi's `shellExit` in the reply's ErrorInfo.ShellExit. CallExecuteToolCancel, naming ExecuteID, is the exec's AbortSignal.
 const CallBuiltinToolLocalExec = "builtinTool.localExec"
 
 // RequestBuiltinToolCallback (host→ext) calls one of the callbacks of a running CallBuiltinToolExecute: Args is a BuiltinToolCallback and the response is the
@@ -86,6 +93,17 @@ type BuiltinToolDefinitionResult struct {
 	ExecutionMode       string          `json:"executionMode,omitempty"`
 	// RenderShell is "self" for a tool that draws its own framing (edit).
 	RenderShell string `json:"renderShell,omitempty"`
+	// PreparesArguments reports that the definition has a `prepareArguments` (edit); CallBuiltinToolPrepareArguments runs it.
+	PreparesArguments bool `json:"preparesArguments,omitempty"`
+}
+
+// BuiltinToolPrepareArgumentsArgs are the arguments of CallBuiltinToolPrepareArguments: the tool as BuiltinToolDefinitionArgs names it, and Args, the
+// model's arguments as JSON.
+type BuiltinToolPrepareArgumentsArgs struct {
+	Name    string              `json:"name"`
+	Cwd     string              `json:"cwd"`
+	Options *BuiltinToolOptions `json:"options,omitempty"`
+	Args    json.RawMessage     `json:"args"`
 }
 
 // BuiltinToolExecuteArgs are the arguments of CallBuiltinToolExecute.

@@ -7,11 +7,14 @@ package harness
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/MichaelKinsy/PiG/ai"
 	"github.com/MichaelKinsy/PiG/durable"
@@ -79,6 +82,39 @@ func inboxIds(items []InboxItem) []durable.SubmissionId {
 		ids = append(ids, item.Id)
 	}
 	return ids
+}
+
+// stubbornReply is gatedReply that ignores the abort signal: the run it answers stays in flight until release.
+func stubbornReply(text string) gatedAnswer {
+	reached, gate := deferred(), deferred()
+	return gatedAnswer{
+		reached: reached,
+		gate:    gate,
+		step: ai.FauxFactoryStep(func(_ ai.TranscriptContext, _ ai.StreamOptions, _ *ai.FauxProviderState, _ *ai.Model) (ai.AssistantMessage, error) {
+			reached.resolve()
+			if err := gate.wait(context.Background()); err != nil {
+				return ai.FauxResponse{}.AssistantMessage(), err
+			}
+			return ai.FauxResponse{Content: []ai.FauxContentBlock{ai.FauxText(text)}}.AssistantMessage(), nil
+		}),
+	}
+}
+
+// expectWithdrawnByTheAbort asserts the submission is unanswered with reason aborted soon after the abort's commit: a
+// submission the abort left queued fails here, by assertion, instead of waiting for a withdrawal that never comes.
+func expectWithdrawnByTheAbort(t *testing.T, submission durable.Submission) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		record := status(t, submission)
+		if record.Status == durable.SubmissionUnanswered && record.Reason != nil && *record.Reason == "aborted" {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("submission %d is %s after the abort's commit, want unanswered aborted", submission.Id(), record.Status)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 }
 
 // TestInputEntries: an input places as the entry it names (harness-input-entries.test.ts "input entries").
@@ -158,16 +194,11 @@ func TestInputEntries(t *testing.T) {
 		closeHarness(t, harness)
 	})
 
-	// harness-input-entries.test.ts:138 it("takes only kind and data from an untyped caller's entry")
-	t.Run("takes only kind and data from an untyped caller's entry", func(t *testing.T) {
-		t.Skip("Pi harness-input-entries.test.ts:138: the typed InputEntry carries only Kind and Data, so no caller can add model, head or edits; durable/core/inbox TestAnUntypedCallersInputEntryGivesOnlyItsKindAndData ports the case on the JSON draft path")
-	})
-
 	// harness-input-entries.test.ts:172 it("queues busy inputs with their entries in the inbox and places them as those entries at boundaries")
 	t.Run("queues busy inputs with their entries in the inbox and places them as those entries at boundaries", func(t *testing.T) {
 		setup := chatSetup(t)
 		gate := deferred()
-		holdTool(t, setup, gate)
+		holdTool(t, setup, gate, durable.ToolExecutionResult{Output: []ai.ToolResultMessageContent{ai.TextContent{Text: "held"}}})
 		setup.Faux.SetResponses([]ai.FauxResponseStep{holdStep(), fauxAnswer("after tools"), fauxAnswer("follow-up")})
 		harness, root := openChat(t, storage.NewMemoryStorage(), setup)
 		input := submit(t, root, inputDraft("a"))
@@ -237,6 +268,7 @@ func TestInputEntries(t *testing.T) {
 		}
 		mustOK(t, root.Abort(testContext, nil))
 		for _, submission := range []durable.Submission{withdrawn, aborted, input} {
+			expectWithdrawnByTheAbort(t, submission)
 			expectSettled(t, must(submission.Wait(testContext)), durable.SubmissionUnanswered, "aborted")
 		}
 		if items := inboxItemsOf(t, harness, root); len(items) != 0 {
@@ -246,6 +278,151 @@ func TestInputEntries(t *testing.T) {
 			if entry.Kind == "chat.mention" {
 				t.Fatalf("a withdrawn input was placed: %+v", entry)
 			}
+		}
+		closeHarness(t, harness)
+	})
+
+	// harness-input-entries.test.ts:258 it("keeps onAbort: keep inputs queued through a conversation abort; the next input places them")
+	t.Run("keeps onAbort: keep inputs queued through a conversation abort; the next input places them", func(t *testing.T) {
+		setup := chatSetup(t)
+		first := gatedReply("first")
+		var requests [][]string
+		var mu sync.Mutex
+		setup.Faux.SetResponses([]ai.FauxResponseStep{first.step})
+		harness, root := openChat(t, storage.NewMemoryStorage(), setup)
+		input := submit(t, root, inputDraft("a"))
+		first.awaitReached(t)
+		withdrawn := submit(t, root, inputDraft("w"))
+		keptDraft := inputWith("k", mention("k"), durable.WhenBusyFollowUp)
+		keptDraft.OnAbort = durable.OnAbortKeep
+		kept := submit(t, root, keptDraft)
+		mustOK(t, root.Abort(testContext, nil))
+		expectSettled(t, status(t, withdrawn), durable.SubmissionUnanswered, "aborted")
+		expectSettled(t, must(withdrawn.Wait(testContext)), durable.SubmissionUnanswered, "aborted")
+		expectSettled(t, must(input.Wait(testContext)), durable.SubmissionUnanswered, "aborted")
+		// Kept as a failed run keeps its queue: still queued, no run started for it. The stored item is Pi's bytes (the
+		// field after the entry, only for keep).
+		expectEqualJSON(t, inboxItemsOf(t, harness, root), `[{"id":`+jsonText(t, kept.Id())+`,"mode":"followUp","content":"k","entry":{"kind":"chat.mention","data":{"author":"ann","text":"k"}},"onAbort":"keep"}]`)
+		if record := status(t, kept); record.Status != durable.SubmissionQueued {
+			t.Fatalf("kept = %s, want queued", jsonText(t, record))
+		}
+		if run := must(durable.Snapshot(testContext, harness, LiveDoc, root.Id())).Run; run != nil {
+			t.Fatalf("a run started for the kept input: %+v", run)
+		}
+		// The next input queues behind it and places it first (one follow-up at a time: a run each).
+		setup.Faux.SetResponses([]ai.FauxResponseStep{requestLog(&requests, &mu, fauxAnswer("second")), requestLog(&requests, &mu, fauxAnswer("third"))})
+		next := submit(t, root, inputDraft("n"))
+		expectSettled(t, must(kept.Wait(testContext)), durable.SubmissionDone, "")
+		expectSettled(t, must(next.Wait(testContext)), durable.SubmissionDone, "")
+		last := []string{}
+		for _, request := range requests {
+			last = append(last, request[len(request)-1])
+		}
+		expectEqualJSON(t, last, `["user:k","user:n"]`)
+		// The explicit withdrawal still withdraws a kept input.
+		busy := gatedReply("fourth")
+		setup.Faux.SetResponses([]ai.FauxResponseStep{busy.step})
+		running := submit(t, root, inputDraft("b"))
+		busy.awaitReached(t)
+		explicitDraft := inputDraft("e")
+		explicitDraft.OnAbort = durable.OnAbortKeep
+		explicit := submit(t, root, explicitDraft)
+		if result := must(explicit.Abort(testContext)); result != durable.SubmissionAborted {
+			t.Fatalf("explicit abort = %s", result)
+		}
+		busy.release()
+		expectSettled(t, must(running.Wait(testContext)), durable.SubmissionDone, "")
+		closeHarness(t, harness)
+	})
+
+	// Not in Pi's test file; the expected bytes and order are what Pi e67aa1a4e prints for the same inputs (a scratch case run
+	// in Pi's tree): a stored onAbort field only for "keep"; an abort in flight withdraws what its commit found queued and
+	// not an input enqueued after that commit, kept or not; kept inputs place by ID order with the rest.
+	t.Run("stores onAbort only for keep, and an abort in flight withdraws what its commit found queued", func(t *testing.T) {
+		setup := chatSetup(t)
+		first := stubbornReply("first")
+		setup.Faux.SetResponses([]ai.FauxResponseStep{first.step})
+		harness, root := openChat(t, storage.NewMemoryStorage(), setup)
+		a := submit(t, root, inputDraft("a"))
+		first.awaitReached(t)
+		with := func(content string, whenBusy durable.WhenBusy, onAbort durable.OnAbort) durable.Submission {
+			draft := inputDraft(content, whenBusy)
+			draft.OnAbort = onAbort
+			return submit(t, root, draft)
+		}
+		p := with("p", "", "")
+		q := with("q", "", durable.OnAbortWithdraw)
+		r := with("r", "", "later")
+		k := with("k", "", durable.OnAbortKeep)
+		s := with("s", durable.WhenBusySteer, durable.OnAbortKeep)
+		w := submit(t, root, durable.SubmissionDraft{Type: durable.SubmissionTypeWrite, Entry: &durable.EntryDraft{Kind: "note", Model: []ai.Message{ai.UserMessage{Content: ai.UserText("wnote")}}}})
+		id := func(submission durable.Submission) string { return jsonText(t, submission.Id()) }
+		item := func(submission durable.Submission, mode, content, onAbort string) string {
+			return `{"id":` + id(submission) + `,"mode":"` + mode + `","content":"` + content + `"` + onAbort + `}`
+		}
+		const keep = `,"onAbort":"keep"`
+		wantQueued := func(items ...string) string { return "[" + strings.Join(items, ",") + "]" }
+		// Pi stores the field after the entry for keep only: never "withdraw", never an unknown value, never null.
+		queued := inboxItemsOf(t, harness, root)
+		if len(queued) != 6 || queued[5].Mode != InboxWrite || queued[5].Id != w.Id() {
+			t.Fatalf("inbox = %s", jsonText(t, queued))
+		}
+		expectEqualJSON(t, queued[:5], wantQueued(item(p, "followUp", "p", ""), item(q, "followUp", "q", ""), item(r, "followUp", "r", ""), item(k, "followUp", "k", keep), item(s, "steer", "s", keep)))
+		// An item stored with another value reads as withdraw (inbox.ts: `item.onAbort !== "keep"`).
+		commitValue(t, root, func(tx durable.Tx) (any, error) {
+			draft, err := durable.TxDoc(tx, InboxDoc, root.Id())
+			if err != nil {
+				return nil, err
+			}
+			return nil, setJSON(draft.Array("items").Object(0), "onAbort", "later")
+		})
+		expectEqualJSON(t, inboxItemsOf(t, harness, root)[0], item(p, "followUp", "p", `,"onAbort":"later"`))
+		aborting := make(chan error, 1)
+		go func() { aborting <- root.Abort(testContext, nil) }()
+		for _, submission := range []durable.Submission{p, q, r} {
+			expectWithdrawnByTheAbort(t, submission)
+			expectSettled(t, must(submission.Wait(testContext)), durable.SubmissionUnanswered, "aborted")
+		}
+		for _, submission := range []durable.Submission{k, s} {
+			if record := status(t, submission); record.Status != durable.SubmissionQueued {
+				t.Fatalf("kept = %s, want queued", jsonText(t, record))
+			}
+		}
+		// The abort's commit is over and the run is still ending: these queue behind, and this abort does not withdraw them.
+		lateKeep := with("lk", "", durable.OnAbortKeep)
+		late := with("l", "", "")
+		first.release()
+		mustOK(t, <-aborting)
+		after := inboxItemsOf(t, harness, root)
+		wantAfter := []durable.SubmissionId{k.Id(), s.Id(), w.Id(), lateKeep.Id(), late.Id()}
+		if !slices.Equal(inboxIds(after), wantAfter) {
+			t.Fatalf("inbox = %s, want ids %v", jsonText(t, after), wantAfter)
+		}
+		expectEqualJSON(t, []InboxItem{after[0], after[1], after[3], after[4]}, wantQueued(item(k, "followUp", "k", keep), item(s, "steer", "s", keep), item(lateKeep, "followUp", "lk", keep), item(late, "followUp", "l", "")))
+		expectSettled(t, must(a.Wait(testContext)), durable.SubmissionUnanswered, "aborted")
+		for _, submission := range []durable.Submission{k, s, lateKeep, late} {
+			if record := status(t, submission); record.Status != durable.SubmissionQueued {
+				t.Fatalf("%s = %s, want queued", id(submission), jsonText(t, record))
+			}
+		}
+		if run := must(durable.Snapshot(testContext, harness, LiveDoc, root.Id())).Run; run != nil {
+			t.Fatalf("a run started: %+v", run)
+		}
+		var requests [][]string
+		var mu sync.Mutex
+		setup.Faux.SetResponses([]ai.FauxResponseStep{
+			requestLog(&requests, &mu, fauxAnswer("x1")), requestLog(&requests, &mu, fauxAnswer("x2")),
+			requestLog(&requests, &mu, fauxAnswer("x3")), requestLog(&requests, &mu, fauxAnswer("x4")),
+		})
+		next := submit(t, root, inputDraft("n"))
+		expectSettled(t, must(next.Wait(testContext)), durable.SubmissionDone, "")
+		last := []string{}
+		for _, request := range requests {
+			last = append(last, request[len(request)-1])
+		}
+		expectEqualJSON(t, last, `["user:s","user:lk","user:l","user:n"]`)
+		if items := inboxItemsOf(t, harness, root); len(items) != 0 {
+			t.Fatalf("inbox = %s, want empty", jsonText(t, items))
 		}
 		closeHarness(t, harness)
 	})
@@ -263,10 +440,15 @@ func TestInputEntries(t *testing.T) {
 		closeHarness(t, harness)
 
 		harness, root = openAt(t, path, setup)
+		queuedItem := false
 		for _, item := range inboxItemsOf(t, harness, root) {
 			if item.Id == f {
+				queuedItem = true
 				expectEqualJSON(t, item.Entry, `{"kind":"chat.mention","data":{"author":"ann","text":"f"}}`)
 			}
+		}
+		if !queuedItem {
+			t.Fatalf("the reopened inbox has no item %d", f)
 		}
 		settled := must(submissionOfHarness(t, harness, f).Wait(testContext))
 		var placed durable.EntryRecord
@@ -300,14 +482,7 @@ func TestDataOnlyWrites(t *testing.T) {
 		var mu sync.Mutex
 		setup.Faux.SetResponses([]ai.FauxResponseStep{requestLog(&requests, &mu, holdStep()), requestLog(&requests, &mu, fauxAnswer("done"))})
 		harness, root := openChat(t, storage.NewMemoryStorage(), setup)
-		var events []AgentEvent
-		stream := must(WatchEvents(testContext, harness, root.Id()))
-		stream.Start(func(_ context.Context, batch []AgentEvent) error {
-			mu.Lock()
-			events = append(events, batch...)
-			mu.Unlock()
-			return nil
-		})
+		history := viewHistory(t, harness, root.Id())
 		input := submit(t, root, inputDraft("a"))
 		toolRunning(t, harness, root)
 		chat := durable.EntryDraft{Kind: "chat.message", Data: map[string]any{"author": "bob", "text": "lunch?"}}
@@ -323,32 +498,19 @@ func TestDataOnlyWrites(t *testing.T) {
 			t.Fatalf("inbox = %v, want empty", items)
 		}
 		expectEqualJSON(t, dataTranscript(t, allEntries(t, root)), `["pi.user|a","pi.assistant","chat.message|{\"author\":\"bob\",\"text\":\"lunch?\"}"]`)
-		count := func(kind string) int {
-			mu.Lock()
-			defer mu.Unlock()
-			n := 0
-			for _, event := range events {
-				if event.EventType() == kind {
-					n++
-				}
-			}
-			return n
-		}
-		waitFor(t, func() bool { return count("entry_appended") > 0 })
-		mu.Lock()
-		var appended *EntryAppendedEvent
-		for _, event := range events {
-			if each, ok := event.(EntryAppendedEvent); ok {
-				appended = &each
+		// The view shows it while the run goes on.
+		var shown *ConversationView
+		for _, view := range history.All() {
+			if slices.ContainsFunc(view.Entries, func(entry durable.EntryRecord) bool { return entry.Kind == "chat.message" }) {
+				shown = &view
 				break
 			}
 		}
-		mu.Unlock()
-		if appended == nil || appended.Entry.Kind != "chat.message" || appended.Entry.Id != *settled.Entry {
-			t.Fatalf("entry_appended = %+v, want the chat.message entry %d", appended, *settled.Entry)
+		if shown == nil || shown.Entries[len(shown.Entries)-1].Kind != "chat.message" || shown.Entries[len(shown.Entries)-1].Id != *settled.Entry {
+			t.Fatalf("view = %+v, want the chat.message entry %d last", shown, *settled.Entry)
 		}
-		if count("run_end") != 0 {
-			t.Fatal("the run ended")
+		if run := liveValue(t, *shown).Run; run == nil || !slices.Equal(run.Inputs, []durable.SubmissionId{input.Id()}) {
+			t.Fatalf("run = %+v, want the run of %d", run, input.Id())
 		}
 		// A repeated request ID returns the same write without a second entry.
 		if again := submit(t, root, draft); again.Id() != write.Id() {
@@ -362,7 +524,7 @@ func TestDataOnlyWrites(t *testing.T) {
 		got := requests
 		mu.Unlock()
 		expectEqualJSON(t, got, `[["system:","user:a"],["system:","user:a","assistant:","toolResult:held"]]`)
-		_, _ = stream.Stop()
+		history.Detach()
 		closeHarness(t, harness)
 	})
 
@@ -457,7 +619,8 @@ func TestDataOnlyWrites(t *testing.T) {
 		failing.awaitReached(t)
 		f := submit(t, root, inputWith("f", mention("f"), ""))
 		failing.release()
-		expectSettled(t, must(input.Wait(testContext)), durable.SubmissionUnanswered, "model_error")
+		failed := must(input.Wait(testContext))
+		expectSettled(t, failed, durable.SubmissionUnanswered, "model_error")
 		mustOK(t, harness.WaitForIdle(testContext))
 		note := submit(t, root, writeDraft(durable.EntryDraft{Kind: "note", Data: "n"}))
 		if got := status(t, note).Status; got != durable.SubmissionDone {
@@ -470,7 +633,20 @@ func TestDataOnlyWrites(t *testing.T) {
 		if ids := inboxIds(inboxItemsOf(t, harness, root)); len(ids) != 1 || ids[0] != f.Id() {
 			t.Fatalf("inbox = %v, want [%d]", ids, f.Id())
 		}
-		expectEqualJSON(t, liveOf(t, harness, root.Id()), `{}`)
+		// toEqual: the whole pi.live is exactly this runFailure (taskId and first any numbers), nothing else.
+		var live map[string]any
+		if err := json.Unmarshal([]byte(jsonText(t, liveOf(t, harness, root.Id()))), &live); err != nil {
+			t.Fatal(err)
+		}
+		failure, _ := live["runFailure"].(map[string]any)
+		if _, ok := failure["taskId"].(float64); !ok || len(live) != 1 || len(failure) != 5 {
+			t.Fatalf("pi.live = %s, want exactly a runFailure of taskId, inputs, reason, detail and first", jsonText(t, live))
+		}
+		if _, ok := failure["first"].(float64); !ok {
+			t.Fatalf("runFailure.first = %v, want a number", failure["first"])
+		}
+		delete(failure, "taskId")
+		expectEqualJSON(t, live, jsonText(t, map[string]any{"runFailure": map[string]any{"inputs": []durable.SubmissionId{input.Id()}, "reason": "model_error", "detail": "invalid request", "first": *failed.Entry}}))
 		if calls := setup.Faux.CallCount(); calls != 1 {
 			t.Fatalf("calls = %d, want 1", calls)
 		}

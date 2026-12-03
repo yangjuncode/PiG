@@ -10,6 +10,7 @@ import (
 	btypes "github.com/MichaelKinsy/PiG/third_party/awssdk/service/bedrockruntime/types"
 
 	"github.com/MichaelKinsy/PiG/ai"
+	"github.com/MichaelKinsy/PiG/ai/providers/bedrock"
 )
 
 func main() {
@@ -54,7 +55,7 @@ func main() {
 		}
 		var captured *bedrockruntime.ConverseStreamInput
 		sentinel := errors.New("payload captured")
-		provider := ai.NewBedrockProviderWithModel(*model)
+		provider := bedrock.NewBedrockProviderWithModel(*model)
 		_, err := provider.Stream(context.Background(), ai.NormalizeContext(ai.Context{SystemPrompt: "You are helpful.", Messages: []ai.Message{ai.UserMessage{Content: ai.UserText("Hello"), Timestamp: 1}}}), ai.StreamOptions{
 			Thinking: row.Level, IsReasoning: model.ProviderMeta.Reasoning, Region: row.Options.Region, Env: env,
 			OnPayload: func(value any, _ *ai.Model) (any, error) {
@@ -83,7 +84,12 @@ func main() {
 				messageCache = true
 			}
 		}
-		if err := json.NewEncoder(os.Stdout).Encode(map[string]any{"name": row.Name, "fields": json.RawMessage(fields), "systemCache": systemCache, "messageCache": messageCache}); err != nil {
+		if err := json.NewEncoder(os.Stdout).Encode(struct {
+			Name         string          `json:"name"`
+			Fields       json.RawMessage `json:"fields"`
+			SystemCache  bool            `json:"systemCache"`
+			MessageCache bool            `json:"messageCache"`
+		}{row.Name, json.RawMessage(fields), systemCache, messageCache}); err != nil {
 			panic(err)
 		}
 	}

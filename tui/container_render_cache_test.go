@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/MichaelKinsy/PiG/internal/testenv"
 	"github.com/MichaelKinsy/PiG/tui/widthx"
 )
 
@@ -22,20 +23,27 @@ func (c *widthAwareCacheProbe) Render(width int) []string {
 	return []string{fmt.Sprintf("%d:%s", width, c.text)}
 }
 
-func TestContainerRenderReturnsIndependentSlice(t *testing.T) {
+// Pi b7bb7ca905b8 (container.test.ts, renderChildLines): Container.render returns the same array while its children are unchanged, and the array is read-only
+// (`readonly string[]`). The Go slice is borrowed the same way; its capacity equals its length, so an append by the caller copies and cannot write into the
+// cache. A caller that wants to change a line copies first.
+func TestContainerRenderReturnsABorrowedSliceThatAnAppendCannotCorrupt(t *testing.T) {
 	child := &cacheProbeComponent{lines: []string{"one", "two"}}
 	container := NewContainer(child)
 
 	first := container.Render(80)
-	first[0] = "caller mutation"
-	first = append(first, "caller append")
-	if len(first) != 3 {
-		t.Fatalf("mutated caller slice length=%d, want 3", len(first))
+	if len(first) != cap(first) {
+		t.Fatalf("len = %d, cap = %d: an append would write into the cache", len(first), cap(first))
 	}
+	grown := append(first, "caller append") //nolint:gocritic // appending to the borrowed slice is what this test checks
+	if len(grown) != 3 {
+		t.Fatalf("grown length = %d, want 3", len(grown))
+	}
+	edited := slices.Clone(first)
+	edited[0] = "caller mutation"
 
 	second := container.Render(80)
-	if !slices.Equal(second, []string{"one", "two"}) {
-		t.Fatalf("later render was corrupted through returned slice: %q", second)
+	if !sameLines(second, first) || !slices.Equal(second, []string{"one", "two"}) {
+		t.Fatalf("an unchanged container did not return the same lines: %q", second)
 	}
 }
 
@@ -73,10 +81,11 @@ func TestMainScreenCursorLineCrossesViewportBoundary(t *testing.T) {
 		ui.Add(fixture())
 		ui.doRender()
 		out.Reset()
-		ui.height = 2
+		ui.SetFixedSize(ui.Width(), 2)
 		ui.doRender()
-		if got := out.String(); !strings.Contains(got, widthx.CursorMarker) {
-			t.Fatalf("marker above viewport was lost through reset-cache reuse: %q", got)
+		// (Pi main 25490ea49): a marker never reaches the terminal, also on a row that left the viewport; the line itself is repainted.
+		if got := out.String(); strings.Contains(got, widthx.CursorMarker) || !strings.Contains(got, "prompt x") {
+			t.Fatalf("marker above viewport reached the terminal, or its line was lost, through reset-cache reuse: %q", got)
 		}
 	})
 
@@ -86,7 +95,7 @@ func TestMainScreenCursorLineCrossesViewportBoundary(t *testing.T) {
 		ui.Add(fixture())
 		ui.doRender()
 		out.Reset()
-		ui.height = 10
+		ui.SetFixedSize(ui.Width(), 10)
 		ui.doRender()
 		if got := out.String(); strings.Contains(got, widthx.CursorMarker) {
 			t.Fatalf("cursor marker reached terminal through reset-cache reuse: %q", got)
@@ -290,7 +299,12 @@ func productionFullscreenDocumentBytesPerFrame(messages int) uint64 {
 	return fixedAllocatedBytesPerCall(64, func() []string { return document.renderBorrowed(100) })
 }
 
+// The figures are TotalAlloc growth, which counts every goroutine of the process: one that an earlier test left running adds its own
+// allocation to a frame's share (a few KB per frame is the whole margin). The test counts in a process of its own (testenv.InOwnProcess).
 func TestContainerRenderAllocationDoesNotScaleWithProductionHistory(t *testing.T) {
+	if !testenv.InOwnProcess(t) {
+		return
+	}
 	mainSmall := productionMainScreenBytesPerFrame(16)
 	mainLarge := productionMainScreenBytesPerFrame(2048)
 	fullSmall := productionFullscreenDocumentBytesPerFrame(16)

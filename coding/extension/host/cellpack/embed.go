@@ -7,6 +7,7 @@ import (
 	"embed"
 	"encoding/json"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/MichaelKinsy/PiG/coding/extension/host/runtimecell"
 	"github.com/MichaelKinsy/PiG/internal/codingagent"
+	"github.com/MichaelKinsy/PiG/internal/execfile"
 	"github.com/MichaelKinsy/PiG/internal/fsretry"
 )
 
@@ -51,13 +53,16 @@ func LoadedCells() []LoadedCell {
 // Register wires this binary's embedded cells into the host prebuilt-cell seam
 // and records source-free cell entries that startup can load directly. It is a
 // no-op when the embedded manifest is empty (stock pig), so it never changes
-// stock behavior.
+// stock behavior. A Node cell whose extracted sources were replaced because they
+// differed from the archive writes one warning line to stderr; startup calls
+// Register before any mode starts, so the line precedes the session and never
+// reaches stdout.
 func Register() error {
-	return registerFrom(cells)
+	return registerFrom(cells, os.Stderr)
 }
 
-// registerFrom is Register for the cells embedded in fsys.
-func registerFrom(fsys fs.FS) error {
+// registerFrom is Register for the cells embedded in fsys, warning on warn.
+func registerFrom(fsys fs.FS, warn io.Writer) error {
 	loadedCells = nil
 	m, err := loadManifest(fsys)
 	if err != nil {
@@ -70,7 +75,7 @@ func registerFrom(fsys fs.FS) error {
 	if err != nil {
 		return err
 	}
-	if err := extract(fsys, m, dest); err != nil {
+	if err := extract(fsys, m, dest, warn); err != nil {
 		return err
 	}
 	runtimecell.SetPrebuiltResolver(NewResolver(m, dest))
@@ -96,10 +101,21 @@ func loadedCellsFromManifest(m Manifest, baseDir string) []LoadedCell {
 	return out
 }
 
+// stockManifest is the content of the manifest stock pig embeds (cells/manifest.json): no cell.
+const stockManifest = `{"cells":[]}`
+
 func loadManifest(fsys fs.FS) (Manifest, error) {
 	data, err := fs.ReadFile(fsys, "cells/manifest.json")
 	if err != nil {
 		return Manifest{}, fmt.Errorf("read embedded cell manifest: %w", err)
+	}
+	// Stock pig commits exactly this manifest, and every start reads it. Decoding it builds the JSON decoder of the Manifest type, 46 objects and 2.7 KB, for a
+	// result that is known. Only the exact bytes (with the whitespace JSON allows around them) take this path, and it gives the value the decoder gives; any other
+	// content, including a manifest a Piglet Binary build stages, goes through the decoder and its errors. (The 128 KB type-link table that reflect copies when a
+	// JSON coder asks for a pointer type the binary lacks is allocated by the next coder that needs one; in the startup fixture that is the provider
+	// registration's json.Marshal in providerConfigFromRegistration, not this decode.)
+	if string(bytes.Trim(data, " \t\r\n")) == stockManifest {
+		return Manifest{Cells: []CellEntry{}}, nil
 	}
 	var m Manifest
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -120,19 +136,22 @@ func loadManifest(fsys fs.FS) (Manifest, error) {
 // directory and a rename, so a reader never observes a half-written binary;
 // only a transient lock on the rename is retried (internal/fsretry), and a
 // rename that fails while a peer has meanwhile published the same bytes
-// succeeds. A Node cell's archive is checked against its digest and unpacked
-// into the directory nodeSourcesDir names.
-func extract(fsys fs.FS, m Manifest, dest string) error {
+// succeeds. A Node cell's archive is checked against its digest, and its
+// extracted directory (nodeSourcesDir) against the archive at every start, as a
+// cell binary is against its bytes (extractNodeCell); a differing directory is
+// replaced and warn gets one line for it. A Node cell's archive is read where it
+// lies in fsys and never copied (openNodeArchive).
+func extract(fsys fs.FS, m Manifest, dest string, warn io.Writer) error {
 	for _, c := range m.Cells {
+		if c.Language == nodeLanguage {
+			if err := extractEmbeddedNodeCell(fsys, c, dest, warn); err != nil {
+				return err
+			}
+			continue
+		}
 		data, err := fs.ReadFile(fsys, path.Join("cells", c.Binary))
 		if err != nil {
 			return fmt.Errorf("read embedded cell %s: %w", c.Binary, err)
-		}
-		if c.Language == nodeLanguage {
-			if err := extractNodeCell(data, c, dest); err != nil {
-				return fmt.Errorf("extract Node cell %s: %w", c.Binary, err)
-			}
-			continue
 		}
 		out := extractedBinaryPath(dest, c.Binary)
 		if err := os.MkdirAll(filepath.Dir(out), 0o755); err != nil {
@@ -143,6 +162,40 @@ func extract(fsys fs.FS, m Manifest, dest string) error {
 		}
 	}
 	return nil
+}
+
+// extractEmbeddedNodeCell is extractNodeCell for the archive embedded at cells/<Binary>, which it reads in place.
+func extractEmbeddedNodeCell(fsys fs.FS, c CellEntry, dest string, warn io.Writer) error {
+	//portlint:allow pathseparators the name is an io/fs path into the embedded cells folder: a slash path on every OS, not a host path
+	archive, closeArchive, err := openNodeArchive(fsys, path.Join("cells", c.Binary))
+	if err != nil {
+		return fmt.Errorf("read embedded cell %s: %w", c.Binary, err)
+	}
+	defer func() { _ = closeArchive() }()
+	if err := extractNodeCell(archive, c, dest, warn); err != nil {
+		return fmt.Errorf("extract Node cell %s: %w", c.Binary, err)
+	}
+	return nil
+}
+
+// openNodeArchive opens the embedded file name for positioned reads. An embedded file (embed.FS) is read-only data of the
+// executable and implements io.ReaderAt, so the archive is neither copied to the heap nor read whole.
+func openNodeArchive(fsys fs.FS, name string) (*io.SectionReader, func() error, error) {
+	file, err := fsys.Open(name)
+	if err != nil {
+		return nil, nil, err
+	}
+	reader, ok := file.(io.ReaderAt)
+	if !ok {
+		_ = file.Close()
+		return nil, nil, fmt.Errorf("%s cannot be read in place", name)
+	}
+	info, err := file.Stat()
+	if err != nil {
+		_ = file.Close()
+		return nil, nil, err
+	}
+	return io.NewSectionReader(reader, 0, info.Size()), file.Close, nil
 }
 
 // extractedBinaryPath is where the cell binary embedded at cells/<binary> is
@@ -168,7 +221,7 @@ func writeCellBinary(path string, data []byte, mode os.FileMode) error {
 	if holdsExactly(path, data, mode) {
 		return nil
 	}
-	err := atomicWriteFile(path, data, mode)
+	err := atomicWriteFile(path, execfile.Bytes(data), mode)
 	if err != nil && holdsExactly(path, data, mode) {
 		// A peer published the same bytes while this write was refused.
 		return nil
@@ -206,30 +259,30 @@ func holdsExactly(path string, data []byte, mode os.FileMode) bool {
 	return true
 }
 
-// atomicWriteFile publishes data at path via a temp file in the same directory
-// followed by a rename, so a reader never sees a partial file and concurrent
-// writers of identical content resolve to one complete file. A POSIX rename
-// replaces a file that a process is executing; Windows refuses it, which is why
-// writeCellBinary does not call this for a file that is already right.
-func atomicWriteFile(path string, data []byte, mode os.FileMode) error {
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".extract-*")
+// atomicWriteFile publishes content at path via a staged file in a fresh
+// directory beside it followed by a rename, so a reader never sees a partial
+// file and concurrent writers of identical content resolve to one complete
+// file. A POSIX rename replaces a file that a process is executing; Windows
+// refuses it, which is why writeCellBinary does not call this for a file that
+// is already right. The host executes the published file, so execfile writes
+// the staged copy: a concurrent fork must not leave a child that holds its
+// write descriptor, which makes the exec fail with ETXTBSY. The stage is a
+// directory because execfile creates the file itself, and a directory gives it
+// a name no peer shares without opening a descriptor.
+func atomicWriteFile(path string, content io.Reader, mode os.FileMode) error {
+	stage, err := os.MkdirTemp(filepath.Dir(path), ".extract-*")
 	if err != nil {
 		return err
 	}
-	tmpName := tmp.Name()
-	defer func() { _ = os.Remove(tmpName) }() // no-op once the rename succeeds
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
+	defer func() { _ = os.RemoveAll(stage) }() // removes the staged file only when the rename failed
+	staged := filepath.Join(stage, filepath.Base(path))
+	if err := execfile.Write(staged, os.O_CREATE|os.O_EXCL, 0o600, content); err != nil {
 		return err
 	}
-	if err := tmp.Chmod(mode); err != nil {
-		_ = tmp.Close()
+	if err := os.Chmod(staged, mode); err != nil {
 		return err
 	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	return renameFile(tmpName, path)
+	return renameFile(staged, path)
 }
 
 // extractDir is the absolute piglet-binary-cells directory under the PiG configuration root ($PIG_HOME, else $XDG_CONFIG_HOME/pig, else ~/.pig). It is absolute because the host starts a cell binary in the session's working directory, which a relative path would be resolved against.

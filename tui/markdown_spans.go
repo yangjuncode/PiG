@@ -311,6 +311,9 @@ func (w *spanWriter) pop(level spanLevel) {
 
 // stockSpanTheme reports whether every emphasis function is the stock one, whose codes spanCodeTable lists.
 func stockSpanTheme(theme *MarkdownTheme) bool {
+	if chalkModifiersOff.Load() {
+		return false
+	}
 	return funcIdentity(theme.Bold) == stockSpanFuncs[spanBold] && funcIdentity(theme.Italic) == stockSpanFuncs[spanItalic] && funcIdentity(theme.Strikethrough) == stockSpanFuncs[spanStrike]
 }
 
@@ -407,10 +410,14 @@ func (w *spanWriter) endToken() {
 }
 
 func (m *Markdown) writeInlineTokens(w *spanWriter, tokens []markedToken, style inlineStyleContext, theme *MarkdownTheme) {
-	for _, token := range tokens {
+	// after a skipped HTML comment the next text may lose its leading blanks, as in Pi main 54280c4ff.
+	dropLeadingSpace := false
+	for i, token := range tokens {
 		if !w.ok {
 			return
 		}
+		token = dropsLeadingSpace(token, dropLeadingSpace)
+		dropLeadingSpace = false
 		switch token.kind {
 		case markedLatex:
 			text := token.latex.raw
@@ -427,7 +434,11 @@ func (m *Markdown) writeInlineTokens(w *spanWriter, tokens []markedToken, style 
 		case markedText, markedImage:
 			m.writeStyledText(w, token.text, style)
 		case markedHTML:
-			m.writeStyledText(w, token.raw, style)
+			if comment, drop := skipsHTMLComment(tokens, i); comment {
+				dropLeadingSpace = drop
+			} else {
+				m.writeStyledText(w, token.raw, style)
+			}
 		case markedStrong, markedEm, markedDel:
 			var kind spanKind
 			switch token.kind {

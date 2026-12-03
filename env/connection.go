@@ -23,11 +23,15 @@ import (
 	"io"
 	"maps"
 	"os/exec"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf16"
+	"unicode/utf8"
 
 	"github.com/MichaelKinsy/PiG/internal/jsnumber"
 	"github.com/MichaelKinsy/PiG/internal/jsstring"
@@ -50,8 +54,15 @@ const (
 	silenceLimit = 30 * time.Second
 	// startTimeout is how long starting the daemon and its `hello` may take.
 	startTimeout = 60 * time.Second
+	// abortGrace is how long an aborted request waits for the daemon's answer to its cancel before it settles as aborted on its
+	// own. A live daemon answers within a round trip, with its own result (an `exec`'s spill file); a connection that died
+	// unnoticed (a rebooting host) would otherwise hold the request until the keepalive gives up.
+	abortGrace = time.Second
 	// maxNoise is how much output before the sync line is kept while looking for it.
 	maxNoise = 1024 * 1024
+	// stderrTailChars is how much stderr a startup error shows: short, because a tool error can reach the model.
+	stderrTailChars = 2000
+	stderrTailLines = 20
 )
 
 // Json is a JSON object.
@@ -209,24 +220,44 @@ func IsConnectionLost(err error) bool {
 	return ok && remote.Fields["lost"] == true
 }
 
+// abortedError is the error of a request that stopped waiting: code `aborted`.
+func abortedError() *RemoteError {
+	return NewRemoteError(Json{"code": "aborted", "message": "aborted"})
+}
+
 func closedError() *RemoteError {
 	return NewRemoteError(Json{"code": "unknown", "message": "Connection closed"})
 }
 
-func encodeFrame(kind byte, id uint32, value Json, payload []byte) []byte {
+// errFrameTooLarge is the error of a frame that would pass maxFrame, the largest frame either side accepts.
+var errFrameTooLarge = fmt.Errorf("frame is over the %d byte frame limit", maxFrame)
+
+// encodeFrame builds one frame. A JSON body or payload past maxFrame is rejected before any size is added up, so the
+// frame length never overflows its u32 field or the allocation.
+func encodeFrame(kind byte, id uint32, value Json, payload []byte) ([]byte, error) {
+	if len(payload) > maxFrame {
+		return nil, errFrameTooLarge
+	}
 	var body bytes.Buffer
 	encoder := json.NewEncoder(&body)
 	encoder.SetEscapeHTML(false)
 	//portlint:allow mapkeyorder the daemon reads every frame into serde_json Maps, which sort their keys (daemon/Cargo.toml:11 enables no preserve_order), so frame key order is not observable
 	_ = encoder.Encode(value)
 	encoded := bytes.TrimSuffix(body.Bytes(), []byte("\n"))
-	data := make([]byte, 13, 13+len(encoded)+len(payload))
-	binary.BigEndian.PutUint32(data[0:4], uint32(9+len(encoded)+len(payload)))
+	if len(encoded) > maxFrame {
+		return nil, errFrameTooLarge
+	}
+	length := 9 + len(encoded) + len(payload)
+	if length > maxFrame {
+		return nil, errFrameTooLarge
+	}
+	data := make([]byte, 13, 4+length)
+	binary.BigEndian.PutUint32(data[0:4], uint32(length))
 	data[4] = kind
 	binary.BigEndian.PutUint32(data[5:9], id)
 	binary.BigEndian.PutUint32(data[9:13], uint32(len(encoded)))
 	data = append(data, encoded...)
-	return append(data, payload...)
+	return append(data, payload...), nil
 }
 
 type pendingCall struct {
@@ -269,6 +300,12 @@ func (c *Call) finish(reply Reply, err error) {
 	close(c.done)
 }
 
+func (c *Call) isFinished() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.finished
+}
+
 // onSettled runs stop once the call settles; if it already has, it runs now.
 func (c *Call) onSettled(stop func() bool) {
 	c.mu.Lock()
@@ -304,6 +341,118 @@ type session struct {
 	exitCode int
 	stopPing chan struct{}
 	lastSeen atomic.Int64
+
+	// stdoutDone and stderrDone close when the daemon's stdout and stderr have ended: Node's `close` event, which a
+	// start that fails before `hello` waits for so the stderr tail is complete.
+	stdoutDone chan struct{}
+	stderrDone chan struct{}
+	// stderrMu guards stderrTail and ready.
+	stderrMu sync.Mutex
+	// stderrTail is the end of the daemon's stderr until `hello` arrives.
+	stderrTail string
+	ready      bool
+}
+
+// keepStderr appends text to the tail while the session is not ready.
+func (s *session) keepStderr(text string) {
+	s.stderrMu.Lock()
+	defer s.stderrMu.Unlock()
+	if s.ready {
+		return
+	}
+	units := utf16.Encode([]rune(s.stderrTail + text))
+	if len(units) > stderrTailChars {
+		units = units[len(units)-stderrTailChars:]
+	}
+	s.stderrTail = string(utf16.Decode(units))
+}
+
+// markReady ends stderr capture: a ready session's errors carry no stderr.
+func (s *session) markReady() {
+	s.stderrMu.Lock()
+	defer s.stderrMu.Unlock()
+	s.ready = true
+	s.stderrTail = ""
+}
+
+func (s *session) isReady() bool {
+	s.stderrMu.Lock()
+	defer s.stderrMu.Unlock()
+	return s.ready
+}
+
+func (s *session) tail() string {
+	s.stderrMu.Lock()
+	defer s.stderrMu.Unlock()
+	return s.stderrTail
+}
+
+// ansiSequence is the pattern of Node's util.stripVTControlCharacters.
+var ansiSequence = regexp.MustCompile(
+	`[\x{1B}\x{9B}][[\]()#;?]*` +
+		`(?:(?:(?:(?:;[-a-zA-Z\d/#&.:=?%@~_]+)*` +
+		`|[a-zA-Z\d]+(?:;[-a-zA-Z\d/#&.:=?%@~_]*)*)?` +
+		`(?:\x{07}|\x{1B}\\|\x{9C}))` +
+		`|(?:(?:\d{1,4}(?:;\d{0,4})*)?` +
+		`[\dA-PR-TZcf-nq-uy=><~]))`)
+
+// withStderr is message plus the last lines of stderr. The remote machine wrote that text, so terminal escapes and
+// control characters are removed.
+func withStderr(message, stderr string) string {
+	stderr = strings.ReplaceAll(strings.ReplaceAll(stderr, "\r\n", "\n"), "\r", "\n")
+	stripped := stderr
+	if strings.ContainsAny(stderr, "\x1b\u009b") {
+		stripped = ansiSequence.ReplaceAllString(stderr, "")
+	}
+	var text strings.Builder
+	for _, char := range stripped {
+		if char == '\n' || char == '\t' || (char >= 0x20 && (char < 0x7f || char > 0x9f)) {
+			text.WriteRune(char)
+		}
+	}
+	var lines []string
+	for line := range strings.SplitSeq(text.String(), "\n") {
+		if line = jsstring.TrimEnd(line); line != "" {
+			lines = append(lines, line)
+		}
+	}
+	if len(lines) == 0 {
+		return message
+	}
+	if len(lines) > stderrTailLines {
+		lines = lines[len(lines)-stderrTailLines:]
+	}
+	return message + "\nremote stderr:\n" + strings.Join(lines, "\n")
+}
+
+// utf8Stream decodes a byte stream to text, holding back the bytes of a character split across reads, as Node's
+// setEncoding("utf8") does.
+type utf8Stream struct{ pending []byte }
+
+func (d *utf8Stream) write(chunk []byte) string {
+	data := slices.Concat(d.pending, chunk)
+	end := len(data)
+	// A trailing incomplete character is at most 3 bytes.
+	for back := 1; back <= utf8.UTFMax-1 && back <= len(data); back++ {
+		start := len(data) - back
+		if utf8.RuneStart(data[start]) {
+			if !utf8.FullRune(data[start:]) {
+				end = start
+			}
+			break
+		}
+	}
+	d.pending = append([]byte(nil), data[end:]...)
+	return string(data[:end])
+}
+
+// end flushes an incomplete character as one replacement character.
+func (d *utf8Stream) end() string {
+	if len(d.pending) == 0 {
+		return ""
+	}
+	d.pending = nil
+	return "\ufffd"
 }
 
 // readyStart is the shared outcome of starting the daemon, so concurrent first requests wait for one start.
@@ -329,6 +478,9 @@ type Connection struct {
 	lifetime context.Context
 	cancel   context.CancelFunc
 	starts   sync.WaitGroup
+	// afterDaemonStart, when set by a test, runs once a daemon process has started and before the connection keeps its
+	// session: it lets a test close the connection in between.
+	afterDaemonStart func(cmd *exec.Cmd)
 }
 
 // NewConnection returns a connection that starts the daemon at its first request.
@@ -337,18 +489,19 @@ func NewConnection(options ConnectionOptions) *Connection {
 	return &Connection{options: options, nextID: 1, lifetime: lifetime, cancel: cancel}
 }
 
-// Info connects if needed and returns what the daemon reported about its machine. Connecting takes no cancellation, as upstream's info() takes no signal; the start ends at its own timeout or at Close.
-func (c *Connection) Info(_ context.Context) (RemoteInfo, error) {
-	ready, err := c.connect()
+// Info connects if needed and returns what the daemon reported about its machine. Cancelling ctx stops waiting for the start (code `aborted`), not the start itself.
+func (c *Connection) Info(ctx context.Context) (RemoteInfo, error) {
+	ready, err := c.connect(ctx)
 	if err != nil {
 		return RemoteInfo{}, err
 	}
 	return ready.info, nil
 }
 
-// Session connects if needed and returns the live session's id. Like Info, it does not cancel the connecting.
+// Session connects if needed and returns the live session's id. Upstream's session() takes no signal: the connecting is not cancelled.
 func (c *Connection) Session(_ context.Context) (int, error) {
-	ready, err := c.connect()
+	//portlint:allow ctxmapping Pi's session() takes no signal (connection.ts session), so the connecting is not cancellable
+	ready, err := c.connect(context.Background())
 	if err != nil {
 		return 0, err
 	}
@@ -361,7 +514,9 @@ func (c *Connection) Request(ctx context.Context, op string, request Json, optio
 }
 
 // Start sends one request and returns without waiting for its reply. Starting requests in a row sends them in that
-// order. Cancelling ctx sends `cancel` after the request is written; a request cancelled while the daemon starts waits for the start and is then sent.
+// order. Cancelling ctx while the connection starts ends the call at once with code `aborted` (the start goes on for other
+// requests); once the request is written, cancelling ctx sends `cancel`, and the call settles with the daemon's result or
+// error, or with code `aborted` if the daemon does not answer within a second.
 func (c *Connection) Start(ctx context.Context, op string, request Json, options RequestOptions) *Call {
 	if options.Session != 0 {
 		c.mu.Lock()
@@ -372,7 +527,7 @@ func (c *Connection) Start(ctx context.Context, op string, request Json, options
 		}
 		return c.send(ctx, current, op, request, options)
 	}
-	ready, err := c.connect()
+	ready, err := c.connect(ctx)
 	if err != nil {
 		return failedCall(err)
 	}
@@ -398,7 +553,7 @@ func (c *Connection) Kill(id uint32, sessionID int) {
 	current := c.session
 	c.mu.Unlock()
 	if current != nil && current.id == sessionID && current.isLive() {
-		c.write(current, encodeFrame(frameCancel, id, Json{"mode": "kill"}, nil))
+		c.writeControl(current, frameCancel, id, Json{"mode": "kill"})
 	}
 }
 
@@ -408,7 +563,9 @@ func (s *session) isLive() bool {
 	return s.live
 }
 
-func (c *Connection) connect() (*readyStart, error) {
+// connect waits for the daemon to be started, starting it if needed. It is untilAborted(#connect(), signal): ctx ending first rejects
+// with code `aborted` and leaves the start going.
+func (c *Connection) connect(ctx context.Context) (*readyStart, error) {
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
@@ -421,8 +578,15 @@ func (c *Connection) connect() (*readyStart, error) {
 	}
 	ready := c.ready
 	c.mu.Unlock()
-	// Starting takes no cancellation, as upstream's #connect takes no signal: a cancelled request waits for the start and is then sent and cancelled. The start ends at its own timeout or at Close.
-	<-ready.done
+	// the start takes no cancellation of its own (it ends at its own timeout or at Close), but waiting for it does (Pi main c96e368e2).
+	if ctx.Err() != nil {
+		return nil, abortedError()
+	}
+	select {
+	case <-ready.done:
+	case <-ctx.Done():
+		return nil, abortedError()
+	}
 	if ready.err != nil {
 		return nil, ready.err
 	}
@@ -457,19 +621,78 @@ func (c *Connection) send(ctx context.Context, s *session, op string, request Js
 		s.mu.Unlock()
 		return failedCall(lost("pi-env connection lost"))
 	}
-	s.pending[id] = &pendingCall{call: call, onEvent: options.OnEvent}
+	pending := &pendingCall{call: call, onEvent: options.OnEvent}
+	s.pending[id] = pending
 	s.mu.Unlock()
 	if options.OnStart != nil {
 		options.OnStart(id, s.id)
 	}
+	frame, err := encodeRequest(id, op, request, options.Payload)
+	if err != nil {
+		s.mu.Lock()
+		delete(s.pending, id)
+		s.mu.Unlock()
+		call.finish(Reply{}, err)
+		return call
+	}
+	c.write(s, frame)
+	// Registered after the request is written, so a cancel never leaves before its request; a context that is already
+	// done sends its cancel right away.
+	var grace atomic.Pointer[time.Timer]
+	stopAbort := context.AfterFunc(ctx, func() {
+		c.writeControl(s, frameCancel, id, Json{})
+		// a cancel the daemon does not answer within abortGrace settles the call as aborted (Pi main c96e368e2). A late answer finds
+		// no pending request and is dropped.
+		timer := time.AfterFunc(abortGrace, func() {
+			s.mu.Lock()
+			if s.pending[id] != pending {
+				s.mu.Unlock()
+				return
+			}
+			delete(s.pending, id)
+			s.mu.Unlock()
+			call.finish(Reply{}, abortedError())
+		})
+		grace.Store(timer)
+		if call.isFinished() {
+			timer.Stop()
+		}
+	})
+	call.onSettled(func() bool {
+		if timer := grace.Load(); timer != nil {
+			timer.Stop()
+		}
+		return stopAbort()
+	})
+	return call
+}
+
+// encodeRequest builds the request frame of op. A request is rejected, as a *RemoteError the daemon would have sent,
+// when it cannot fit one frame: each field takes at least one byte of it, so a field count at maxFrame is over the
+// limit before the body is sized.
+func encodeRequest(id uint32, op string, request Json, payload []byte) ([]byte, error) {
+	if len(request) >= maxFrame {
+		return nil, frameTooLarge()
+	}
 	body := make(Json, len(request)+1)
 	maps.Copy(body, request)
 	body["op"] = op
-	c.write(s, encodeFrame(frameRequest, id, body, options.Payload))
-	// Registered after the request is written, so a cancel never leaves before its request; a context that is already
-	// done sends its cancel right away.
-	call.onSettled(context.AfterFunc(ctx, func() { c.write(s, encodeFrame(frameCancel, id, Json{}, nil)) }))
-	return call
+	frame, err := encodeFrame(frameRequest, id, body, payload)
+	if err != nil {
+		return nil, frameTooLarge()
+	}
+	return frame, nil
+}
+
+func frameTooLarge() *RemoteError {
+	return NewRemoteError(Json{"code": "EINVAL", "message": fmt.Sprintf("request is over the %d byte frame limit", maxFrame)})
+}
+
+// writeControl writes a cancel or ping, whose fixed small body always fits a frame.
+func (c *Connection) writeControl(s *session, kind byte, id uint32, value Json) {
+	if frame, err := encodeFrame(kind, id, value, nil); err == nil {
+		c.write(s, frame)
+	}
 }
 
 func (c *Connection) write(s *session, data []byte) {
@@ -506,6 +729,7 @@ func (c *Connection) start() (RemoteInfo, *session, error) {
 	var tokenBytes [16]byte
 	_, _ = rand.Read(tokenBytes[:])
 	token := hex.EncodeToString(tokenBytes[:])
+	//nolint:gosec // G204 (class c): program and leading args are the daemon command the user configured for the remote or container environment; PiG appends only serve --token plus a random token.
 	cmd := exec.Command(command[0], append(append([]string{}, command[1:]...), "serve", "--token", token)...)
 	stdin, stdinErr := cmd.StdinPipe()
 	stdout, stdoutErr := cmd.StdoutPipe()
@@ -516,16 +740,25 @@ func (c *Connection) start() (RemoteInfo, *session, error) {
 	if err := cmd.Start(); err != nil {
 		return RemoteInfo{}, nil, NewRemoteError(Json{"code": "spawn_error", "message": err.Error(), "lost": true})
 	}
+	if c.afterDaemonStart != nil {
+		c.afterDaemonStart(cmd)
+	}
 	c.mu.Lock()
 	c.sessions++
 	s := &session{
 		id: c.sessions, cmd: cmd, stdin: stdin, token: token, pending: map[uint32]*pendingCall{}, live: true,
 		exited: make(chan struct{}), stopPing: make(chan struct{}),
+		stdoutDone: make(chan struct{}), stderrDone: make(chan struct{}),
 	}
 	s.lastSeen.Store(time.Now().UnixMilli())
 	if c.closed {
 		c.mu.Unlock()
 		c.teardown(s, closedError())
+		// Close found no session to tear down, so none of the goroutines below is started for this daemon. The teardown
+		// signalled it; this waits for its exit, which also closes its pipes. Upstream has no such window: #start spawns and
+		// keeps the session in one synchronous step (connection.ts:341-347), and Node reaps a child by itself.
+		//portlint:allow golifetime ends when the daemon exits, which the teardown above causes with SIGTERM; Pi close() (connection.ts:267-270) does not wait for the exit either
+		go func() { _ = cmd.Wait() }()
 		return RemoteInfo{}, nil, closedError()
 	}
 	c.session = s
@@ -536,14 +769,24 @@ func (c *Connection) start() (RemoteInfo, *session, error) {
 	// the hello's failure: the daemon's own exit before the hello reports itself, as upstream's `exit` listener rejects
 	// the start first, and a corrupt frame or a timeout tears the session down before the killed daemon's exit can.
 	hello := c.send(c.lifetime, s, "hello", Json{"protocol": 1}, RequestOptions{})
-	var helloDone atomic.Bool
 	//portlint:allow golifetime ends when the daemon exits, which teardown causes with SIGTERM; Pi close() (connection.ts:203-206) does not wait for the exit either
 	go func() { // reaps the daemon and fails the session when it exits
 		state, _ := cmd.Process.Wait()
 		s.exitCode = state.ExitCode()
 		close(s.exited)
+		// A ready session fails as soon as the daemon exits, even while a process it started keeps a pipe open; before
+		// `hello` the failure waits for the pipes to end, which is Node's `close`, so stderr is complete.
+		if !s.isReady() {
+			for _, done := range []chan struct{}{s.stdoutDone, s.stderrDone} {
+				select {
+				case <-done:
+				case <-s.stopPing:
+					return
+				}
+			}
+		}
 		failure := lost("pi-env connection lost")
-		if !helloDone.Load() {
+		if !s.isReady() {
 			code := "null"
 			if s.exitCode >= 0 {
 				code = fmt.Sprint(s.exitCode)
@@ -554,20 +797,35 @@ func (c *Connection) start() (RemoteInfo, *session, error) {
 	}()
 	//portlint:allow golifetime ends at the daemon's stderr EOF, as connection.ts forwards child.stderr data to onLog until the stream ends
 	go func() {
+		defer close(s.stderrDone)
 		defer func() { _ = stderr.Close() }()
+		var decoder utf8Stream
+		forward := func(text string) {
+			if text == "" {
+				return
+			}
+			s.keepStderr(text)
+			if c.options.OnLog != nil {
+				c.options.OnLog(text)
+			}
+		}
 		chunk := make([]byte, 16*1024)
 		for {
 			read, err := stderr.Read(chunk)
-			if read > 0 && c.options.OnLog != nil {
-				c.options.OnLog(string(chunk[:read]))
+			if read > 0 {
+				forward(decoder.write(chunk[:read]))
 			}
 			if err != nil {
+				forward(decoder.end())
 				return
 			}
 		}
 	}()
 	//portlint:allow golifetime ends at the daemon's stdout EOF or a corrupt frame (connection.ts data listener, removed with the child)
-	go c.readLoop(s, stdout)
+	go func() {
+		defer close(s.stdoutDone)
+		c.readLoop(s, stdout)
+	}()
 	//portlint:allow golifetime ends when teardown closes s.stopPing, as connection.ts:310 clearInterval(session.timer)
 	go c.pingLoop(s)
 
@@ -594,10 +852,16 @@ func (c *Connection) start() (RemoteInfo, *session, error) {
 		err = lost("Unsupported protocol " + templateString(reply.JSON, "protocol"))
 	}
 	if err != nil {
+		// The captured stderr joins whatever ended the start.
+		if remote, ok := errors.AsType[*RemoteError](err); ok {
+			failure := *remote
+			failure.Message = withStderr(remote.Message, s.tail())
+			err = &failure
+		}
 		c.teardown(s, err)
 		return RemoteInfo{}, nil, err
 	}
-	helloDone.Store(true)
+	s.markReady()
 	return parseInfo(reply.JSON), s, nil
 }
 
@@ -617,7 +881,7 @@ func (c *Connection) pingLoop(s *session) {
 			c.teardown(s, lost("pi-env connection timed out"))
 			return
 		}
-		c.write(s, encodeFrame(framePing, 0, Json{}, nil))
+		c.writeControl(s, framePing, 0, Json{})
 	}
 }
 

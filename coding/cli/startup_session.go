@@ -191,7 +191,12 @@ func resolveStartupSessionSelectionIn(flags Args, launchCWD, sessionDir string) 
 		path = selection.forkPath
 	}
 	if path == "" {
-		return selection, nil
+		// Pi's createSessionManager gives a new session its manager here (main.ts:744, SessionManager.create or continueRecent with nothing to continue), whose directory, the default one when none is given, is made before the project trust store, the model or any auth check.
+		if err := codingagent.MkdirSessionDir(manager.SessionDir()); err != nil {
+			return selection, err
+		}
+		err := selection.checkNewSessionCWD(flags, manager, launchCWD)
+		return selection, err
 	}
 	if selection.sessionDir == "" {
 		selection.sessionDir = filepath.Dir(path)
@@ -204,7 +209,8 @@ func resolveStartupSessionSelectionIn(flags Args, launchCWD, sessionDir string) 
 	// header; a new explicit session path keeps the launch cwd. existsSync is
 	// false for any stat failure, so an unreadable path counts as new.
 	if _, err := os.Stat(path); err != nil {
-		return selection, nil
+		err := selection.checkNewSessionCWD(flags, manager, launchCWD)
+		return selection, err
 	}
 
 	sessionCWD, err := readSessionCWD(path)
@@ -228,6 +234,29 @@ func resolveStartupSessionSelectionIn(flags Args, launchCWD, sessionDir string) 
 	}
 	selection.runtimeCWD = sessionCWD
 	return selection, nil
+}
+
+// checkNewSessionCWD is main.ts:707-719 for a Session that has no file yet. SessionManager.create gives a new Session a file and the
+// launch directory as its cwd (session-manager.ts:1079-1082), and getMissingSessionCwdIssue (session-cwd.ts:14-33) reports that cwd
+// as missing when it no longer exists: print, JSON and RPC mode end with the stored-session-cwd error, and interactive mode offers
+// to continue in the current cwd. A launch directory that is gone is possible only where getcwd(3) still names it (macOS); elsewhere
+// processCwd fails first. A Session selected by an explicit path that does not exist yet is such a new Session; the runtime opens
+// it at that path.
+func (s *startupSessionSelection) checkNewSessionCWD(flags Args, manager *codingagent.SessionManager, launchCWD string) error {
+	if _, err := os.Stat(launchCWD); err == nil { //perf:ok once per startup with a new Session
+		return nil
+	}
+	path := s.resumePath
+	if path == "" {
+		created, err := manager.Create(flags.SessionID, "")
+		if err != nil {
+			return err
+		}
+		path = created.Path()
+		s.resumePath = path
+	}
+	s.missingCWD = &missingSessionCWD{sessionFile: path, storedCWD: launchCWD, fallbackCWD: launchCWD}
+	return nil
 }
 
 // canonicalProcessCWD is canonicalStartupDir of process.cwd(). On Unix, getcwd(3) (nodepath.Cwd) already returns the physical
@@ -268,6 +297,32 @@ func confirmCrossProjectSession(reader io.Reader, writer io.Writer, cwd string) 
 	}
 	answer = strings.ToLower(strings.TrimSpace(answer))
 	return answer == "y" || answer == "yes", nil
+}
+
+// applyMissingCWDChoice is main.ts's switch on the missing-cwd prompt. Continue runs the Session in the current cwd without storing the choice. Fork copies it into the current cwd as a new Session, like `--session <id>` from another project, so the choice sticks without rewriting history (Pi #11060); the copy is stored like other new Sessions for the current cwd (sessionDir is the configured directory, empty for the cwd's default one).
+func (s *startupSessionSelection) applyMissingCWDChoice(choice codingagent.MissingSessionCwdChoice, flags *Args, sessionDir string) error {
+	issue := s.missingCWD
+	switch choice {
+	case codingagent.MissingSessionCwdContinue:
+		s.runtimeCWD = issue.fallbackCWD
+		s.missingCWD = nil
+		flags.sessionCwdOverride = new(s.runtimeCWD)
+	case codingagent.MissingSessionCwdFork:
+		forked, err := newSessionManagerWithDir(issue.fallbackCWD, sessionDir).ForkFromFile(issue.sessionFile)
+		if err != nil {
+			return err
+		}
+		s.runtimeCWD = issue.fallbackCWD
+		s.forkPath = forked.Path()
+		s.sessionDir = filepath.Dir(forked.Path())
+		s.resumePath = ""
+		s.missingCWD = nil
+	}
+	return nil
+}
+
+func (issue missingSessionCWD) options() []codingagent.MissingSessionCwdOption {
+	return codingagent.GetMissingSessionCwdOptions(codingagent.SessionCwdIssue{SessionFile: issue.sessionFile, SessionCwd: issue.storedCWD, FallbackCwd: issue.fallbackCWD})
 }
 
 func (issue missingSessionCWD) prompt() string {
@@ -313,7 +368,8 @@ func readSessionCWD(path string) (string, error) {
 		}
 		return session.CWD(), nil
 	}
-	return "", fmt.Errorf("Session file is not a valid pi session: %s", path)
+	// pig divergence (D2): the message names pig where Pi's names pi ("Product name in messages").
+	return "", fmt.Errorf("Session file is not a valid pig session: %s", path)
 }
 
 // sessionNotFoundError is the shared unmatched ID/prefix result for --session and --fork. Unlike other startup failures, Pi prints it without an Error: prefix.
@@ -370,11 +426,15 @@ func resolveSessionArgument(manager *codingagent.SessionManager, launchCWD, arg 
 		}
 		return resolvedSessionArgument{}, nil
 	}
-	resolved, err := findSession(func() ([]codingagent.SessionInfo, error) { return listStartupSessions(manager) }, arg)
+	// Pi main.ts resolveSessionPath: an exact ID needs only the session headers, so the full metadata listing is left to prefix matches.
+	if path := manager.FindByID(arg); path != "" {
+		return resolvedSessionArgument{path: path}, nil
+	}
+	resolved, err := findSession(func() ([]codingagent.SessionInfo, error) { return listStartupSessions(manager) }, arg, false)
 	if err != nil || resolved.path != "" {
 		return resolved, err
 	}
-	resolved, err = findSession(func() ([]codingagent.SessionInfo, error) { return manager.ListAllSessions() }, arg)
+	resolved, err = findSession(func() ([]codingagent.SessionInfo, error) { return manager.ListAllSessions() }, arg, true)
 	if err != nil {
 		return resolvedSessionArgument{}, err
 	}
@@ -385,14 +445,17 @@ func resolveSessionArgument(manager *codingagent.SessionManager, launchCWD, arg 
 	return resolved, nil
 }
 
-func findSession(loader func() ([]codingagent.SessionInfo, error), id string) (resolvedSessionArgument, error) {
+// findSession is the first session whose ID is id (when exactFirst) or starts with id, in listing order.
+func findSession(loader func() ([]codingagent.SessionInfo, error), id string, exactFirst bool) (resolvedSessionArgument, error) {
 	infos, err := loader()
 	if err != nil {
 		return resolvedSessionArgument{}, err
 	}
-	for _, info := range infos {
-		if info.ID == id {
-			return resolvedSessionArgument{path: info.Path, cwd: info.CWD}, nil
+	if exactFirst {
+		for _, info := range infos {
+			if info.ID == id {
+				return resolvedSessionArgument{path: info.Path, cwd: info.CWD}, nil
+			}
 		}
 	}
 	for _, info := range infos {

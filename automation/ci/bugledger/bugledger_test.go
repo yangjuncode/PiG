@@ -90,12 +90,37 @@ func TestRootCausePrefersALabelThenCauseWordsThenTheFirstParagraph(t *testing.T)
 	}
 }
 
+func TestDivergenceSymptomSkipsAPiBugThatOnlyCitesPiSource(t *testing.T) {
+	d := divergence{
+		Title:      "A title",
+		PiBug:      "Pi 1.5.0 (`agent-session.ts` `_queueSteer`), fixed by Pi main 4cf69332c.",
+		Observable: "A queued image reaches the model at full size.",
+		What:       "PiG ports a change.",
+	}
+	if got := d.symptom(); got != d.Observable {
+		t.Errorf("symptom() = %q, want the observable effect %q", got, d.Observable)
+	}
+	d.Observable = ""
+	if got := d.symptom(); got != d.What {
+		t.Errorf("symptom() = %q, want What %q", got, d.What)
+	}
+	if got := (divergence{Title: "A title"}).symptom(); got != "A title" {
+		t.Errorf("symptom() = %q, want the title", got)
+	}
+	if got := (divergence{PiBug: "A bug.", Observable: "Seen."}).symptom(); got != "A bug." {
+		t.Errorf("symptom() = %q, want the public Pi bug paragraph", got)
+	}
+}
+
 func TestImpactAndPlatformComeFromTheWording(t *testing.T) {
 	cases := []struct{ note, impact, platform string }{
 		{"A deadlock froze the UI on macOS.", "Crash, hang or runaway process", "macOS"},
 		{"A credential file was world-readable on Linux.", "Credential or permission exposure", "Linux"},
 		{"The update fails with EPERM.", "An operation failed or was rejected", "Windows"},
 		{"The block is drawn in the wrong colors.", "Wrong display", "All platforms"},
+		{"Every frame the renderer paints allocates two fewer objects.", "Extra allocation or slower run", "All platforms"},
+		{"`/fork` builds the entries from the decoded messages again instead of decoding every record twice, which doubled the allocations.", "Extra allocation or slower run", "All platforms"},
+		{"Searching a long session in `/tree` allocates as many objects as in 0.7.0 again.", "Extra allocation or slower run", "All platforms"},
 		{"A value is kept.", "Behavior differed from Pi", "All platforms"},
 	}
 	for _, c := range cases {
@@ -104,6 +129,19 @@ func TestImpactAndPlatformComeFromTheWording(t *testing.T) {
 		}
 		if got := platformOf(c.note); got != c.platform {
 			t.Errorf("platformOf(%q) = %q, want %q", c.note, got, c.platform)
+		}
+	}
+}
+
+// A verb that gives a value an identity says nothing about what a run costs: the duplicate-session bullet allocated a new ID, it did not allocate more objects.
+func TestAnIdentityAllocationIsNotAnAllocationCost(t *testing.T) {
+	note := "Go embedding hosts can bind extension appends through `coding.Session.AppendExtensionEntry`, retaining subprocess IDs and timestamps through the native Session writer and preserving `entry_appended` semantics. Previously, calling `AppendCustomEntry` allocated a new identity instead of retaining the subprocess ID and timestamp because the public Session API lacked a way to pass them through, leaving duplicate entries in the Node session mirror."
+	if got := impactOf(note); got == "Extra allocation or slower run" {
+		t.Fatalf("impactOf labels a duplicate-session bug %q", got)
+	}
+	for _, n := range []string{"The id is allocated a new value.", "A new ID is allocated per entry.", "Memory allocation of the ID is retained."} {
+		if got := impactOf(n); got == "Extra allocation or slower run" {
+			t.Errorf("impactOf(%q) = %q", n, got)
 		}
 	}
 }
@@ -135,6 +173,7 @@ type testRepo struct {
 
 func (r testRepo) run(args ...string) string {
 	r.t.Helper()
+	requirePinnedDates(r.t)
 	cmd := exec.Command("git", append([]string{"-C", r.root, "-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"}, args...)...)
 	cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null")
 	out, err := cmd.CombinedOutput()
@@ -166,6 +205,7 @@ const divergenceFixture = "# DIVERGENCES\n\n## D1 Old\n\nWhat: old.\n\nRemove wh
 
 func newFixture(t *testing.T) testRepo {
 	t.Helper()
+	fixedGitDates(t)
 	r := testRepo{t: t, root: t.TempDir()}
 	r.run("init", "-q", "-b", "main")
 	r.write("CHANGELOG.md", "# Changelog\n\n## [Unreleased]\n\n## [0.4.1] - 2026-01-01\n")
@@ -401,6 +441,7 @@ func TestAFixTitledSquashWithNoNoteIsRefusedNotAttributed(t *testing.T) {
 }
 
 func TestBuildNeedsTheReleaseCommit(t *testing.T) {
+	fixedGitDates(t)
 	r := testRepo{t: t, root: t.TempDir()}
 	r.run("init", "-q", "-b", "main")
 	r.write("CHANGELOG.md", "# Changelog\n")
@@ -443,7 +484,7 @@ func TestTestsOfCommitNamesAnEditedTestNotATrailingHelper(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := testsOfCommit(repo{root: r.root}, idx, hash, "Fix an edge")
+	got, err := testsOfCommit(repo{root: r.root}, idx, nil, hash, "Fix an edge")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -578,6 +619,49 @@ func TestASquashLandingKeepsTheCommittedLedger(t *testing.T) {
 	}
 	if !bytes.Equal(regenerated, committed) {
 		t.Fatalf("regenerating on a squash landing changed the ledger:\n%s\nwant\n%s", regenerated, committed)
+	}
+}
+
+// Folding a fragment into CHANGELOG.md moves its bullets to a release heading. A bullet whose marker was re-pointed at the squash that replaced its fix commit would take the tests of every file the squash changes; it must keep the tests its own fix had.
+func TestAFoldedBulletRePointedAtASquashKeepsItsOwnFixsTests(t *testing.T) {
+	dev := newFixture(t)
+	release := dev.run("rev-parse", "HEAD")
+	dev.write("a.go", "package x\n")
+	dev.write("a_test.go", "package x\n\nfunc TestAFixed(t *testing.T) {}\n")
+	fix := dev.commit("a: handle empty input", "a.go", "a_test.go")
+	dev.write("other.go", "package x\n")
+	dev.write("other_test.go", "package x\n\nfunc TestSomeOtherFix(t *testing.T) {}\n")
+	dev.commit("other: a change of another fix", "other.go", "other_test.go")
+	dev.write("changelog.d/a.md", "### Fixed\n\n- Empty input no longer crashes. <!-- fix: "+fix[:10]+" -->\n")
+	dev.commit("Note the fix", "changelog.d/a.md")
+	if err := run(dev.root, "0.4.1", false, false); err != nil {
+		t.Fatal(err)
+	}
+	dev.commit("Add the ledger", "docs/bug-ledger.json", "docs/site/docs/bug-ledger.md")
+
+	pub := squash(t, dev, release)
+	landed := pub.run("rev-parse", "HEAD")
+	pub.write("CHANGELOG.md", "# Changelog\n\n## [Unreleased]\n\n## [0.4.2] - 2026-02-01\n\n### Fixed\n\n- Empty input no longer crashes. <!-- fix: "+landed[:10]+" -->\n\n## [0.4.1] - 2026-01-01\n")
+	pub.run("rm", "-q", "changelog.d/a.md")
+	pub.commit("Fold the changelog", "CHANGELOG.md")
+	if err := run(pub.root, "0.4.1", false, false); err != nil {
+		t.Fatal(err)
+	}
+	l, _, err := readCommitted(pub.root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got *Entry
+	for i := range l.Entries {
+		if l.Entries[i].Origin == "release note" {
+			got = &l.Entries[i]
+		}
+	}
+	if got == nil {
+		t.Fatalf("no release note entry in %+v", l.Entries)
+	}
+	if got.FixedIn != "0.4.2" || !slices.Equal(got.Tests, []string{"a_test.go::TestAFixed"}) || len(got.Commits) != 1 || got.Commits[0].Hash != fix[:10] {
+		t.Fatalf("entry = %+v, want fixed in 0.4.2 with only a_test.go::TestAFixed from %s", got, fix[:10])
 	}
 }
 
@@ -898,6 +982,22 @@ func TestTheLedgerWaitsForAPendingMergeToBeCommitted(t *testing.T) {
 	}
 }
 
+// A shallow clone shows its oldest commit as a root that adds every file, so a small fix reads as a squash; the tool says the clone is shallow instead.
+func TestTheLedgerRefusesAShallowClone(t *testing.T) {
+	r := newFixture(t)
+	r.write("a.go", "package x\n")
+	r.commit("Add a", "a.go")
+	r.write("b.go", "package x\n")
+	r.commit("Add b", "b.go")
+	dst := filepath.Join(t.TempDir(), "shallow")
+	r.run("clone", "-q", "--depth=1", "file://"+r.root, dst)
+	for _, check := range []bool{false, true} {
+		if err := run(dst, "0.4.1", check, false); err == nil || !strings.Contains(err.Error(), "shallow clone") {
+			t.Fatalf("check=%v on a shallow clone: err = %v", check, err)
+		}
+	}
+}
+
 // A fix committed on the first-parent line and followed directly by a merge keeps its fix commit: the merge's first parent is the fix itself, so the merge did not bring it in.
 func TestAFixFollowedByAMergeKeepsItsCommit(t *testing.T) {
 	r := newFixture(t)
@@ -1158,12 +1258,63 @@ func TestAReachableFixMarkerIgnoresFixCommitTrailers(t *testing.T) {
 	}
 }
 
-// fixedGitDates makes every commit of a test repository reproducible: a commit hash is the ID of its entries, and a test about where an
-// entry lands among the others must not depend on the clock.
+// fixedGitDates makes every commit of a test repository reproducible: a commit hash is the ID of its entries, and a rule of the check
+// starts on a day (causeRequiredFrom), so no test may depend on the clock. newFixture pins this date, a day before that rule; a test
+// about a later day names it with commitAt.
 func fixedGitDates(t *testing.T) {
 	t.Helper()
 	t.Setenv("GIT_AUTHOR_DATE", "2026-02-03T04:05:06Z")
 	t.Setenv("GIT_COMMITTER_DATE", "2026-02-03T04:05:06Z")
+}
+
+// gitDateVars are the variables that pin the dates of the commits git writes.
+var gitDateVars = []string{"GIT_AUTHOR_DATE", "GIT_COMMITTER_DATE"}
+
+// TestMain drops the commit dates the caller's environment pins, so that only a test's own pin (fixedGitDates, commitAt) satisfies
+// requirePinnedDates.
+func TestMain(m *testing.M) {
+	for _, name := range gitDateVars {
+		if err := os.Unsetenv(name); err != nil {
+			panic(err)
+		}
+	}
+	os.Exit(m.Run())
+}
+
+// unpinnedDates names the commit dates the test has left to the clock, or returns "".
+func unpinnedDates() string {
+	var missing []string
+	for _, name := range gitDateVars {
+		if os.Getenv(name) == "" {
+			missing = append(missing, name)
+		}
+	}
+	return strings.Join(missing, ", ")
+}
+
+// requirePinnedDates fails a test that runs git in a test repository without pinning the author and committer dates: such a commit
+// is dated by the clock, and the seven tests that made one failed from the first day of the cause rule on.
+func requirePinnedDates(t *testing.T) {
+	t.Helper()
+	if missing := unpinnedDates(); missing != "" {
+		t.Fatalf("the test runs git in a test repository without pinning %s: call fixedGitDates or commitAt first, a commit must not be dated by the clock", missing)
+	}
+}
+
+// The guard names each date a test leaves to the clock.
+func TestAnUnpinnedCommitDateIsNamed(t *testing.T) {
+	fixedGitDates(t)
+	if got := unpinnedDates(); got != "" {
+		t.Fatalf("with both dates pinned the guard names %q", got)
+	}
+	t.Setenv("GIT_COMMITTER_DATE", "")
+	if got := unpinnedDates(); got != "GIT_COMMITTER_DATE" {
+		t.Fatalf("the guard names %q, want the committer date", got)
+	}
+	t.Setenv("GIT_AUTHOR_DATE", "")
+	if got := unpinnedDates(); got != "GIT_AUTHOR_DATE, GIT_COMMITTER_DATE" {
+		t.Fatalf("the guard names %q, want both dates", got)
+	}
 }
 
 // addFix writes a changelog fragment for one fix, adds its entry to the ledger the way a contributor does (make bug-ledger), and commits.
@@ -1192,6 +1343,7 @@ func ledgerIDs(t *testing.T, r testRepo) []string {
 // merge merges branch into the checked-out branch, failing the test on a conflict.
 func merge(t *testing.T, r testRepo, branch string) {
 	t.Helper()
+	requirePinnedDates(t)
 	cmd := exec.Command("git", "-C", r.root, "-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "merge", "-q", "--no-ff", "--no-edit", branch)
 	cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null")
 	if out, err := cmd.CombinedOutput(); err != nil {
@@ -1657,5 +1809,307 @@ func TestARetiredDivergenceEndsTheAheadOfPiClassOfAKeptNote(t *testing.T) {
 	}
 	if twice := committedBytes(t, pub); !bytes.Equal(once, twice) {
 		t.Fatal("a second regeneration with no new commit changed the ledger")
+	}
+}
+
+// An Upgrading bullet that opens with "**Breaking (Go API):**" breaks a program that embeds PiG; the draft lists those under their own heading after the other Upgrading notes, which stay plain bullets, in the changelog and in a fragment.
+func TestReleaseNotesGroupBreakingGoAPIUpgrades(t *testing.T) {
+	r := newFixture(t)
+	r.write("CHANGELOG.md", "# Changelog\n\n## [Unreleased]\n\n## [0.5.0] - 2026-02-01\n\n### Upgrading from 0.4.x\n\n- **Breaking (Go API):** `a`: one moves.\n- Change your call.\n\n## [0.4.1] - 2026-01-01\n\n### Added\n\n- Old thing.\n")
+	r.commit("changelog", "CHANGELOG.md")
+	r.write("changelog.d/x.md", "### Upgrading\n\n- Go API `c`: an opt-in, not a break.\n- **Breaking (Go API):** `b`: two moves.\n")
+	notes, err := releaseNotes(r.root, "0.4.1", "0.5.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"## Upgrading from 0.4.x\n\n- Change your call.\n\n### Breaking changes for Go embedders\n\n- **Breaking (Go API):** `a`: one moves.\n\n",
+		"## Upgrading\n\n- Go API `c`: an opt-in, not a break.\n\n### Breaking changes for Go embedders\n\n- **Breaking (Go API):** `b`: two moves.\n\n",
+	} {
+		if !strings.Contains(notes, want) {
+			t.Errorf("the draft lacks %q:\n%s", want, notes)
+		}
+	}
+}
+
+// A release's notes cover the changes since the release before it. Without an explicit since, the draft starts after the newest released section of CHANGELOG.md that is older than the target, so 0.6.0 prints no 0.5.x bullet, and it links the notes of the earlier releases.
+func TestReleaseNotesStartAfterThePreviousRelease(t *testing.T) {
+	r := newFixture(t)
+	r.write("CHANGELOG.md", "# Changelog\n\n## [Unreleased]\n\n## [0.5.3] - 2026-02-03\n\n### Upgrading\n\n- Change a 0.5.3 call.\n\n### Added\n\n- A 0.5.3 flag.\n\n## [0.5.0] - 2026-02-01\n\n### Upgrading from 0.4.x\n\n- Change a 0.5.0 call.\n\n### Added\n\n- A 0.5.0 flag.\n\n## [0.4.1] - 2026-01-01\n\n### Added\n\n- Old thing.\n")
+	r.commit("changelog", "CHANGELOG.md")
+	r.write("changelog.d/x.md", "### Added\n\n- A 0.6.0 flag.\n")
+	notes, err := releaseNotes(r.root, "", "0.6.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"- A 0.6.0 flag.", "since PiG 0.5.3.", "https://github.com/MichaelKinsy/PiG/releases"} {
+		if !strings.Contains(notes, want) {
+			t.Errorf("the draft lacks %q:\n%s", want, notes)
+		}
+	}
+	for _, bad := range []string{"A 0.5.3 flag", "Change a 0.5.3 call", "A 0.5.0 flag", "Change a 0.5.0 call", "Old thing"} {
+		if strings.Contains(notes, bad) {
+			t.Errorf("the 0.6.0 draft includes %q of an earlier release:\n%s", bad, notes)
+		}
+	}
+}
+
+func TestPreviousRelease(t *testing.T) {
+	text := "## [Unreleased]\n\n## [0.5.3] - x\n\n## [0.5.10] - x\n\n## [0.6.0] - x\n\n## [0.5.0] - x\n"
+	for target, want := range map[string]string{"0.6.0": "0.5.10", "0.7.0": "0.6.0", "0.5.3": "0.5.0", "0.5.0": ""} {
+		if got := previousRelease(text, target); got != want {
+			t.Errorf("previousRelease(%q) = %q, want %q", target, got, want)
+		}
+	}
+}
+
+// movedTestsFixture is a repository whose fix commit adds TestMoved and TestRenamed to a_test.go, and whose later commit moves
+// both out of it: TestMoved keeps its name, TestRenamed becomes TestRenamedNow.
+func movedTestsFixture(t *testing.T) testRepo {
+	t.Helper()
+	fixedGitDates(t)
+	r := newFixture(t)
+	r.write("a.go", "package x\n")
+	r.write("a_test.go", "package x\n\nfunc TestMoved(t *testing.T) {}\n\nfunc TestRenamed(t *testing.T) {}\n")
+	r.commit("Fix a crash in a", "a.go", "a_test.go")
+	r.run("rm", "-q", "a_test.go")
+	r.write("pkg/b_test.go", "package pkg\n\nfunc TestMoved(t *testing.T) {}\n\nfunc TestRenamedNow(t *testing.T) {}\n")
+	r.commit("Move the tests of a", "pkg/b_test.go")
+	return r
+}
+
+func ledgerTests(t *testing.T, root string) []string {
+	t.Helper()
+	l, _, err := readCommitted(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range l.Entries {
+		if strings.Contains(e.Title, "crash in a") {
+			return e.Tests
+		}
+	}
+	t.Fatalf("no entry for the crash in a: %+v", l.Entries)
+	return nil
+}
+
+// A fix commit adds its tests to a file a later commit deletes. A test that moved keeps its name, so the one file that declares it
+// now is where the fix's test is; a refresh, which recomputes every entry from the history, keeps it instead of dropping it.
+// Before: the entry named no test, because the diff's file no longer declares it.
+func TestARefreshFollowsATestThatMovedAndKeptItsName(t *testing.T) {
+	r := movedTestsFixture(t)
+	if err := runWith(r.root, "0.4.1", false, false, true); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"pkg/b_test.go::TestMoved"}
+	if got := ledgerTests(t, r.root); !slices.Equal(got, want) {
+		t.Fatalf("tests = %v, want %v (TestRenamed has no declaration to follow)", got, want)
+	}
+}
+
+// A renamed test is mapped by a line of moved-tests.txt, and the check fails on a line that says nothing true.
+func TestMovedTestsMapARenamedTestAndTheCheckFailsOnAStaleLine(t *testing.T) {
+	r := movedTestsFixture(t)
+	r.write(movedTestsPath, "# TestRenamed became TestRenamedNow when the tests moved.\na_test.go::TestRenamed pkg/b_test.go::TestRenamedNow\n")
+	r.commit("Map the renamed test", movedTestsPath)
+	if err := runWith(r.root, "0.4.1", false, false, true); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"pkg/b_test.go::TestMoved", "pkg/b_test.go::TestRenamedNow"}
+	if got := ledgerTests(t, r.root); !slices.Equal(got, want) {
+		t.Fatalf("tests = %v, want %v", got, want)
+	}
+	r.commit("Add the ledger", jsonPath, pagePath)
+	if err := run(r.root, "0.4.1", true, true); err != nil {
+		t.Fatalf("a refreshed ledger with a true line must verify strictly: %v", err)
+	}
+
+	for _, c := range []struct{ name, line, want string }{
+		{"new test missing", "a_test.go::TestRenamed pkg/b_test.go::TestRenamedGone\n", "TestRenamedGone, which does not exist"},
+		{"old test still declared", "pkg/b_test.go::TestMoved pkg/b_test.go::TestRenamedNow\n", "still exists"},
+		{"mapped twice", "a_test.go::TestRenamed pkg/b_test.go::TestRenamedNow\na_test.go::TestRenamed pkg/b_test.go::TestMoved\n", "is mapped twice"},
+		{"malformed", "a_test.go::TestRenamed\n", "must be"},
+	} {
+		r.write(movedTestsPath, c.line)
+		err := run(r.root, "0.4.1", true, false)
+		if err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: check = %v, want a problem containing %q", c.name, err, c.want)
+		}
+	}
+}
+
+// A committed entry that records a test a later commit moved follows moved-tests.txt to the test it became, where it used to be
+// dropped: the rows of the lane that moved the tests reach the ledger through the generator, not through a hand edit.
+func TestRegenerationFollowsAMovedTestsLineForACommittedEntry(t *testing.T) {
+	fixedGitDates(t)
+	r := newFixture(t)
+	r.write("a.go", "package x\n")
+	r.write("a_test.go", "package x\n\nfunc TestMoved(t *testing.T) {}\n\nfunc TestRenamed(t *testing.T) {}\n")
+	r.commit("Fix a crash in a", "a.go", "a_test.go")
+	if err := run(r.root, "0.4.1", false, false); err != nil {
+		t.Fatal(err)
+	}
+	r.commit("Add the ledger", jsonPath, pagePath)
+	if got := ledgerTests(t, r.root); !slices.Equal(got, []string{"a_test.go::TestMoved", "a_test.go::TestRenamed"}) {
+		t.Fatalf("tests before the move = %v", got)
+	}
+	r.run("rm", "-q", "a_test.go")
+	r.write("pkg/b_test.go", "package pkg\n\nfunc TestMoved(t *testing.T) {}\n\nfunc TestRenamedNow(t *testing.T) {}\n")
+	r.write(movedTestsPath, "a_test.go::TestRenamed pkg/b_test.go::TestRenamedNow\n")
+	r.commit("Move the tests of a", "pkg/b_test.go", movedTestsPath)
+	if err := run(r.root, "0.4.1", false, false); err != nil {
+		t.Fatal(err)
+	}
+	// TestMoved has no line: make bug-ledger drops it as before (a refresh follows it by its name).
+	want := []string{"pkg/b_test.go::TestRenamedNow"}
+	if got := ledgerTests(t, r.root); !slices.Equal(got, want) {
+		t.Fatalf("tests after make bug-ledger = %v, want %v", got, want)
+	}
+	if err := run(r.root, "0.4.1", true, false); err != nil {
+		t.Fatalf("the regenerated ledger must verify: %v", err)
+	}
+}
+
+// An entry a squash landing keeps (its fix commits are not in this history, so its tests cannot be recomputed) follows the line too.
+func TestASquashLandingFollowsAMovedTestsLine(t *testing.T) {
+	dev := newFixture(t)
+	release := dev.run("rev-parse", "HEAD")
+	dev.write("a.go", "package x\n")
+	dev.write("a_test.go", "package x\n\nfunc TestRenamed(t *testing.T) {}\n")
+	dev.commit("Fix a crash in a", "a.go", "a_test.go")
+	if err := run(dev.root, "0.4.1", false, false); err != nil {
+		t.Fatal(err)
+	}
+	dev.commit("Add the ledger", jsonPath, pagePath)
+
+	pub := squash(t, dev, release)
+	pub.write("a_test.go", "package x\n\nfunc TestRenamedNow(t *testing.T) {}\n")
+	pub.write(movedTestsPath, "a_test.go::TestRenamed a_test.go::TestRenamedNow\n")
+	if err := run(pub.root, "0.4.1", false, false); err != nil {
+		t.Fatal(err)
+	}
+	if got := ledgerTests(t, pub.root); !slices.Equal(got, []string{"a_test.go::TestRenamedNow"}) {
+		t.Fatalf("tests = %v, want the renamed test", got)
+	}
+}
+
+// Two files that declare the name leave the move ambiguous: the ledger names no test rather than guess one.
+func TestATestNameTwoFilesDeclareIsNotGuessedAfterAMove(t *testing.T) {
+	r := movedTestsFixture(t)
+	r.write("other/c_test.go", "package other\n\nfunc TestMoved(t *testing.T) {}\n")
+	r.commit("Add another TestMoved", "other/c_test.go")
+	if err := runWith(r.root, "0.4.1", false, false, true); err != nil {
+		t.Fatal(err)
+	}
+	if got := ledgerTests(t, r.root); len(got) != 0 {
+		t.Fatalf("tests = %v, want none", got)
+	}
+}
+
+// A fix that replaces the approach of an earlier fix names it with a "see" trailer, and exempt.txt joins the earlier commit to the
+// correction. Before, the two commits had no entry to join and the build failed; the entry now carries the correction's title.
+func TestACorrectionAndTheCommitItReplacesShareTheCorrectionsEntry(t *testing.T) {
+	fixedGitDates(t)
+	r := newFixture(t)
+	r.write("b.go", "package x\n")
+	first := r.commit("Fix a crash in b by hiding it", "b.go")
+	r.write("b.go", "package x\n\n// cause\n")
+	second := r.commit("Fix a crash in b at its cause\n\nBug-Ledger: see "+first[:10], "b.go")
+	r.write("automation/ci/bugledger/exempt.txt", first[:10]+" see "+second[:10]+"\n")
+	l, err := build(r.root, "0.4.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(l.Entries) != 1 || !strings.Contains(l.Entries[0].Title, "at its cause") {
+		t.Fatalf("entries = %+v, want one titled after the correction", l.Entries)
+	}
+	var hashes []string
+	for _, c := range l.Entries[0].Commits {
+		hashes = append(hashes, c.Hash)
+	}
+	want := []string{first[:10], second[:10]}
+	slices.Sort(hashes)
+	slices.Sort(want)
+	if !slices.Equal(hashes, want) {
+		t.Fatalf("commits = %v, want %v", hashes, want)
+	}
+	// Without the line the correction joins the entry of the commit it names, which keeps that commit's title.
+	r.write("automation/ci/bugledger/exempt.txt", "")
+	l, err = build(r.root, "0.4.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(l.Entries) != 1 || !strings.Contains(l.Entries[0].Title, "by hiding it") {
+		t.Fatalf("entries = %+v, want one titled after the first commit", l.Entries)
+	}
+}
+
+// A commit that names a divergence only to mark its call site, and that a "Bug-Ledger: exempt" trailer or an exempt.txt line excuses, is not a fix commit of the divergence's entry.
+func TestADivergenceEntryOmitsAnExemptMarkerCommit(t *testing.T) {
+	r := newFixture(t)
+	r.write("docs/parity/DIVERGENCES.md", divergenceFixture+"\n## D2 Aborted tools\n\nWhat: PiG stops.\n\nPi bug: Pi waits forever.\n\nPi issue: https://example.com/pi/issues/1\n\nRemove when: Pi stops waiting.\n\nSCRUTINIZED:approved\n")
+	r.write("loop.go", "package x\n")
+	fix := r.commit("Record D2 and stop on abort", "docs/parity/DIVERGENCES.md", "loop.go")
+	r.write("loop.go", "package x\n\n// pig divergence (D2): stops on abort.\n")
+	trailer := r.commit("loop: mark D2\n\nBug-Ledger: exempt Follow-up to unreleased work: comment-only marker", "loop.go")
+	r.write("loop.go", "package x\n\n// pig divergence (D2): stops on abort.\n// D2 again.\n")
+	listed := r.commit("loop: mark D2 again", "loop.go")
+	r.write("loop.go", "package x\n\n// pig divergence (D2): stops on abort.\n// D2 again.\n// and again, D2.\n")
+	plain := r.commit("loop: mark D2 a third time", "loop.go")
+	r.write("automation/ci/bugledger/exempt.txt", listed[:10]+" Follow-up to unreleased work: comment-only marker\n")
+
+	l, err := build(r.root, "0.4.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hashes []string
+	for _, e := range l.Entries {
+		if e.Divergence == "D2" {
+			for _, c := range e.Commits {
+				hashes = append(hashes, c.Hash)
+			}
+		}
+	}
+	slices.Sort(hashes)
+	want := []string{fix[:10], plain[:10]}
+	slices.Sort(want)
+	if !slices.Equal(hashes, want) {
+		t.Errorf("D2 commits = %v, want %v (not the exempt %s and %s)", hashes, want, trailer[:10], listed[:10])
+	}
+}
+
+// A test a fix commit edits in place is one of the fix's tests unless uncredited-tests.txt says that it does not guard the bug.
+func TestAnUncreditedTestIsNotOneOfTheFixCommitsTests(t *testing.T) {
+	r := newFixture(t)
+	r.write("loop.go", "package x\n")
+	r.write("edit_test.go", "package x\n\nfunc TestEdited(t *testing.T) {\n\tone()\n}\n\nfunc TestGuard(t *testing.T) {\n\tone()\n}\n")
+	r.commit("add tests", "loop.go", "edit_test.go")
+	r.write("loop.go", "package x\n\nvar fixed = 1\n")
+	r.write("edit_test.go", "package x\n\nfunc TestEdited(t *testing.T) {\n\tone()\n\ttwo()\n}\n\nfunc TestGuard(t *testing.T) {\n\tone()\n\ttwo()\n}\n")
+	fix := r.commit("Fix a loop crash", "loop.go", "edit_test.go")
+	tests := func() []string {
+		t.Helper()
+		l, err := build(r.root, "0.4.1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range l.Entries {
+			if slices.ContainsFunc(e.Commits, func(c Commit) bool { return c.Hash == fix[:10] }) {
+				return e.Tests
+			}
+		}
+		t.Fatalf("no entry lists the fix commit %s", fix[:10])
+		return nil
+	}
+	if got, want := tests(), []string{"edit_test.go::TestEdited", "edit_test.go::TestGuard"}; !slices.Equal(got, want) {
+		t.Fatalf("tests = %v, want %v", got, want)
+	}
+	r.write("automation/ci/bugledger/uncredited-tests.txt", "# not guards\n"+fix[:10]+" edit_test.go::TestEdited: edited for a new argument\n")
+	if got, want := tests(), []string{"edit_test.go::TestGuard"}; !slices.Equal(got, want) {
+		t.Errorf("tests = %v, want %v (the listed test does not guard the fix)", got, want)
+	}
+	r.write("automation/ci/bugledger/uncredited-tests.txt", fix[:10]+" edit_test.go::TestEdited\n")
+	if _, err := build(r.root, "0.4.1"); err == nil || !strings.Contains(err.Error(), "uncredited-tests.txt") {
+		t.Errorf("a line without a reason: err = %v, want the line refused", err)
 	}
 }

@@ -23,7 +23,7 @@ import (
 func Valid(data []byte) bool {
 	scan := newScanner()
 	defer freeScanner(scan)
-	return checkValid(data, scan) == nil
+	return validate(data, scan) == nil
 }
 
 // checkValid verifies that data is valid JSON-encoded data.
@@ -83,6 +83,9 @@ type scanner struct {
 	// total bytes consumed, updated by decoder.Decode (and deliberately
 	// not set to zero by scan.reset)
 	bytes int64
+
+	// Local change: the nesting limit of this scan; zero is maxNestingDepth (UnmarshalFrame sets frameNestingDepth). scan.reset leaves it.
+	maxDepth int
 }
 
 var scannerPool = sync.Pool{
@@ -146,6 +149,11 @@ const (
 // This is permitted by https://tools.ietf.org/html/rfc7159#section-9
 const maxNestingDepth = 10000
 
+// frameNestingDepth is the limit of UnmarshalFrame. Local change: the host validates a request's arguments alone, as a value, against maxNestingDepth, and wraps them in an
+// envelope (and a result or an event in its own members) that adds a few levels, so a frame the host can send nests a few levels past maxNestingDepth; the SDK's
+// reader, which validates the whole frame, must take it.
+const frameNestingDepth = maxNestingDepth + 64
+
 // reset prepares the scanner for use.
 // It must be called before calling s.step.
 func (s *scanner) reset() {
@@ -178,7 +186,11 @@ func (s *scanner) eof() int {
 // an error state is returned if maxNestingDepth was exceeded, otherwise successState is returned.
 func (s *scanner) pushParseState(c byte, newParseState int, successState int) int {
 	s.parseState = append(s.parseState, newParseState)
-	if len(s.parseState) <= maxNestingDepth {
+	limit := s.maxDepth
+	if limit == 0 {
+		limit = maxNestingDepth
+	}
+	if len(s.parseState) <= limit {
 		return successState
 	}
 	return s.error(c, "exceeded max depth")
@@ -595,17 +607,9 @@ func (s *scanner) error(c byte, context string) int {
 	return scanError
 }
 
-// quoteChar formats c as a quoted character literal.
+// quoteChar formats c as a quoted character literal. strconv.QuoteRune is the one primitive that quotes a character literal: it escapes
+// a single quote, leaves a double quote alone and escapes the rest as strconv.Quote does a string, which the standard library's version
+// spelled out by hand.
 func quoteChar(c byte) string {
-	// special cases - different from quoted strings
-	if c == '\'' {
-		return `'\''`
-	}
-	if c == '"' {
-		return `'"'`
-	}
-
-	// use quoted string with different quotation marks
-	s := strconv.Quote(string(c))
-	return "'" + s[1:len(s)-1] + "'"
+	return strconv.QuoteRune(rune(c))
 }

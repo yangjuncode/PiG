@@ -188,7 +188,19 @@ func (s *Session) planToolLoadout(names []string) toolLoadoutPlan {
 	}
 	var plan toolLoadoutPlan
 	seen := map[string]struct{}{}
+	// The active tools are a set: tools that stay active keep their current order and newly active ones are appended, so reordering the same names does not change the prompt (agent-session.ts _applyToolLoadout, #11495).
+	requested := make(map[string]struct{}, len(names))
 	for _, name := range names {
+		requested[name] = struct{}{}
+	}
+	ordered := make([]string, 0, len(names))
+	for _, name := range s.ActiveToolNames() {
+		if _, ok := requested[name]; ok {
+			ordered = append(ordered, name)
+		}
+	}
+	ordered = append(ordered, names...)
+	for _, name := range ordered {
 		if _, duplicate := seen[name]; duplicate {
 			continue
 		}
@@ -424,13 +436,13 @@ func (s *Session) appendExtensionEntry(customType string, data any) error {
 
 // recordNestedCalls records the calls a tool made through `ctx.executeTool()` and their usage on its result message.
 //
-// upstream: agent-session.ts:1062-1074 (_handleAgentEvent, `message_start` of a toolResult). Go difference forced by the agent loop (agent/agent_loop.go startEventMessage): message_start carries its own copy of the message, while message_end shares the message with the transcript and the persisted entry. The record is taken at message_start and applied to that copy for listeners, then applied to the shared message at message_end, before anything reads or persists it.
+// upstream: agent-session.ts:1062-1074 (_handleAgentEvent, `message_start` of a toolResult). Go difference forced by the agent loop (agent.AgentMessage.EventView): message_start carries its own copy of the message, while message_end shares the message with the transcript and the persisted entry. The record is taken at message_start and applied to that copy for listeners, then applied to the shared message at message_end, before anything reads or persists it.
 //
 // 嵌套调用记账的两次应用：start 时取走记录（TakeRecord）既存进
 // pending 又应用到 start 消息的独立拷贝上（监听器立刻能看到）；
 // end 时把同一份汇总再应用到共享给转录/持久化的那条消息上——
-// 两次 apply 是因为 start/end 持有的是不同的消息对象（agent 循环
-// 的 startEventMessage 副本语义）。agent_end 清空所有未结算记录。
+// 两次 apply 是因为 start/end 持有的是不同的消息对象（EventView
+// 副本语义）。agent_end 清空所有未结算记录。
 func (s *Session) recordNestedCalls(event agent.AgentEvent) {
 	nested := s.loadout.nested.Load()
 	if nested == nil {

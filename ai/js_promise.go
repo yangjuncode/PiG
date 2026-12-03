@@ -10,7 +10,6 @@ package ai
 
 import (
 	"errors"
-	"iter"
 )
 
 // This file models the ECMAScript Promise, async function and await constructs that Pi's provider, stream and agent code awaits. A provider or stream loop written on it spends the microtask reactions V8 spends at every await.
@@ -300,12 +299,12 @@ type jsCoroutine struct {
 
 func newJSCoroutine(executor *continuationExecutor, body func(*jsCoroutine), finish func()) *jsCoroutine {
 	co := &jsCoroutine{executor: executor, finish: finish}
-	// 用 iter.Pull 把"直线 Go 代码"变成可挂起协程：body 跑在
+	// 用 pull 把"直线 Go 代码"变成可挂起协程：body 跑在
 	// pull 的 goroutine 上，每次挂起 yield 出一个 step 给驱动方；
 	// 驱动方在合适的微任务时机跑 step 决定立即续跑还是等待反应。
 	// jsCoroutineStopped 是 dispose 时的受控 panic：让被遗弃的
 	// body 从挂起点正常退出（defer 照常跑）。
-	co.next, co.stop = iter.Pull(func(yield func(func() bool) bool) {
+	co.next, co.stop = pull(func(yield func(func() bool) bool) {
 		co.yield = yield
 		defer func() {
 			if r := recover(); r != nil {

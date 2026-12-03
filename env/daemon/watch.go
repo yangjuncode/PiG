@@ -82,16 +82,44 @@ func watchFailure(err error) *Failure {
 }
 
 // watchEvent is the event frame of one change. The watcher reports overflow only when it switches to polling, so an overflow is sent with the mode, as watch.rs switch_to_polling sends it (watch.rs:583), also when the switch happens while the watch opens.
-func watchEvent(change durableenv.WatchChange) Object {
+func watchEvent(change durableenv.FileChange) Object {
 	switch typed := change.(type) {
-	case durableenv.WatchChangePaths:
-		return Object{"kind": "change", "paths": typed.Paths}
-	case durableenv.WatchChangeOverflow:
+	case durableenv.FileChangePaths:
+		return changeEvent(typed.Paths)
+	case durableenv.FileChangeOverflow:
 		return Object{"kind": "change", "overflow": true, "mode": "polling"}
-	case durableenv.WatchChangeError:
+	case durableenv.FileChangeFailed:
 		return Object{"kind": "error", "code": string(typed.Error.Code), "message": typed.Error.Message}
 	}
 	return nil
+}
+
+// changeEvent is a `change` event listing paths, or an `overflow` one when the list would not fit in a frame: a frame that is too
+// large would end the connection's output (watch.rs change_event).
+func changeEvent(paths []string) Object {
+	event := Object{"kind": "change", "paths": paths}
+	if !changeFitsFrame(event, paths) {
+		return Object{"kind": "change", "overflow": true}
+	}
+	return event
+}
+
+// changeFitsFrame reports whether the event encodes within MaxPayload bytes. Encoded, a path takes at least its length and at most
+// six times it (a \u00XX escape per byte) plus its quotes and comma; only a list between the two bounds is encoded to measure it.
+func changeFitsFrame(event Object, paths []string) bool {
+	const envelope = len(`{"kind":"change","paths":[]}`)
+	size := envelope
+	for _, path := range paths {
+		size += len(path) + 3
+	}
+	if size > MaxPayload {
+		return false
+	}
+	if envelope+(size-envelope)*6 <= MaxPayload {
+		return true
+	}
+	encoded, err := encodeJSON(event)
+	return err == nil && len(encoded) <= MaxPayload
 }
 
 // runWatch watches until cancelled: a `ready` event once coverage is established, then `change` events, or an `error`
@@ -119,7 +147,7 @@ func (s *server) runWatch(id uint32, request Object, ctl *control) (Object, *Fai
 	ctl.attach(cancel)
 
 	send := func(event Object) { s.out.sendControl(&Frame{Kind: FrameEvent, ID: id, JSON: event}) }
-	onChange := func(change durableenv.WatchChange) {
+	onChange := func(change durableenv.FileChange) {
 		if event := watchEvent(change); event != nil {
 			send(event)
 		}
@@ -129,7 +157,8 @@ func (s *server) runWatch(id uint32, request Object, ctl *control) (Object, *Fai
 	if err != nil {
 		return nil, watchFailure(err)
 	}
-	defer func() { _ = opened.Close(context.Background()) }()
+	// ctx is cancelled by the time the deferred stop runs; the stop itself must still complete.
+	defer func() { _ = opened.Stop(context.WithoutCancel(ctx)) }()
 	send(Object{"kind": "ready", "mode": string(opened.Mode())})
 	<-ctx.Done()
 	return Object{}, nil

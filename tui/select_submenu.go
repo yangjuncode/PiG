@@ -30,7 +30,7 @@ type SelectSubmenuComponent struct {
 	// description is the text under the title; a frontend session shows it.
 	description string
 	// OnSelectionChange runs with the highlighted value after every up or down key that reaches a non-empty list, even when the
-	// highlight lands on the same item, as upstream's SelectList onSelectionChange does.
+	// highlight lands on the same item, and after a page key that moves the highlight, as upstream's SelectList onSelectionChange does.
 	OnSelectionChange func(value string)
 }
 
@@ -58,9 +58,10 @@ func NewSelectSubmenu(title, description string, items []SelectItem, currentValu
 	s.buildSelectList(title, items, currentValue)
 	s.Add(s.list)
 	s.Add(NewSpacer(1))
-	hint := "  Enter to select · Esc to go back"
+	keysHint := ActionKeyText(KBSelectConfirm) + " to select · " + ActionKeyText(KBSelectCancel) + " to go back"
+	hint := "  " + keysHint
 	if s.searchInput != nil {
-		hint = "  Type to filter · Enter to select · Esc to go back"
+		hint = "  Type to filter · " + keysHint
 	}
 	s.Add(NewPaddedText(th.Fg("dim", hint), 0, 0, nil))
 	return s
@@ -101,16 +102,24 @@ func (s *SelectSubmenuComponent) HandleInput(data string) {
 	// A parent Container reuses this component's lines until it is invalidated.
 	defer s.Invalidate()
 	kb := GetTUIKeybindings()
-	if s.searchInput == nil || kb.Matches(data, KBSelectUp) || kb.Matches(data, KBSelectDown) || kb.Matches(data, KBSelectConfirm) || kb.Matches(data, KBSelectCancel) {
+	isPage := kb.Matches(data, KBSelectPageUp) || kb.Matches(data, KBSelectPageDown)
+	if s.searchInput == nil || kb.Matches(data, KBSelectUp) || kb.Matches(data, KBSelectDown) || isPage || kb.Matches(data, KBSelectConfirm) || kb.Matches(data, KBSelectCancel) {
+		before := s.list.cursor
 		s.list.HandleInput(data)
-		if s.OnSelectionChange != nil && (kb.Matches(data, KBSelectUp) || kb.Matches(data, KBSelectDown)) {
+		moved := kb.Matches(data, KBSelectUp) || kb.Matches(data, KBSelectDown) || (isPage && s.list.cursor != before)
+		if s.OnSelectionChange != nil && moved {
 			if value := s.CurrentValue(); value != "" {
 				s.OnSelectionChange(value)
 			}
 		}
 		return
 	}
+	// Ports settings-submenu.ts SelectSubmenu.handleInput (Pi 5bcf370a5, #12334): the filter runs only when the query changed, so a cursor key keeps the selection.
+	previousQuery := s.searchInput.Text()
 	s.searchInput.HandleInput(data)
+	if s.searchInput.Text() == previousQuery {
+		return
+	}
 	items := FuzzyFilter(s.allOptions, s.searchInput.Text(), func(item SelectItem) string { return item.Label + " " + item.Description })
 	s.buildSelectList(s.listTitle, items, "")
 }

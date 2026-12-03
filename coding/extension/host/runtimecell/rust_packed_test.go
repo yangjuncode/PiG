@@ -17,6 +17,7 @@ import (
 
 	"github.com/MichaelKinsy/PiG/coding/extension/host/runtimecell"
 	"github.com/MichaelKinsy/PiG/coding/extension/host/subprocess"
+	"github.com/MichaelKinsy/PiG/internal/testbudget"
 	"github.com/MichaelKinsy/PiG/internal/testenv"
 )
 
@@ -27,8 +28,7 @@ func TestBuildRustPackedCellBuildsCachedRunner(t *testing.T) {
 	rootA := writeRustFactoryCrate(t, "packed_a", "a-ext", "a")
 	rootB := writeRustFactoryCrate(t, "packed_b", "b-ext", "b")
 	cache := t.TempDir()
-	ctx, cancel := context.WithTimeout(context.Background(), 600*time.Second)
-	defer cancel()
+	ctx := testbudget.DeadlineContext(t)
 
 	cell, err := runtimecell.BuildRustPackedCell(ctx, cache, "cell:rust-test", []runtimecell.RustExtension{
 		{Name: "b-ext", Root: rootB, Package: "packed_b", Factory: "new_extension", Hash: "hb"},
@@ -132,7 +132,7 @@ func unixListenerRust(t *testing.T) (net.Listener, func()) {
 	// A private directory per listener: time-derived names can repeat on
 	// hosts with a coarse clock (Windows), and two listeners then collide.
 	// ShortTempDir keeps the socket path within sun_path at any TEMP length.
-	dir := testenv.ShortTempDir(t, "pig-rust-packed-")
+	dir := testenv.ShortTempDir(t, "pig-rspack-")
 	path := filepath.Join(dir, "cell.sock")
 	ln, err := net.Listen("unix", path)
 	if err != nil {

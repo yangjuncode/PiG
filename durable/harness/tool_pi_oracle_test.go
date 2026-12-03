@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"math/rand"
 	"os/exec"
-	"path/filepath"
 	"reflect"
 	"testing"
 
@@ -18,7 +17,7 @@ import (
 	"github.com/MichaelKinsy/PiG/durable"
 	"github.com/MichaelKinsy/PiG/durable/session"
 	"github.com/MichaelKinsy/PiG/durable/storage"
-	"github.com/MichaelKinsy/PiG/internal/testenv"
+	"github.com/MichaelKinsy/PiG/internal/pioracle"
 )
 
 type toolDiagDesc struct {
@@ -150,9 +149,8 @@ func TestToolResultHelpersMatchPi(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	root := testenv.ModuleRoot(t)
-	cmd := exec.CommandContext(t.Context(), "node", "--disable-warning=ExperimentalWarning", "testdata/tool_oracle.mjs", filepath.Join(root, ".upstream", "current", "packages"))
-	cmd.Env = append(cmd.Environ(), "PI_INTEROP_DIR="+filepath.Join(root, "durable", "interop")+"/")
+	cmd := exec.CommandContext(t.Context(), "node", "--disable-warning=ExperimentalWarning", "testdata/tool_oracle.mjs", pioracle.Packages(t))
+	cmd.Env = append(cmd.Environ(), "PI_INTEROP_DIR="+pioracle.Project(t))
 	cmd.Stdin = bytes.NewReader(payload)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
@@ -234,7 +232,12 @@ func TestToolResultHelpersMatchPi(t *testing.T) {
 					slot.Details = &value
 				}
 			}
-			got = resultJSON(fromSlot(slot, op.Code, op.Message))
+			fromResult, truncation := fromSlot(slot, op.Code, op.Message)
+			shape := map[string]any{"result": resultJSON(fromResult)}
+			if truncation != nil {
+				shape["truncation"] = canonical(*truncation)
+			}
+			got = shape
 		default:
 			result := durable.ToolExecutionResult{Output: decodeContent(op.Result.Output), IsError: op.Result.IsError, Diagnostics: diagnostics(op.Result.Diagnostics)}
 			if op.Result.Details != nil {

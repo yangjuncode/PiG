@@ -1,6 +1,6 @@
-import { constants, copyFileSync, existsSync, mkdirSync } from "node:fs";
-import { basename, join, parse, resolve } from "node:path";
-import { resolvePath } from "../utils/paths.js";
+import { constants, copyFileSync, existsSync, mkdirSync, rmSync } from "node:fs";
+import { basename, join, parse } from "node:path";
+import { pathsEqual, resolvePath } from "../utils/paths.js";
 import { emitSessionShutdownEvent } from "./extensions/runner.js";
 import { assertSessionCwdExists } from "./session-cwd.js";
 import { SessionManager } from "./session-manager.js";
@@ -39,6 +39,8 @@ export class AgentSessionRuntime {
     createRuntime;
     _diagnostics;
     _modelFallbackMessage;
+    /** `type\0message` of every diagnostic takeUnreportedDiagnostics() returned so far. */
+    reportedDiagnosticKeys = new Set();
     constructor(_session, _services, createRuntime, _diagnostics = [], _modelFallbackMessage) {
         this._session = _session;
         this._services = _services;
@@ -60,6 +62,23 @@ export class AgentSessionRuntime {
     }
     get modelFallbackMessage() {
         return this._modelFallbackMessage;
+    }
+    /**
+     * Return the current runtime's diagnostics that were not reported yet, and mark them reported.
+     *
+     * The host calls this at startup and after each session replacement (/new, /resume, /fork,
+     * import), whose runtime collects its diagnostics again. A diagnostic with the same type and
+     * message as one returned before is left out, so an unchanged settings warning is not repeated
+     * on every replacement.
+     */
+    takeUnreportedDiagnostics() {
+        return this._diagnostics.filter((diagnostic) => {
+            const key = `${diagnostic.type}\0${diagnostic.message}`;
+            if (this.reportedDiagnosticKeys.has(key))
+                return false;
+            this.reportedDiagnosticKeys.add(key);
+            return true;
+        });
     }
     setRebindSession(rebindSession) {
         this.rebindSession = rebindSession;
@@ -265,7 +284,7 @@ export class AgentSessionRuntime {
             mkdirSync(sessionDir, { recursive: true });
         }
         let destinationPath = join(sessionDir, basename(resolvedPath));
-        const sourceAlreadyStored = resolve(destinationPath) === resolvedPath;
+        const sourceAlreadyStored = pathsEqual(destinationPath, resolvedPath);
         if (!sourceAlreadyStored) {
             const { name, ext } = parse(destinationPath);
             let suffix = 1;
@@ -282,7 +301,15 @@ export class AgentSessionRuntime {
             copyFileSync(resolvedPath, destinationPath, constants.COPYFILE_EXCL);
         }
         const sessionManager = SessionManager.open(destinationPath, sessionDir, cwdOverride);
-        assertSessionCwdExists(sessionManager, this.cwd);
+        try {
+            assertSessionCwdExists(sessionManager, this.cwd);
+        }
+        catch (error) {
+            // The import did not happen; drop the copy so a retry with a cwd override or a fork leaves no stray file.
+            if (!sourceAlreadyStored)
+                rmSync(destinationPath, { force: true });
+            throw error;
+        }
         await this.teardownCurrent("resume", sessionManager.getSessionFile());
         this.apply(await this.createRuntime({
             cwd: sessionManager.getCwd(),
@@ -293,13 +320,20 @@ export class AgentSessionRuntime {
         await this.finishSessionReplacement();
         return { cancelled: false };
     }
+    /**
+     * Dispose the session for process exit. Also waits for credential writes in progress: an OAuth
+     * refresh may already have spent the old single-use refresh token, so exiting before the new one
+     * is saved would lose the login (#11692).
+     */
     async dispose() {
+        await this.session.abort();
         await emitSessionShutdownEvent(this.session.extensionRunner, {
             type: "session_shutdown",
             reason: "quit",
         });
         this.beforeSessionInvalidate?.();
         this.session.dispose();
+        await this.services.modelRuntime.settleCredentialWrites();
     }
 }
 /**

@@ -1,7 +1,8 @@
-import { Container, fuzzyFilter, Input, SelectList, Spacer, Text, truncateToWidth, visibleWidth, } from "../../../../pi-tui.mjs";
+import { Container, fuzzyFilter, getSelectPageIndex, Input, SelectList, Spacer, Text, truncateToWidth, visibleWidth, } from "../../../../pi-tui.mjs";
 import { DynamicBorder } from "../../modes/interactive/components/dynamic-border.js";
 import { keyHint } from "../../modes/interactive/components/keybinding-hints.js";
 const DOWNLOAD_VALUE = "\0download";
+const SEARCH_MAX_VISIBLE = 10;
 function contextLabel(model) {
     const context = model.meta?.n_ctx ?? model.meta?.n_ctx_train;
     if (context)
@@ -58,6 +59,7 @@ function compactCount(value) {
     return String(value);
 }
 class HuggingFaceSearch extends Container {
+    capturesViewportInput = true;
     tui;
     theme;
     keybindings;
@@ -69,6 +71,8 @@ class HuggingFaceSearch extends Container {
     results = [];
     filteredResults = [];
     selectedIndex = 0;
+    // Whether the user moved the selection since the query last changed.
+    selectionTouched = false;
     query = "";
     status = "Type at least 2 characters";
     debounce;
@@ -98,9 +102,8 @@ class HuggingFaceSearch extends Container {
     }
     updateResults() {
         this.resultsContainer.clear();
-        const maxVisible = 10;
-        const start = Math.max(0, Math.min(this.selectedIndex - Math.floor(maxVisible / 2), this.filteredResults.length - maxVisible));
-        const end = Math.min(start + maxVisible, this.filteredResults.length);
+        const start = Math.max(0, Math.min(this.selectedIndex - Math.floor(SEARCH_MAX_VISIBLE / 2), this.filteredResults.length - SEARCH_MAX_VISIBLE));
+        const end = Math.min(start + SEARCH_MAX_VISIBLE, this.filteredResults.length);
         for (let index = start; index < end; index++) {
             const model = this.filteredResults[index];
             if (!model)
@@ -122,7 +125,7 @@ class HuggingFaceSearch extends Container {
         }
         this.tui.requestRender();
     }
-    filterResults() {
+    filterResults(preferredId) {
         if (this.query) {
             const matches = new Set(fuzzyFilter(this.results, this.query, (model) => model.id).map((model) => model.id));
             this.filteredResults = this.results.filter((model) => matches.has(model.id));
@@ -130,7 +133,11 @@ class HuggingFaceSearch extends Container {
         else {
             this.filteredResults = this.results;
         }
-        this.selectedIndex = Math.min(this.selectedIndex, Math.max(0, this.filteredResults.length - 1));
+        const preferredIndex = preferredId ? this.filteredResults.findIndex((model) => model.id === preferredId) : -1;
+        if (preferredIndex >= 0)
+            this.selectedIndex = preferredIndex;
+        else
+            this.selectedIndex = Math.min(this.selectedIndex, Math.max(0, this.filteredResults.length - 1));
         this.updateResults();
     }
     scheduleSearch() {
@@ -162,10 +169,12 @@ class HuggingFaceSearch extends Container {
             this.cache.set(query.toLowerCase(), results);
             if (this.closed || request.signal.aborted || this.query !== query)
                 return;
+            // Keep the row the user browsed to while the search was in flight; otherwise show the best match.
+            const selectedId = this.selectionTouched ? this.filteredResults[this.selectedIndex]?.id : undefined;
             this.results = results;
             this.selectedIndex = 0;
             this.status = results.length === 0 ? "No GGUF models found" : "";
-            this.filterResults();
+            this.filterResults(selectedId);
         }
         catch (error) {
             if (this.closed || request.signal.aborted || this.query !== query)
@@ -192,6 +201,7 @@ class HuggingFaceSearch extends Container {
         if (this.keybindings.matches(data, "tui.select.up")) {
             if (this.filteredResults.length > 0) {
                 this.selectedIndex = this.selectedIndex === 0 ? this.filteredResults.length - 1 : this.selectedIndex - 1;
+                this.selectionTouched = true;
                 this.updateResults();
             }
             return;
@@ -199,12 +209,23 @@ class HuggingFaceSearch extends Container {
         if (this.keybindings.matches(data, "tui.select.down")) {
             if (this.filteredResults.length > 0) {
                 this.selectedIndex = this.selectedIndex === this.filteredResults.length - 1 ? 0 : this.selectedIndex + 1;
+                this.selectionTouched = true;
+                this.updateResults();
+            }
+            return;
+        }
+        const pageIndex = getSelectPageIndex(this.keybindings, data, this.selectedIndex, this.filteredResults.length, SEARCH_MAX_VISIBLE);
+        if (pageIndex !== undefined) {
+            if (this.filteredResults.length > 0) {
+                this.selectedIndex = pageIndex;
+                this.selectionTouched = true;
                 this.updateResults();
             }
             return;
         }
         if (this.keybindings.matches(data, "tui.select.confirm")) {
-            const exact = /^[^/\s]+\/[^:\s]+(?::[^\s:]+)?$/u.test(this.query) ? this.query : undefined;
+            // A typed owner/repository wins only until the user moves the selection to a result.
+            const exact = !this.selectionTouched && /^[^/\s]+\/[^:\s]+(?::[^\s:]+)?$/u.test(this.query) ? this.query : undefined;
             const selected = exact ?? this.filteredResults[this.selectedIndex]?.id;
             if (selected)
                 this.close(selected);
@@ -219,6 +240,7 @@ class HuggingFaceSearch extends Container {
         if (query === this.query)
             return;
         this.query = query;
+        this.selectionTouched = false;
         this.scheduleSearch();
     }
 }
@@ -247,6 +269,9 @@ class LlamaView {
         this._focused = value;
         if (this.inputTarget)
             this.inputTarget.focused = value;
+    }
+    get capturesViewportInput() {
+        return this.inputHandler?.capturesViewportInput === true;
     }
     setContent(content, inputHandler, inputTarget) {
         if (this.inputTarget)

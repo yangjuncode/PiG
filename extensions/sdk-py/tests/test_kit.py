@@ -103,6 +103,34 @@ def test_every_kind_encodes_its_upstream_fields() -> None:
     assert encoded.images == []
 
 
+def test_structural_kinds_carry_an_id() -> None:
+    """Every node kind can carry an id: an a11y, focus or drawing record of a mounted view names a node by it."""
+    tree = kit.Container(
+        [
+            kit.Box(children=[kit.Text("t", id="id-text")], id="id-box"),
+            kit.TruncatedText("t", id="id-truncated-text"),
+            kit.Markdown("m", id="id-markdown"),
+            kit.Spacer(id="id-spacer"),
+            kit.DynamicBorder(id="id-dynamic-border"),
+            kit.Image(b"png", "image/png", id="id-image"),
+            kit.Loader(id="id-loader"),
+            kit.HStack(id="id-hstack"),
+            kit.VStack(id="id-vstack"),
+            kit.Lines(["row"], id="id-lines"),
+            kit.UserMessage("u", id="id-user-message"),
+            kit.Diff("d", id="id-diff"),
+        ],
+        id="id-container",
+    )
+
+    def ids(node: dict[str, Any]) -> list[tuple[str, Any]]:
+        return [(node["kind"], node.get("id"))] + [pair for child in node.get("children", []) for pair in ids(child)]
+
+    got = ids(kit.View(tree)._encode(False).body["root"])
+    assert len(got) == 14
+    assert [node_id for _, node_id in got] == [f"id-{kind}" for kind, _ in got]
+
+
 def test_defaults_match_upstream_constructors() -> None:
     body = kit.View(kit.Container([kit.Box(), kit.Spacer(), kit.DynamicBorder(), kit.Loader(), kit.Text()]))._encode(False).body
     assert body["root"]["children"] == [
@@ -145,6 +173,45 @@ def test_scroll_view_encodes_its_child_and_options() -> None:
         "scrollbarThumbColor": "accent",
         "scrollbarHideDelayMs": 0,
         "scrollTop": 4,
+    }
+
+
+def test_grid_holds_exactly_the_members_set() -> None:
+    """The grid node (D614): ``columns`` is always sent, and an optional member left unset is absent, not null, zero or empty."""
+    grid = kit.Grid(
+        "month",
+        7,
+        [
+            kit.GridCell(label="30", dim=True),
+            kit.GridCell(value="d1", label="1", chips=[kit.GridChip("standup", "#3366cc"), kit.GridChip("lunch")], more=2),
+            kit.GridCell(value="d2", label="2", mark="current", color="accent"),
+            kit.GridCell(value="d3"),
+            kit.GridCell(),
+        ],
+        head=["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"],
+        chip_rows=2,
+        selected="d2",
+    )
+    assert kit._Encoder(False).node(kit.Container([grid, kit.Grid("bare", 1, [])]), 0) == {
+        "kind": "container",
+        "children": [
+            {
+                "kind": "grid",
+                "id": "month",
+                "columns": 7,
+                "chipRows": 2,
+                "head": ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"],
+                "cells": [
+                    {"label": "30", "dim": True},
+                    {"value": "d1", "label": "1", "chips": [{"text": "standup", "color": "#3366cc"}, {"text": "lunch"}], "more": 2},
+                    {"value": "d2", "label": "2", "mark": "current", "color": "accent"},
+                    {"value": "d3"},
+                    {},
+                ],
+                "selected": "d2",
+            },
+            {"kind": "grid", "id": "bare", "columns": 1},
+        ],
     }
 
 
@@ -211,11 +278,11 @@ def test_conversation_kinds_encode_as_the_go_sdk() -> None:
 
 
 def test_image_ref_is_the_sha256_of_its_bytes() -> None:
-    image = kit.Image(b"png-bytes", "image/png", max_width_cells=20, max_height_cells=10, filename="cover.png", fallback_color="dim")
+    image = kit.Image(b"png-bytes", "image/png", max_width_cells=20, max_height_cells=10, image_id=4242, filename="cover.png", fallback_color="dim")
     assert image.ref == _sha(b"png-bytes")
     encoded = kit.View(image)._encode(False)
     assert encoded.body["root"] == {"kind": "image", "ref": _sha(b"png-bytes"), "mimeType": "image/png", "maxWidthCells": 20,
-                                    "maxHeightCells": 10, "filename": "cover.png", "fallbackColor": "dim"}
+                                    "maxHeightCells": 10, "imageId": 4242, "filename": "cover.png", "fallbackColor": "dim"}
     assert encoded.refs() == [_sha(b"png-bytes")]
 
 
@@ -611,3 +678,41 @@ def test_a_view_renderer_that_cannot_be_encoded_answers_an_error() -> None:
 def test_kit_is_reachable_from_the_package() -> None:
     assert pig_sdk.kit is kit
     assert pig_sdk.ViewComponent is kit.ViewComponent
+
+
+class _Viewport:
+    """A line component that captures viewport input until it receives ``t``."""
+
+    def __init__(self) -> None:
+        self.captures_viewport_input = True
+
+    def render(self, width: int) -> list[str]:
+        return ["viewport probe"]
+
+    def handle_input(self, data: str) -> pig_sdk.RemoteComponentResult:
+        if data == "t":
+            self.captures_viewport_input = False
+        return pig_sdk.RemoteComponentResult(done=data == "q", value="viewport=done" if data == "q" else None)
+
+
+def test_custom_frame_carries_captures_viewport_input_and_a_change_alone_sends_a_frame() -> None:
+    host = _Host("viewport", _custom_ext("viewport-ext", _Viewport), {"hasUI": True})
+    try:
+        host.request("pick", "tool_call", "pick", {})
+        call = host.next()
+        key = call["call"]["args"]["key"]
+        first = host.next()["notify"]
+        assert first["method"] == "ui.custom.render"
+        assert first["args"]["lines"] == ["viewport probe"] and first["args"]["capturesViewportInput"] is True
+        host.notify("ui.custom.input", {"key": key, "data": "x"})  # same lines, same flag: no frame
+        host.notify("ui.custom.input", {"key": key, "data": "t"})
+        second = host.next()["notify"]
+        assert second["method"] == "ui.custom.render" and second["args"]["seq"] == 2
+        assert "capturesViewportInput" not in second["args"], "the flag is omitted when false"
+        host.notify("ui.custom.input", {"key": key, "data": "q"})
+        close = host.next()["notify"]
+        assert close["method"] == "ui.custom.close" and close["args"]["result"] == "viewport=done"
+        host.answer(call, {"ok": True, "result": "viewport=done"})
+        assert host.next()["type"] == "response"
+    finally:
+        host.close()

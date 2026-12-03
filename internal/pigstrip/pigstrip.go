@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"sync/atomic"
 )
 
 // Strip lists, named as in a Piglet's strip key, in manifest order.
@@ -53,12 +54,13 @@ const (
 	// NodeExtensions is the embedded Node runtime that runs TypeScript and
 	// JavaScript extensions.
 	NodeExtensions = "node-extensions"
-	// ExtensionSDKGo, ExtensionSDKRust and ExtensionSDKPython are the
-	// embedded SDK sources PiG stages to build Go and Rust source extensions
-	// and to run Python extensions.
+	// ExtensionSDKGo, ExtensionSDKRust, ExtensionSDKPython and ExtensionSDKLisp
+	// are the embedded SDK sources PiG stages to build Go and Rust source
+	// extensions, to run Python extensions and to build Lisp images.
 	ExtensionSDKGo     = "extension-sdk-go"
 	ExtensionSDKRust   = "extension-sdk-rust"
 	ExtensionSDKPython = "extension-sdk-python"
+	ExtensionSDKLisp   = "extension-sdk-lisp"
 	// SyntaxHighlight is highlight.js grammar highlighting in code blocks and
 	// tool output.
 	SyntaxHighlight = "syntax-highlight"
@@ -93,7 +95,7 @@ func Features() []string {
 // a pig_strip_<id> tag.
 func BinaryFeatures() []string {
 	return []string{
-		NodeExtensions, ExtensionSDKGo, ExtensionSDKRust, ExtensionSDKPython,
+		NodeExtensions, ExtensionSDKGo, ExtensionSDKRust, ExtensionSDKPython, ExtensionSDKLisp,
 		SyntaxHighlight, WordDictionaries, ExportHTML, SelfUpdate, Changelog,
 		Docs, Mermaid, PigletBuilder,
 	}
@@ -118,6 +120,9 @@ var (
 	mu       sync.RWMutex
 	stripped []entry
 	piglet   string
+	// generation counts the changes of stripped, so a reader that caches something derived from the strip state asks one atomic
+	// load (Generation) instead of copying the list (IDs) on every read.
+	generation atomic.Uint64
 )
 
 // SetPiglet names the Piglet whose strip list this process runs, so a request
@@ -147,11 +152,13 @@ func Strip(list, id string) (undo func()) {
 		return func() {}
 	}
 	stripped = append(stripped, e)
+	generation.Add(1)
 	return func() {
 		mu.Lock()
 		defer mu.Unlock()
 		if i := slices.Index(stripped, e); i >= 0 {
 			stripped = slices.Delete(stripped, i, i+1)
+			generation.Add(1)
 		}
 	}
 }
@@ -163,6 +170,11 @@ func Has(list, id string) bool {
 	defer mu.RUnlock()
 	return slices.Contains(stripped, entry{list, id})
 }
+
+// Generation is a number that grows each time the strip state changes: a Strip that records a new entry, and the undo of one that removes it. A Strip
+// that records nothing new does not change it. A reader that derives something from the strip state keeps the number it read it at and rebuilds when
+// Generation is larger. Read it before the state (IDs, Has), so what is kept is never newer than the number it is kept under.
+func Generation() uint64 { return generation.Load() }
 
 // Active reports whether this process strips anything. It is false in Stock
 // PiG.

@@ -1,12 +1,11 @@
 /**
  * TUI component for managing package resources (enable/disable)
  */
-import { homedir } from "node:os";
 import { basename, dirname, join, relative } from "node:path";
 import { Container, getKeybindings, Input, matchesKey, Spacer, truncateToWidth, visibleWidth, } from "../../../../../pi-tui.mjs";
 import { CONFIG_DIR_NAME } from "../../../config.js";
-import { BUILTIN_PATH_PREFIX } from "../../../core/source-info.js";
-import { canonicalizePath, isLocalPath, resolvePath } from "../../../utils/paths.js";
+import { BUILTIN_PATH_PREFIX, getResourcePathKey } from "../../../core/source-info.js";
+import { isLocalPath, resolvePath, shortenHomePath } from "../../../utils/paths.js";
 import { theme } from "../theme/theme.js";
 import { DynamicBorder } from "./dynamic-border.js";
 import { keyHint, rawKeyHint } from "./keybinding-hints.js";
@@ -18,19 +17,7 @@ const RESOURCE_TYPE_LABELS = {
     themes: "Themes",
 };
 function formatBaseDir(baseDir) {
-    const homeDir = homedir();
-    let displayPath;
-    if (baseDir === homeDir) {
-        displayPath = "~";
-    }
-    else if (baseDir.startsWith(homeDir)) {
-        // Replace home prefix with ~, normalize separators for display
-        const rest = baseDir.slice(homeDir.length);
-        displayPath = `~${rest.replace(/\\/g, "/")}`;
-    }
-    else {
-        displayPath = baseDir.replace(/\\/g, "/");
-    }
+    const displayPath = shortenHomePath(baseDir).replace(/\\/g, "/");
     return displayPath.endsWith("/") ? displayPath : `${displayPath}/`;
 }
 function getGroupLabel(metadata, agentDir) {
@@ -145,7 +132,7 @@ class ConfigSelectorHeader {
         const sep = theme.fg("muted", " · ");
         const switchHint = this.projectModeAvailable ? keyHint("tui.input.tab", "switch mode") + sep : "";
         const actionHint = this.writeScope === "project" ? rawKeyHint("space", "cycle inherit/+/-") : rawKeyHint("space", "toggle");
-        const hint = switchHint + actionHint + sep + rawKeyHint("esc", "close");
+        const hint = switchHint + actionHint + sep + keyHint("tui.select.cancel", "close");
         const spacing = Math.max(1, width - visibleWidth(title) - visibleWidth(hint));
         const scopeHint = this.writeScope === "project"
             ? theme.fg("muted", `${CONFIG_DIR_NAME}/settings.json · inherited global resources are dimmed`)
@@ -403,9 +390,12 @@ class ResourceList {
             }
             return;
         }
-        // Pass to search input
+        // Pass to search input. Cursor keys leave the query as it is and must not move the selection.
+        const previousQuery = this.searchInput.getValue();
         this.searchInput.handleInput(data);
-        this.filterItems(this.searchInput.getValue());
+        const query = this.searchInput.getValue();
+        if (query !== previousQuery)
+            this.filterItems(query);
     }
     toggleResource(item) {
         if (this.writeScope === "project") {
@@ -697,7 +687,7 @@ class ResourceList {
         return entry.startsWith("!") || entry.startsWith("+") || entry.startsWith("-") ? entry.slice(1) : entry;
     }
     getResourceItemKey(item) {
-        return `${item.resourceType}:${canonicalizePath(item.path)}`;
+        return `${item.resourceType}:${getResourcePathKey(item.path)}`;
     }
     getItemScope(item) {
         return item.metadata.scope === "project" ? "project" : "user";

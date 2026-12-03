@@ -2,25 +2,16 @@
 package mcpext
 
 import (
-	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"strings"
-	"unicode/utf16"
 
 	"github.com/MichaelKinsy/PiG/agent"
 	"github.com/MichaelKinsy/PiG/ai"
 	"github.com/MichaelKinsy/PiG/coding/extension"
-	"github.com/MichaelKinsy/PiG/internal/codingagent/tools"
 	"github.com/MichaelKinsy/PiG/internal/jsloop"
 	"github.com/MichaelKinsy/PiG/internal/jsnumber"
-	"github.com/MichaelKinsy/PiG/internal/jsstring"
-	"github.com/MichaelKinsy/PiG/internal/lazyregexp"
-	"github.com/MichaelKinsy/PiG/internal/nodebase64"
-	"github.com/MichaelKinsy/PiG/internal/nodeurl"
 	"github.com/MichaelKinsy/PiG/internal/orderedjson"
 	"github.com/MichaelKinsy/PiG/internal/outputfiles"
 	"github.com/MichaelKinsy/PiG/mcp"
@@ -51,12 +42,6 @@ func ToToolExposure(exposure extension.McpExposure) extension.ToolExposure {
 }
 
 const (
-	// maxToolNameLength: provider tool names are limited to 64 characters of `[A-Za-z0-9_-]`.
-	// upstream: packages/coding-agent/src/extensions/mcp/tools.ts:MAX_TOOL_NAME_LENGTH
-	maxToolNameLength = 64
-	// McpOutputMaxBytes: model-facing text of an MCP result beyond this is cut in the middle.
-	// upstream: packages/coding-agent/src/extensions/mcp/tools.ts:MCP_OUTPUT_MAX_BYTES
-	McpOutputMaxBytes = 20 * 1024
 	// ReadMcpResourceTool is the tool that reads the resources named by resource links.
 	ReadMcpResourceTool = extension.ReadMcpResourceTool
 )
@@ -70,12 +55,7 @@ type McpToolDetails struct {
 	FullOutputPath string `json:"fullOutputPath,omitempty"`
 }
 
-// McpOutputSaver saves the full text of a truncated result, or a binary
-// resource, and returns the file path. extension includes the dot, for example
-// `.txt`.
-type McpOutputSaver func(data []byte, extension string) (string, error)
-
-// SaveToTempFile is the default [McpOutputSaver]. Results can carry private
+// SaveToTempFile is the [mcp.McpOutputSaver] that saves to a temp file. Results can carry private
 // data, so only the user may read the file.
 func SaveToTempFile(data []byte, extension string) (string, error) {
 	return outputfiles.WriteFile("pi-mcp", extension, data)
@@ -86,37 +66,6 @@ type McpToolCaller interface {
 	CallTool(ctx context.Context, name string, args any, options mcp.RequestOptions) (*mcp.CallToolResult, error)
 }
 
-var toolNameUnsafe = lazyregexp.New(`[^A-Za-z0-9_]`)
-
-// sanitizeToolName replaces every character outside `[A-Za-z0-9_]` with an
-// underscore per UTF-16 code unit, as the JavaScript regular expression does.
-func sanitizeToolName(name string) string {
-	var b strings.Builder
-	for _, r := range name {
-		if r < 0x80 && !toolNameUnsafe.MatchString(string(r)) {
-			b.WriteRune(r)
-			continue
-		}
-		b.WriteString(strings.Repeat("_", utf16.RuneLen(r)))
-	}
-	return b.String()
-}
-
-// CreateMcpToolName is `mcp__<server>__<tool>`, sanitized and shortened with a
-// hash suffix when too long. Like Codex, everything but `[A-Za-z0-9_]` becomes
-// `_`, so the name is also the identifier codemode scripts call it by. isTaken
-// reports names used by a different MCP tool: sanitizing can map two tools to
-// one name (`a-b` and `a_b`), which then get the hash suffix.
-func CreateMcpToolName(server, tool string, isTaken func(string) bool) string {
-	name := sanitizeToolName("mcp__" + server + "__" + tool)
-	if len(name) <= maxToolNameLength && (isTaken == nil || !isTaken(name)) {
-		return name
-	}
-	digest := sha256.Sum256([]byte(server + "\x00" + tool))
-	hash := hex.EncodeToString(digest[:])[:8]
-	return name[:min(len(name), maxToolNameLength-len(hash)-1)] + "_" + hash
-}
-
 func textOf(content []ai.ToolResultMessageContent) string {
 	var texts []string
 	for _, block := range content {
@@ -125,112 +74,6 @@ func textOf(content []ai.ToolResultMessageContent) string {
 		}
 	}
 	return strings.Join(texts, "\n")
-}
-
-// contentBlockSchema is MCP content blocks as one compact type with the fields of
-// text and image blocks, which scripts read most (`image(block)` takes an image
-// block as is). Rendered into every MCP tool's declaration.
-// upstream: tools.ts CONTENT_BLOCK_SCHEMA
-const contentBlockSchema = `{"type":"object","properties":{"type":{"enum":["text","image","audio","resource_link","resource"]},"text":{"type":"string"},"data":{"type":"string"},"mimeType":{"type":"string"}},"required":["type"],"additionalProperties":true}`
-
-// isSchemaDataKeyword reports the keywords whose values are data, so a `$ref` key
-// in them is not a reference. isSchemaMapKeyword reports the keywords whose
-// values map names to schemas, so their keys are names, not keywords. A switch,
-// unlike a map, costs package initialization nothing.
-func isSchemaDataKeyword(key string) bool {
-	switch key {
-	case "const", "enum", "default", "examples":
-		return true
-	}
-	return false
-}
-
-func isSchemaMapKeyword(key string) bool {
-	switch key {
-	case "properties", "patternProperties", "dependentSchemas", "dependencies", "$defs", "definitions":
-		return true
-	}
-	return false
-}
-
-// relocateSchema is schema as a subschema at the JSON pointer pointer
-// (`#/properties/structuredContent`) of another schema: its local references
-// (`#`, `#/$defs/Item`) are rewritten to point below pointer, so they resolve to
-// the same subschemas as before. Key order is kept.
-// upstream: tools.ts relocateSchema
-func relocateSchema(schema json.RawMessage, pointer string) json.RawMessage {
-	trimmed := bytes.TrimSpace(schema)
-	if len(trimmed) == 0 {
-		return schema
-	}
-	switch trimmed[0] {
-	case '[':
-		var items []json.RawMessage
-		if json.Unmarshal(trimmed, &items) != nil {
-			return schema
-		}
-		for i, item := range items {
-			items[i] = relocateSchema(item, pointer)
-		}
-		//portlint:allow nilslicenull tools.ts:136 schema.map(...) of an array: items was decoded from text starting with '[', and Unmarshal makes [] an empty non-nil slice, so it encodes as [] like Pi
-		raw, err := json.Marshal(items)
-		if err != nil {
-			return schema
-		}
-		return raw
-	case '{':
-		object, err := orderedjson.Parse(trimmed)
-		if err != nil {
-			return schema
-		}
-		for _, key := range object.Keys() {
-			value, _ := object.Get(key)
-			var ref string
-			switch {
-			case key == "$ref" && json.Unmarshal(value, &ref) == nil && (ref == "#" || strings.HasPrefix(ref, "#/")):
-				_ = object.SetValue(key, pointer+ref[1:])
-			case isSchemaDataKeyword(key):
-			case isSchemaMapKeyword(key) && orderedjson.IsObject(value):
-				names, _ := orderedjson.Parse(value)
-				for _, name := range names.Keys() {
-					subschema, _ := names.Get(name)
-					names.Set(name, relocateSchema(subschema, pointer))
-				}
-				raw, _ := names.MarshalJSON()
-				object.Set(key, raw)
-			default:
-				object.Set(key, relocateSchema(value, pointer))
-			}
-		}
-		raw, _ := object.MarshalJSON()
-		return raw
-	}
-	return schema
-}
-
-// CreateMcpResultSchema is the output schema of every MCP tool: the
-// `CallToolResult` scripts receive (without `_meta`, which ConvertMcpResult
-// drops), with the tool's own output schema as `structuredContent`.
-// upstream: tools.ts createMcpResultSchema
-func CreateMcpResultSchema(structuredContentSchema json.RawMessage) json.RawMessage {
-	properties := orderedjson.New()
-	properties.Set("content", json.RawMessage(`{"type":"array","items":`+contentBlockSchema+`}`))
-	// Servers may send structured content without declaring a schema for it, and it may be any JSON value.
-	if len(structuredContentSchema) > 0 {
-		properties.Set("structuredContent", relocateSchema(structuredContentSchema, "#/properties/structuredContent"))
-	} else {
-		properties.Set("structuredContent", json.RawMessage(`{}`))
-	}
-	properties.Set("isError", json.RawMessage(`{"type":"boolean"}`))
-	schema := orderedjson.New()
-	_ = schema.SetValue("type", "object")
-	propertiesRaw, _ := properties.MarshalJSON()
-	schema.Set("properties", propertiesRaw)
-	_ = schema.SetValue("required", []string{"content"})
-	// Fields newer protocol versions add.
-	_ = schema.SetValue("additionalProperties", true)
-	raw, _ := schema.MarshalJSON()
-	return raw
 }
 
 func mcpToLLM(content []mcp.LLMContent) []ai.ToolResultMessageContent {
@@ -245,138 +88,43 @@ func mcpToLLM(content []mcp.LLMContent) []ai.ToolResultMessageContent {
 	return out
 }
 
-// LimitMcpContent keeps model-facing text within [McpOutputMaxBytes]. Longer
-// text becomes one text block in Codex's truncation format, followed by the
-// path of the file with the full text; images follow it.
-func LimitMcpContent(content []ai.ToolResultMessageContent, saveOutput McpOutputSaver) ([]ai.ToolResultMessageContent, string) {
-	if saveOutput == nil {
-		saveOutput = SaveToTempFile
-	}
-	combined := textOf(content)
-	truncation := tools.TruncateMiddle(combined, McpOutputMaxBytes)
-	if !truncation.Truncated {
-		return content, ""
-	}
-	var fullOutputPath, where string
-	if path, err := saveOutput([]byte(combined), ".txt"); err == nil {
-		fullOutputPath = path
-		where = "[Full output: " + path + " (read it with offset/limit)]"
-	} else {
-		where = "[Could not save the full output: " + err.Error() + "]"
-	}
-	tokens := (truncation.TotalBytes + 3) / 4
-	text := fmt.Sprintf("Warning: truncated output (original token count: %d)\nTotal output lines: %d\n\n%s\n\n%s", tokens, truncation.TotalLines, truncation.Content, where)
-	limited := []ai.ToolResultMessageContent{ai.TextContent{Text: text}}
+// limitMcpContent is [mcp.LimitMcpContent] on model content: text beyond [mcp.McpOutputMaxBytes] is cut in the middle, and saveOutput saves the full
+// text. It returns the content as it is when it is within the limit.
+func limitMcpContent(content []ai.ToolResultMessageContent, saveOutput mcp.McpOutputSaver) ([]ai.ToolResultMessageContent, string) {
+	llm := make([]mcp.LLMContent, 0, len(content))
 	for _, block := range content {
-		if _, ok := block.(ai.ImageContent); ok {
-			limited = append(limited, block)
+		switch block := block.(type) {
+		case ai.TextContent:
+			llm = append(llm, mcp.LLMContent{Type: mcp.LLMContentTypeText, Text: block.Text})
+		case ai.ImageContent:
+			llm = append(llm, mcp.LLMContent{Type: mcp.LLMContentTypeImage, Data: block.Data, MimeType: block.MimeType})
 		}
 	}
-	return limited, fullOutputPath
+	limited := mcp.LimitMcpContent(llm, saveOutput)
+	if !limited.Truncated {
+		return content, ""
+	}
+	return mcpToLLM(limited.Content), limited.FullOutputPath
 }
 
 // ConvertMcpResultOptions configure [ConvertMcpResult].
 type ConvertMcpResultOptions struct {
 	// SaveOutput saves truncated text and binary resources. Default: a temp file.
-	SaveOutput McpOutputSaver
+	SaveOutput mcp.McpOutputSaver
 	// ReadableResources says whether the server's resources can be read with
 	// `read_mcp_resource`, which resource links then name.
 	ReadableResources bool
-}
-
-var fileExtension = lazyregexp.New(`\.[A-Za-z0-9]{1,8}$`)
-
-// extensionOf is the file extension for a saved binary resource: the one its
-// URI ends in, else `.bin`.
-func extensionOf(uri string) string {
-	path := uri
-	if u, err := nodeurl.ParseURL(uri); err == nil {
-		path = u.Pathname
-	}
-	if match := fileExtension.FindString(path); match != "" {
-		return match
-	}
-	return ".bin"
-}
-
-// isTextMimeType: blobs of these types are shown as text.
-func isTextMimeType(mimeType string) bool {
-	if mimeType == "" {
-		return false
-	}
-	kind, _, _ := strings.Cut(mimeType, ";")
-	kind = strings.ToLower(strings.TrimFunc(kind, isJSWhitespace))
-	return strings.HasPrefix(kind, "text/") || kind == "application/json" || strings.HasSuffix(kind, "+json") || strings.HasSuffix(kind, "+xml")
-}
-
-// blockToContent is the model-facing content of one block of server's result.
-func blockToContent(server string, block mcp.ContentBlock, options ConvertMcpResultOptions) []ai.ToolResultMessageContent {
-	if block.Type == "resource_link" {
-		var details []string
-		if block.MimeType != "" {
-			details = append(details, block.MimeType)
-		}
-		if block.Size != nil {
-			details = append(details, tools.FormatSize(int(*block.Size)))
-		}
-		read := ""
-		if options.ReadableResources {
-			read = fmt.Sprintf(`. Read it with %s (server "%s")`, ReadMcpResourceTool, server)
-		}
-		description := ""
-		if block.Description != "" {
-			description = ": " + block.Description
-		}
-		// `block.title ?? block.name`: only a missing title falls back to the name.
-		title := block.Title
-		if title == "" && !block.HasTitle {
-			title = block.Name
-		}
-		suffix := ""
-		if len(details) > 0 {
-			suffix = " (" + strings.Join(details, ", ") + ")"
-		}
-		return []ai.ToolResultMessageContent{ai.TextContent{Text: fmt.Sprintf(`[Resource %s "%s"%s%s%s]`, block.URI, title, suffix, description, read)}}
-	}
-	if block.Type == "resource" && block.Resource != nil && block.Resource.Blob != nil && !strings.HasPrefix(block.Resource.MimeType, "image/") {
-		resource := block.Resource
-		data := nodebase64.Decode(*resource.Blob)
-		if isTextMimeType(resource.MimeType) {
-			return []ai.ToolResultMessageContent{ai.TextContent{Text: jsstring.FromUTF8(data)}}
-		}
-		mimeType := resource.MimeType
-		if mimeType == "" && !resource.HasMimeType {
-			mimeType = "unknown type"
-		}
-		kind := mimeType + ", " + tools.FormatSize(len(data))
-		save := options.SaveOutput
-		if save == nil {
-			save = SaveToTempFile
-		}
-		path, err := save(data, extensionOf(resource.URI))
-		if err != nil {
-			return []ai.ToolResultMessageContent{ai.TextContent{Text: fmt.Sprintf("[Binary resource %s (%s) could not be saved: %s]", resource.URI, kind, err)}}
-		}
-		return []ai.ToolResultMessageContent{ai.TextContent{Text: fmt.Sprintf("[Binary resource %s (%s) saved to %s]", resource.URI, kind, path)}}
-	}
-	return mcpToLLM(mcp.ToLLMContent(mcp.CallToolResult{Content: []mcp.ContentBlock{block}}))
-}
-
-// ToModelContent is the model-facing content of server's content blocks,
-// before the output limit.
-func ToModelContent(server string, blocks []mcp.ContentBlock, options ConvertMcpResultOptions) []ai.ToolResultMessageContent {
-	var out []ai.ToolResultMessageContent
-	for _, block := range blocks {
-		out = append(out, blockToContent(server, block, options)...)
-	}
-	return out
 }
 
 // scriptResultOf is the result without `_meta`, as codemode scripts receive it.
 func scriptResultOf(result *mcp.CallToolResult) (json.RawMessage, error) {
 	raw := result.Raw
 	if raw == nil {
-		data, err := json.Marshal(result)
+		normalized := *result
+		if normalized.Content == nil {
+			normalized.Content = []mcp.ContentBlock{}
+		}
+		data, err := json.Marshal(normalized)
 		if err != nil {
 			return nil, err
 		}
@@ -393,18 +141,20 @@ func scriptResultOf(result *mcp.CallToolResult) (json.RawMessage, error) {
 // ConvertMcpResult converts an MCP result. `isError` results become error
 // results that keep the structured result.
 func ConvertMcpResult(server, tool string, result *mcp.CallToolResult, options ConvertMcpResultOptions) (agent.AgentToolResult, error) {
-	// Without content blocks, ToLLMContent falls back to the structured content as JSON.
-	var converted []ai.ToolResultMessageContent
-	if len(result.Content) > 0 {
-		converted = ToModelContent(server, result.Content, options)
-	} else {
-		converted = mcpToLLM(mcp.ToLLMContent(*result))
+	saveOutput := options.SaveOutput
+	if saveOutput == nil {
+		saveOutput = SaveToTempFile
 	}
+	modelOptions := mcp.McpModelContentOptions{SaveOutput: saveOutput}
+	if options.ReadableResources {
+		modelOptions.ReadResourceTool = ReadMcpResourceTool
+	}
+	converted := mcpToLLM(mcp.ToMcpModelContent(server, *result, modelOptions))
 	isError := result.IsError != nil && *result.IsError
 	if isError && textOf(converted) == "" {
 		converted = append(converted, ai.TextContent{Text: fmt.Sprintf("MCP tool %s/%s returned an error", server, tool)})
 	}
-	content, fullOutputPath := LimitMcpContent(converted, options.SaveOutput)
+	content, fullOutputPath := limitMcpContent(converted, saveOutput)
 	structured, err := scriptResultOf(result)
 	if err != nil {
 		return agent.AgentToolResult{}, err
@@ -417,21 +167,22 @@ func ConvertMcpResult(server, tool string, result *mcp.CallToolResult, options C
 	}, nil
 }
 
-// toParameters: tool input schemas must be objects. MCP servers may omit
-// `type`, and some providers reject object schemas without `properties`.
-func toParameters(schema json.RawMessage) json.RawMessage {
-	obj, err := orderedjson.Parse(schema)
-	if err != nil {
-		obj = orderedjson.New()
+// CreateMcpResultSchema builds the output schema of an MCP tool call result.
+//
+// Deprecated: Use [mcp.CreateMcpResultSchema] instead. Scheduled for removal in 0.9.0.
+func CreateMcpResultSchema(structuredContentSchema json.RawMessage) json.RawMessage {
+	return mcp.CreateMcpResultSchema(structuredContentSchema)
+}
+
+// ToModelContent returns the model-facing content of server's content blocks before the output limit.
+//
+// Deprecated: Use [mcp.ToMcpModelContent] instead. Scheduled for removal in 0.9.0.
+func ToModelContent(server string, blocks []mcp.ContentBlock, options ConvertMcpResultOptions) []ai.ToolResultMessageContent {
+	modelOptions := mcp.McpModelContentOptions{SaveOutput: options.SaveOutput}
+	if options.ReadableResources {
+		modelOptions.ReadResourceTool = ReadMcpResourceTool
 	}
-	if raw, ok := obj.Get("type"); !ok || string(raw) == "null" {
-		_ = obj.SetValue("type", "object")
-	}
-	if !obj.Has("properties") {
-		obj.Set("properties", json.RawMessage("{}"))
-	}
-	raw, _ := obj.MarshalJSON()
-	return raw
+	return mcpToLLM(mcp.ToMcpModelContent(server, mcp.CallToolResult{Content: blocks}, modelOptions))
 }
 
 // toToolAnnotations are the boolean hints of an MCP tool's annotations, or nil
@@ -496,8 +247,8 @@ func CreateMcpToolDefinition(options McpToolOptions) extension.ToolDefinition {
 		Name:         options.Name,
 		Label:        server + "/" + tool.Name,
 		Description:  description,
-		Parameters:   toParameters(tool.InputSchema),
-		OutputSchema: CreateMcpResultSchema(tool.OutputSchema),
+		Parameters:   mcp.NormalizeMcpInputSchema(tool.InputSchema),
+		OutputSchema: mcp.CreateMcpResultSchema(tool.OutputSchema),
 		Exposure:     ToToolExposure(options.Exposure),
 		Namespace:    &namespace,
 		Annotations:  toToolAnnotations(tool),

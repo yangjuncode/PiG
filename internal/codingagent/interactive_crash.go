@@ -116,7 +116,7 @@ func (m *InteractiveMode) crashExtensionMetadata() []ExtensionStackMetadata {
 }
 
 func resourceSourceInfoValue(value extension.SourceInfo) ResourceSourceInfo {
-	return ResourceSourceInfo{Path: value.Path, Source: value.Source, Scope: value.Scope, Origin: value.Origin, BaseDir: value.BaseDir}
+	return ResourceSourceInfo{Path: value.Path, Source: value.Source, Scope: value.Scope, Origin: value.Origin, BaseDir: value.BaseDir, ChangelogPath: value.ChangelogPath}
 }
 
 func (m *InteractiveMode) crashExtensionHint(stack string) string {
@@ -132,12 +132,17 @@ func (m *InteractiveMode) handleFatalRuntimeError(prefix string, value any) erro
 	}
 	message := crashMessage(value)
 	stack := string(debug.Stack())
+	// Pi shows the hint for the thrown Error's own stack: an error an extension's runtime threw carries the frames of its source.
+	if failure, ok := value.(error); ok && extension.ErrorStack(failure) != "" {
+		stack = extension.ErrorStack(failure)
+	}
 	m.showError(prefix + ": " + message)
 	if hint := m.crashExtensionHint(stack); hint != "" {
-		m.appendChatBlock(tui.NewText(tui.ActiveTheme().Warning + hint + "\x1b[0m"))
+		// Pi adds both notes straight under the error, at the output padding and without a spacer (handleFatalRuntimeError).
+		m.chatContainer.Add(themedNotice("warning", hint, m.outputPad))
 	}
 	if m.recordCrash("fatal_error", value, stack) {
-		m.appendChatBlock(tui.NewText(dim(crashReportInstructions(m.crashSessionFile()))))
+		m.chatContainer.Add(themedNotice("muted", crashReportInstructions(m.crashSessionFile()), m.outputPad))
 	}
 	m.fatalRuntime.Store(true)
 	m.requestExit.Store(true)
@@ -191,6 +196,9 @@ func (m *InteractiveMode) uncaughtOffLoop(value any, stack []byte) {
 		tui.RestoreTerminalFromSignal()
 	}
 	m.uncaughtCrash(value, stack, os.Stderr)
+	// This exit records a crash (crashes.json), not an exit.log line, so it does not claim the record. It still waits
+	// behind an emergency exit and for a line in flight (exit_ending.go).
+	BeforeExit()
 	EndSessionMarker()
 	os.Exit(1)
 }

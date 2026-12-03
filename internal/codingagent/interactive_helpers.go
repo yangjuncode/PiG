@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,7 +14,10 @@ import (
 
 	"github.com/MichaelKinsy/PiG/agent"
 	"github.com/MichaelKinsy/PiG/coding/extension"
+	"github.com/MichaelKinsy/PiG/coding/extension/host/inproc"
 	"github.com/MichaelKinsy/PiG/coding/extension/host/invocation"
+	"github.com/MichaelKinsy/PiG/extensions/sdk/frontend"
+	"github.com/MichaelKinsy/PiG/internal/resolvepath"
 	"github.com/MichaelKinsy/PiG/tui"
 )
 
@@ -39,15 +43,7 @@ func shortenPath(p string) string {
 	if err != nil || home == "" {
 		return p
 	}
-	if p == home {
-		return "~"
-	}
-	// Upstream formatDisplayPath shortens any path that starts with home, so
-	// on Windows a / after the home prefix counts as well as \.
-	if strings.HasPrefix(p, home) && len(p) > len(home) && os.IsPathSeparator(p[len(home)]) {
-		return "~" + p[len(home):]
-	}
-	return p
+	return resolvepath.ShortenHomePath(p, home)
 }
 
 // debugLog writes to pig-debug.log in the temporary directory when PIG_DEBUG is set. Used for
@@ -66,10 +62,14 @@ func debugLog(format string, args ...any) {
 	_, _ = fmt.Fprintf(f, format+"\n", args...)
 }
 
-// showWarning appends a padded, theme-colored warning with Pi's textual prefix.
+// showWarning appends a padded, theme-colored warning with Pi's textual prefix, then asks for a render as Pi's showWarning does (interactive-mode.ts:4812-4816).
 func (m *InteractiveMode) showWarning(msg string) {
-	m.appendChatBlock(themedNotice("warning", "Warning: "+msg, 1))
-	m.tuiInst.Render()
+	m.showWarningFrom(msg, "host")
+}
+
+func (m *InteractiveMode) showWarningFrom(msg, source string) {
+	m.appendNoticeBlock(themedToastNotice(frontend.ToastWarning, source, msg, "warning", "Warning: "+msg, 1))
+	m.requestRenderPastHold()
 }
 
 // addTerminalInputListener registers a raw terminal input listener.
@@ -120,36 +120,82 @@ func (m *InteractiveMode) addKeyPressListener(handler func(string) bool) func() 
 
 // setupExtensionShortcutListener binds extension shortcuts from the current
 // runner to raw terminal input.
+func (m *InteractiveMode) effectiveKeybindingsForShortcuts() tui.KeybindingsConfig {
+	effective := m.keybindings.effectiveBindings()
+	if m.keybindings == nil {
+		return effective
+	}
+	var copied tui.KeybindingsConfig
+	ensured := func() tui.KeybindingsConfig {
+		if copied == nil {
+			copied = make(tui.KeybindingsConfig, len(effective)+len(m.keybindings.pigletDefaults)+len(m.keybindings.userBindings))
+			maps.Copy(copied, effective)
+		}
+		return copied
+	}
+	for action := range m.keybindings.pigletDefaults {
+		if _, exists := effective[action]; !exists {
+			if keys, ok := m.keybindings.ResolveExtensionActionKeys(action); ok {
+				ensured()[action] = keys
+			}
+		}
+	}
+	for action := range m.keybindings.userBindings {
+		if _, exists := effective[action]; !exists {
+			if keys, ok := m.keybindings.ResolveExtensionActionKeys(action); ok {
+				ensured()[action] = keys
+			}
+		}
+	}
+	if copied != nil {
+		return copied
+	}
+	return effective
+}
+
 func (m *InteractiveMode) setupExtensionShortcutListener(ctx context.Context) {
 	m.terminalInputMu.Lock()
 	defer m.terminalInputMu.Unlock()
 	m.extensionShortcutListener = nil
+	m.globalExtensionShortcutListener = nil
 	if m.newRunner == nil {
 		return
 	}
-	shortcuts := m.newRunner.Shortcuts(m.keybindings.effectiveBindings())
+	shortcuts := m.newRunner.Shortcuts(m.effectiveKeybindingsForShortcuts())
 	if len(shortcuts) == 0 {
 		return
 	}
-	m.extensionShortcutListener = func(data string) bool {
-		for _, entry := range shortcuts {
-			if tui.MatchesKeyID(data, entry.Key) {
-				go func() {
-					if err := entry.Shortcut.Handler(ctx); err != nil {
-						// pig divergence (D56): the lifecycle handler reports a failed subprocess connection once, including interrupted shortcuts.
-						if _, owned := errors.AsType[*invocation.LifecycleError](err); owned {
-							return
+	fire := func(entries []inproc.ShortcutEntry) func(string) bool {
+		return func(data string) bool {
+			for _, entry := range entries {
+				if tui.MatchesKeyID(data, entry.Key) {
+					go func() {
+						if err := entry.Shortcut.Handler(ctx); err != nil {
+							// pig divergence (D56): the lifecycle handler reports a failed subprocess connection once, including interrupted shortcuts.
+							if _, owned := errors.AsType[*invocation.LifecycleError](err); owned {
+								return
+							}
+							m.runOnMain(m.runCtx, func() {
+								// upstream: interactive-mode.ts:2289-2291 reports a failed shortcut handler through showError.
+								m.showError(fmt.Sprintf("Shortcut handler error: %v", err))
+							})
 						}
-						m.runOnMain(m.runCtx, func() {
-							// upstream: interactive-mode.ts:2289-2291 reports a failed shortcut handler through showError.
-							m.showError(fmt.Sprintf("Shortcut handler error: %v", err))
-						})
-					}
-				}()
-				return true
+					}()
+					return true
+				}
 			}
+			return false
 		}
-		return false
+	}
+	m.extensionShortcutListener = fire(shortcuts)
+	var globals []inproc.ShortcutEntry
+	for _, entry := range shortcuts {
+		if entry.Shortcut.Global {
+			globals = append(globals, entry)
+		}
+	}
+	if len(globals) > 0 {
+		m.globalExtensionShortcutListener = fire(globals)
 	}
 }
 

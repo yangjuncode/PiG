@@ -1,7 +1,8 @@
 // The nested-call half of src/harness/tool.ts: `api.executeTool(name, args, context, options)` admits another tool as a nested call of the
 // running tool task (one commit: its pi.tool task owned by the caller, its slot in pi.live, its pi.tool.nested-call document), waits for the
 // task and returns the result the nested call stored. The core runs the nested task; this is the caller's side.
-import { copyJson, type Context, type JsonValue } from "@earendil-works/chord"
+import type { Context } from "@earendil-works/chord/context"
+import { copyJson, type JsonValue } from "@earendil-works/chord/json"
 import { LiveDoc, NestedCallDoc } from "./facade/docs.ts"
 import { ToolTask } from "./facade/define.ts"
 
@@ -73,6 +74,7 @@ async function startNestedCall(runtime: Runtime, parentCallId: string, name: str
   const key = options.key
   const call = { type: "toolCall", id: `${parentCallId}/${key}`, name, arguments: copyJson(args, { omitUndefinedProperties: true }) as any }
   let id: number | undefined
+  let replayed = false
   await runtime.commit(async (tx: any) => {
     // Opened, or created empty for a key not made yet.
     const state = await tx.doc(NestedCallDoc, runtime.taskId, key, null)
@@ -82,6 +84,7 @@ async function startNestedCall(runtime: Runtime, parentCallId: string, name: str
       const same = input?.kind === "nested" && input.call.name === name && jsonEqual(input.call.arguments, call.arguments)
       if (!same) throw new Error(`Nested call ${call.id} was already made with another tool or other arguments`)
       id = existing
+      replayed = state.result !== undefined
       return undefined
     }
     const input = { kind: "nested", parent: runtime.taskId, parentCallId, key, call, ...(options.progress === false ? { progress: false } : {}) }
@@ -93,5 +96,7 @@ async function startNestedCall(runtime: Runtime, parentCallId: string, name: str
     id = created
     return undefined
   }, context)
+  // tool.ts startNestedCall: a call answered from its stored result is a replay.
+  if (replayed) context.telemetry.addEvent("pi.durable.replay", { "tool.name": name })
   return id!
 }

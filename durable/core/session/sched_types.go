@@ -10,6 +10,9 @@ import (
 // Cancel is a cancellation signal: the AbortSignal of an invocation or of a
 // caller's context.
 type Cancel struct {
+	// Span is the host's handle of the span of the phase an invocation's signal belongs to, 0 outside a phase: the host effects the
+	// phase starts run under it (Context.telemetry).
+	Span    uint32
 	aborted bool
 	reason  error // AbortSignal.reason: ErrAborted for abort(), else the reason passed to AbortWith
 	hooks   []func()
@@ -118,10 +121,15 @@ type Env struct {
 	// Report forwards a non-fatal failure to HarnessOptions.onReport; info says what happened (types.ts ReportInfo as
 	// an object: type, and task, extension, reason, callback or conversationId where they apply).
 	Report func(err error, info *jv.Object)
+	// Telemetry records the spans and metrics of Pi's telemetry; nil when the Harness has none.
+	Telemetry Telemetry
 	// RestartLimit is settings.restartLimit, read at each use; nil selects the default.
 	RestartLimit func() float64
-	// BlockedChanged is told when blocked reasons may have changed without a commit: a registry change, a failed
-	// migration, or a task newly parked or no longer parked (scheduler.ts #notifyBlocked).
+	// LimitsRestarts reports whether the phases of tasks of a kind end the task themselves once it was cut off
+	// settings.restartLimit times (the built-in tasks); the scheduler ends a task of any other kind faulted instead. nil: none.
+	LimitsRestarts func(kind string) bool
+	// BlockedChanged is told when blocked reasons may have changed without a commit: a registry change or a failed
+	// migration (scheduler.ts #notifyBlocked).
 	BlockedChanged func()
 	// Now is the Harness clock.
 	Now func() float64
@@ -138,14 +146,15 @@ type Env struct {
 	// scheduler-written outcome (faulted or orphaned): harness.live.ts settleSchedulerOutcome.
 	SettleOutcome func(tx *Tx, record *jv.Object, outcome *jv.Object) error
 	// WithdrawInputs runs in the transaction that withdraws a conversation's
-	// queued inputs (inbox.ts withdrawQueuedInputs).
+	// queued inputs, as Conversation.abort() and abort cascades do (inbox.ts withdrawAbortedInputs).
 	WithdrawInputs func(tx *Tx, conversationID ID) error
 	// ReadTicks is the ticks the running line job's Storage reads have taken so far, and After runs then once a chain of n
 	// hops ran: a reconcile a chain load schedules after its read starts when Pi's microtask does, not at the job's start.
 	ReadTicks func() int
 	// GateRead asks the host's Storage to run the Pi Storage read of method (task, conversation) that a chain load makes, so a Storage that
-	// counts, holds or fails it sees it (scheduler.ts #loadChain); nil asks nothing.
-	GateRead func(method string, id ID)
+	// counts, holds or fails it sees it (scheduler.ts #loadChain); nil asks nothing. A line job that asked is told to wait for the answer
+	// (*NeedRead) and runs again once the Storage answered; the Storage's own error is the chain load's.
+	GateRead func(method string, id ID) error
 	After    func(n int, then func())
 }
 
@@ -231,6 +240,8 @@ type taskWaiter struct {
 type idleWaiter struct {
 	remove func()
 	done   func(error)
+	// late delivers a hop after the waiter's own job: the waiter's caller is an async function resuming after its await.
+	late bool
 }
 
 func cancellationIntent(rec *jv.Object) bool {

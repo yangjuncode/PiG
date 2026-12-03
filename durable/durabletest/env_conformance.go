@@ -109,11 +109,11 @@ func listed(executionEnv env.ExecutionEnv, path string, options *env.ListFilesOp
 }
 
 // covers reports whether a change reports path: an overflow, or a reported path at or above it.
-func covers(change env.WatchChange, path string) bool {
+func covers(change env.FileChange, path string) bool {
 	switch typed := change.(type) {
-	case env.WatchChangeOverflow:
+	case env.FileChangeOverflow:
 		return true
-	case env.WatchChangePaths:
+	case env.FileChangePaths:
 		return slices.ContainsFunc(typed.Paths, func(reported string) bool {
 			return path == reported || strings.HasPrefix(path, reported+"/") || strings.HasPrefix(path, reported+`\`)
 		})
@@ -124,16 +124,16 @@ func covers(change env.WatchChange, path string) bool {
 // watchLog collects the changes a watcher reports.
 type watchLog struct {
 	mu      sync.Mutex
-	changes []env.WatchChange
+	changes []env.FileChange
 }
 
-func (log *watchLog) add(change env.WatchChange) {
+func (log *watchLog) add(change env.FileChange) {
 	log.mu.Lock()
 	defer log.mu.Unlock()
 	log.changes = append(log.changes, change)
 }
 
-func (log *watchLog) all() []env.WatchChange {
+func (log *watchLog) all() []env.FileChange {
 	log.mu.Lock()
 	defer log.mu.Unlock()
 	return slices.Clone(log.changes)
@@ -150,7 +150,7 @@ func (helpers watchHelpers) expectChange(path string, change func()) {
 	from := len(helpers.log.all())
 	change()
 	deadline := time.Now().Add(watchWait)
-	for !slices.ContainsFunc(helpers.log.all()[from:], func(entry env.WatchChange) bool { return covers(entry, target) }) {
+	for !slices.ContainsFunc(helpers.log.all()[from:], func(entry env.FileChange) bool { return covers(entry, target) }) {
 		if time.Now().After(deadline) {
 			panic(caseFailure{err: fmt.Errorf("No change reported %s; got %v", target, helpers.log.all()[from:])})
 		}
@@ -166,7 +166,7 @@ func (helpers watchHelpers) absolute(path string) string {
 func watching(executionEnv env.ExecutionEnv, targets []env.WatchTarget, run func(helpers watchHelpers)) {
 	log := &watchLog{}
 	watcher := must(executionEnv.Watch(conformanceContext, targets, log.add))
-	defer func() { _ = watcher.Close(conformanceContext) }()
+	defer func() { _ = watcher.Stop(conformanceContext) }()
 	run(watchHelpers{executionEnv: executionEnv, log: log})
 }
 
@@ -227,17 +227,18 @@ func (options EnvConformanceRegisterOptions) conformanceOptions(assertions EnvCo
 func RegisterEnvConformance(t *testing.T, name string, withEnv EnvConformanceProvider, options EnvConformanceRegisterOptions) {
 	t.Helper()
 	t.Run(name, func(t *testing.T) {
-		conformanceOptions := func(t *testing.T) EnvConformanceOptions {
-			return options.conformanceOptions(CreateTestingAssertions(t), withEnv)
-		}
-		for index, testCase := range CreateEnvConformance(conformanceOptions(t)) {
-			t.Run(testCase.Name, func(t *testing.T) {
-				if err := CreateEnvConformance(conformanceOptions(t))[index].Run(); err != nil {
-					t.Fatal(err)
-				}
-			})
+		for index, testCase := range CreateEnvConformance(options.conformanceOptions(CreateTestingAssertions(t), withEnv)) {
+			t.Run(testCase.Name, func(t *testing.T) { runEnvConformanceCase(t, withEnv, options, index) })
 		}
 	})
+}
+
+// runEnvConformanceCase runs environment conformance case index and ends tb with the case's failure (testing/runner.ts: runner.it(testCase.name, testCase.run, testCase.timeoutMs)).
+func runEnvConformanceCase(tb testing.TB, withEnv EnvConformanceProvider, options EnvConformanceRegisterOptions, index int) {
+	tb.Helper()
+	if err := CreateEnvConformance(options.conformanceOptions(CreateTestingAssertions(tb), withEnv))[index].Run(); err != nil {
+		tb.Fatalf("%v", err)
+	}
 }
 
 // CreateEnvConformance creates runner-independent cases for an ExecutionEnv. WithEnv must call its callback exactly
@@ -480,7 +481,7 @@ func CreateEnvConformance(options EnvConformanceOptions) []EnvConformanceCase {
 				helpers.expectChange("skills/SKILL.md", func() { check(executionEnv.RenameFile(ctx, "skills/.SKILL.md.tmp", "skills/SKILL.md")) })
 				hidden := []string{helpers.absolute("skills/node_modules"), helpers.absolute("skills/.SKILL.md.tmp")}
 				for _, change := range helpers.log.all() {
-					paths, ok := change.(env.WatchChangePaths)
+					paths, ok := change.(env.FileChangePaths)
 					if !ok {
 						continue
 					}
@@ -511,12 +512,12 @@ func CreateEnvConformance(options EnvConformanceOptions) []EnvConformanceCase {
 			})
 		}),
 
-		watchCase("watch stops reporting once closed", func(executionEnv env.ExecutionEnv) {
+		watchCase("watch stops reporting once stopped", func(executionEnv env.ExecutionEnv) {
 			log := &watchLog{}
 			watcher := must(executionEnv.Watch(ctx, []env.WatchTarget{{Path: "file.txt"}}, log.add))
 			assert.Ok(watcher.Mode() == env.WatchNative || watcher.Mode() == env.WatchPolling, "watcher reports its mode")
-			check(watcher.Close(ctx))
-			check(watcher.Close(ctx))
+			check(watcher.Stop(ctx))
+			check(watcher.Stop(ctx))
 			check(executionEnv.WriteFile(ctx, "file.txt", "x"))
 			time.Sleep(300 * time.Millisecond)
 			assert.StrictEqual(len(log.all()), 0)

@@ -1,6 +1,8 @@
 // 中文导读：交互模式认证/登录流程。对应上游 upstream openai-codex.ts login(), which first presents a method。
 package codingagent
 
+// Ports packages/coding-agent/src/modes/interactive/interactive-mode.ts (showOAuthSelector, showLoginDialog, updateAvailableProviderCount, footer wiring).
+
 import (
 	"context"
 	"fmt"
@@ -9,11 +11,12 @@ import (
 	"runtime"
 	"slices"
 	"strings"
-	"sync/atomic"
+	"sync"
 
 	"github.com/MichaelKinsy/PiG/ai"
 	"github.com/MichaelKinsy/PiG/coding/extension"
 	"github.com/MichaelKinsy/PiG/internal/nodespawn"
+	"github.com/MichaelKinsy/PiG/internal/sortx"
 	"github.com/MichaelKinsy/PiG/tui"
 )
 
@@ -83,7 +86,7 @@ func (m *InteractiveMode) oauthProviderList(mode string, includeStatus ...bool) 
 		}
 		all = append(all, tui.OAuthProvider{ID: provider.ID(), Name: name, AuthType: "oauth"})
 	}
-	slices.SortFunc(all, func(a, b tui.OAuthProvider) int {
+	sortx.Func(all, func(a, b tui.OAuthProvider) int {
 		return strings.Compare(a.Name, b.Name)
 	})
 	if mode == "login-api-key" {
@@ -120,7 +123,19 @@ func (m *InteractiveMode) oauthProviderList(mode string, includeStatus ...bool) 
 	}
 	for i := range all {
 		if c, ok := creds[all[i].ID]; ok {
-			all[i].Status = &ai.AuthCheck{Type: c.Type, Source: string(ai.AuthSourceStored)}
+			switch {
+			case m.opts.ModelRegistry != nil:
+				status := m.opts.ModelRegistry.GetProviderAuthStatus(all[i].ID)
+				all[i].Status = authSelectorStatus(status, c.Type == ai.CredentialOAuth)
+			case c.Type == ai.CredentialAPIKey:
+				if !storedAPIKeyResolvesWithoutNewCommand(c.Key, c.Env) {
+					all[i].Status = tui.AuthSelectorStatusUnresolved()
+				} else {
+					all[i].Status = &ai.AuthCheck{Type: c.Type, Source: string(ai.AuthSourceStored)}
+				}
+			default:
+				all[i].Status = &ai.AuthCheck{Type: c.Type, Source: string(ai.AuthSourceStored)}
+			}
 		}
 		if all[i].Status == nil {
 			if store, ok := oauthCredentialStore(all[i].ID); ok {
@@ -165,6 +180,7 @@ func (m *InteractiveMode) newLoginDialog(name string, cancel func(), titleOverri
 	}, "", titleOverride...)
 	dialog.SetMaskSecretInput(m.maskSecretInput())
 	dialog.SetCopyToClipboard(copyToClipboard, m.requestRender)
+	dialog.SetOpenBrowser(OpenBrowser)
 	return dialog
 }
 
@@ -376,14 +392,15 @@ func (m *InteractiveMode) runLoginRegisteredOAuth(loginCtx context.Context, prov
 		OnPrompt:        func(value ai.OAuthPrompt) (string, error) { return prompt(context.Background(), value) },
 		OnPromptContext: prompt,
 		OnDeviceCode: func(info ai.OAuthDeviceCodeInfo) {
-			showDeviceCode(dlg, tui.OAuthDeviceCodeInfo{UserCode: info.UserCode, VerificationURI: info.VerificationURI, IntervalSeconds: info.IntervalSeconds, ExpiresInSeconds: info.ExpiresInSeconds})
+			showDeviceCode(dlg, tui.OAuthDeviceCodeInfo{UserCode: info.UserCode, VerificationURI: info.VerificationURI, OpenBrowserOnConfirm: info.OpenBrowserOnConfirm, CopyCodeOnConfirm: info.CopyCodeOnConfirm, IntervalSeconds: info.IntervalSeconds, ExpiresInSeconds: info.ExpiresInSeconds})
 			notify()
 		},
 		OnAuth: func(info ai.OAuthAuthInfo) {
 			dlg.ShowAuth(info.URL, info.Instructions)
+			target := tui.LoginBrowserTarget(info.URL)
 			notify()
-			if !parityHarnessEnabled() {
-				_ = openBrowser(info.URL)
+			if target != "" && !parityHarnessEnabled() {
+				_ = openBrowser(target)
 			}
 		},
 		OnManualCodeInput:        func() (string, error) { return manualCode(context.Background(), manualCodeMessage) },
@@ -427,7 +444,7 @@ func (m *InteractiveMode) runLoginRegisteredOAuth(loginCtx context.Context, prov
 	}
 
 	authPath := auth.Path()
-	var failed atomic.Bool
+	var rejection loginRejection
 	go func() {
 		defer loginCancel()
 
@@ -440,8 +457,7 @@ func (m *InteractiveMode) runLoginRegisteredOAuth(loginCtx context.Context, prov
 				return
 			}
 			if loginCtx.Err() == nil {
-				failed.Store(true)
-				dlg.ShowProgress(fmt.Sprintf("Login failed: %v", err))
+				rejection.reject(dlg, err)
 				notify()
 			}
 			return
@@ -457,8 +473,7 @@ func (m *InteractiveMode) runLoginRegisteredOAuth(loginCtx context.Context, prov
 			}
 		}
 		if err != nil {
-			failed.Store(true)
-			dlg.ShowProgress(fmt.Sprintf("Failed to store credentials: %v", err))
+			rejection.reject(dlg, err)
 			notify()
 			return
 		}
@@ -476,18 +491,21 @@ func (m *InteractiveMode) runLoginRegisteredOAuth(loginCtx context.Context, prov
 		return errLoginCancelled
 	default:
 	}
-	if ok {
-		if m.synchronizeLoginCredential(m.loginContext(), provider.ID(), providerName, ai.CredentialOAuth, dlg.Redact) {
-			return nil
-		}
-		m.completeProviderAuthentication(provider.ID(), providerName, ai.CredentialOAuth, previousModel, authPath, dlg.Redact)
-		// Pi offers the Radius MCP server after a Radius sign-in (interactive-mode.ts:6276).
-		if provider.ID() == RadiusProviderID {
-			m.offerRadiusMcpServer(provider.ID(), providerName)
-		}
+	if err := rejection.outcome(dlg, providerName); err != nil {
+		return err
+	}
+	if !ok {
 		return nil
 	}
-	return loginDialogOutcome(dlg, &failed, providerName)
+	if m.synchronizeLoginCredential(m.loginContext(), provider.ID(), providerName, ai.CredentialOAuth, dlg.Redact) {
+		return nil
+	}
+	m.completeProviderAuthentication(provider.ID(), providerName, ai.CredentialOAuth, previousModel, authPath, dlg.Redact)
+	// Pi offers the Radius MCP server after a Radius sign-in (interactive-mode.ts:6276).
+	if provider.ID() == RadiusProviderID {
+		m.offerRadiusMcpServer(provider.ID(), providerName)
+	}
+	return nil
 }
 
 // awaitLoginDialogInput waits for a login dialog answer. A prompt whose own context ends, as a flow's manual code prompt
@@ -507,15 +525,37 @@ func awaitLoginDialogInput(ctx, loginCtx context.Context, answer <-chan string) 
 	}
 }
 
-// loginDialogOutcome reports a login dialog the user closed before the login failed. Pi's dialog cancel aborts the
-// login signal first, so the login fails with the abort error and Pi shows "Failed to login to <name>: This operation
-// was aborted" instead of reopening a menu (login-dialog.ts:83-90, interactive-mode.ts:6287-6288; probed against Pi
-// 1.0.0 with Escape at the Anthropic browser login).
-func loginDialogOutcome(dlg *tui.LoginDialogComponent, failed *atomic.Bool, providerName string) error {
-	if dlg.Cancelled() && !failed.Load() {
-		return fmt.Errorf("Failed to login to %s: %w", providerName, errLoginAborted)
+// loginRejection carries the error a login ended with from the login goroutine to the code that ran the dialog, as a
+// rejected login promise reaches the catch of Pi's showLoginDialog (interactive-mode.ts:6564-6573).
+type loginRejection struct {
+	mu  sync.Mutex
+	err error
+}
+
+// reject keeps err and closes the dialog without cancelling it: Pi restores the editor before it reports a failed
+// login (interactive-mode.ts:6564), so the failure is not shown inside the dialog.
+func (r *loginRejection) reject(dlg *tui.LoginDialogComponent, err error) {
+	r.mu.Lock()
+	r.err = err
+	r.mu.Unlock()
+	dlg.Close()
+}
+
+// outcome is what Pi's showLoginDialog reports once the dialog is gone: a login that rejected shows "Failed to login to
+// <name>: <message>" (interactive-mode.ts:6573); a dialog the user closed first aborted the login signal, so the login
+// fails with the abort error (login-dialog.ts:83-90, probed against Pi 1.0.0 with Escape at the Anthropic browser
+// login); otherwise there is nothing to report.
+func (r *loginRejection) outcome(dlg *tui.LoginDialogComponent, providerName string) error {
+	r.mu.Lock()
+	err := r.err
+	r.mu.Unlock()
+	if err == nil && dlg.Cancelled() {
+		err = errLoginAborted
 	}
-	return nil
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("Failed to login to %s: %w", providerName, err)
 }
 
 // loginOpenAICodex is the Codex flow runLoginOpenAICodex starts; tests replace it to observe the callbacks.
@@ -563,14 +603,15 @@ func (m *InteractiveMode) runLoginOpenAICodex(loginCtx context.Context) error {
 			return loginMethod, nil
 		},
 		OnDeviceCode: func(info ai.OAuthDeviceCodeInfo) {
-			showDeviceCode(dlg, tui.OAuthDeviceCodeInfo{UserCode: info.UserCode, VerificationURI: info.VerificationURI, IntervalSeconds: info.IntervalSeconds, ExpiresInSeconds: info.ExpiresInSeconds})
+			showDeviceCode(dlg, tui.OAuthDeviceCodeInfo{UserCode: info.UserCode, VerificationURI: info.VerificationURI, OpenBrowserOnConfirm: info.OpenBrowserOnConfirm, CopyCodeOnConfirm: info.CopyCodeOnConfirm, IntervalSeconds: info.IntervalSeconds, ExpiresInSeconds: info.ExpiresInSeconds})
 			notify()
 		},
 		OnAuth: func(info ai.OAuthAuthInfo) {
 			dlg.ShowAuth(info.URL, info.Instructions)
+			target := tui.LoginBrowserTarget(info.URL)
 			notify()
-			if !parityHarnessEnabled() {
-				_ = openBrowser(info.URL)
+			if target != "" && !parityHarnessEnabled() {
+				_ = openBrowser(target)
 			}
 		},
 		OnManualCodeInput: func() (string, error) {
@@ -590,15 +631,14 @@ func (m *InteractiveMode) runLoginOpenAICodex(loginCtx context.Context) error {
 		},
 	}
 
-	var failed atomic.Bool
+	var rejection loginRejection
 	go func() {
 		defer loginCancel()
 
 		cred, err := loginOpenAICodex(loginCtx, cb)
 		if err != nil {
 			if loginCtx.Err() == nil {
-				failed.Store(true)
-				dlg.ShowProgress(fmt.Sprintf("Login failed: %v", err))
+				rejection.reject(dlg, err)
 				notify()
 			}
 			return
@@ -609,8 +649,7 @@ func (m *InteractiveMode) runLoginOpenAICodex(loginCtx context.Context) error {
 			err = saveLoginCredential(loginCtx, auth, "openai-codex", codexCred)
 		}
 		if err != nil {
-			failed.Store(true)
-			dlg.ShowProgress(fmt.Sprintf("Failed to store credentials: %v", err))
+			rejection.reject(dlg, err)
 			notify()
 			return
 		}
@@ -627,15 +666,18 @@ func (m *InteractiveMode) runLoginOpenAICodex(loginCtx context.Context) error {
 	// here rather than from the login goroutine: during the dialog the main
 	// goroutine ran runEditorSlotLoginDialog's own loop, not the inputLoop
 	// select, so it did not drain uiTaskCh and a runOnMain post would deadlock.
-	// ok == !Cancelled() is true only when the goroutine reached dlg.Success().
-	if ok {
-		if m.synchronizeLoginCredential(m.loginContext(), "openai-codex", buildAuthProviderName("openai-codex"), ai.CredentialOAuth, dlg.Redact) {
-			return nil
-		}
-		m.completeProviderAuthentication("openai-codex", buildAuthProviderName("openai-codex"), ai.CredentialOAuth, previousModel, auth.Path(), dlg.Redact)
+	// ok is true only when the goroutine reached dlg.Success() or rejected the login.
+	if err := rejection.outcome(dlg, buildAuthProviderName("openai-codex")); err != nil {
+		return err
+	}
+	if !ok {
 		return nil
 	}
-	return loginDialogOutcome(dlg, &failed, buildAuthProviderName("openai-codex"))
+	if m.synchronizeLoginCredential(m.loginContext(), "openai-codex", buildAuthProviderName("openai-codex"), ai.CredentialOAuth, dlg.Redact) {
+		return nil
+	}
+	m.completeProviderAuthentication("openai-codex", buildAuthProviderName("openai-codex"), ai.CredentialOAuth, previousModel, auth.Path(), dlg.Redact)
+	return nil
 }
 
 // runLoginGitHubCopilotDialog runs the GitHub Copilot login flow in the editor slot.
@@ -682,23 +724,21 @@ func (m *InteractiveMode) runLoginGitHubCopilotDialog(loginCtx context.Context) 
 		},
 	}
 
-	var failed atomic.Bool
+	var rejection loginRejection
 	go func() {
 		defer loginCancel()
 
 		cred, err := loginGitHubCopilotForParity(loginCtx, cb)
 		if err != nil {
 			if loginCtx.Err() == nil {
-				failed.Store(true)
-				dlg.ShowProgress(fmt.Sprintf("Login failed: %v", err))
+				rejection.reject(dlg, err)
 				notify()
 			}
 			return
 		}
 
 		if err := saveLoginCredential(loginCtx, auth, "github-copilot", cred); err != nil {
-			failed.Store(true)
-			dlg.ShowProgress(fmt.Sprintf("Failed to store credentials: %v", err))
+			rejection.reject(dlg, err)
 			notify()
 			return
 		}
@@ -710,14 +750,17 @@ func (m *InteractiveMode) runLoginGitHubCopilotDialog(loginCtx context.Context) 
 	}()
 
 	ok := m.runEditorSlotLoginDialog(dlg, renderNotify)
-	if ok {
-		if m.synchronizeLoginCredential(m.loginContext(), "github-copilot", buildAuthProviderName("github-copilot"), ai.CredentialOAuth, dlg.Redact) {
-			return nil
-		}
-		m.completeProviderAuthentication("github-copilot", buildAuthProviderName("github-copilot"), ai.CredentialOAuth, previousModel, auth.Path(), dlg.Redact)
+	if err := rejection.outcome(dlg, buildAuthProviderName("github-copilot")); err != nil {
+		return err
+	}
+	if !ok {
 		return nil
 	}
-	return loginDialogOutcome(dlg, &failed, buildAuthProviderName("github-copilot"))
+	if m.synchronizeLoginCredential(m.loginContext(), "github-copilot", buildAuthProviderName("github-copilot"), ai.CredentialOAuth, dlg.Redact) {
+		return nil
+	}
+	m.completeProviderAuthentication("github-copilot", buildAuthProviderName("github-copilot"), ai.CredentialOAuth, previousModel, auth.Path(), dlg.Redact)
+	return nil
 }
 
 // runOAuthLogout removes stored OAuth credentials for a provider.
@@ -762,7 +805,6 @@ func (m *InteractiveMode) runOAuthLogout(ctx context.Context, provider string) e
 	}
 
 	m.updateProviderInfo()
-	m.tuiInst.ForceFullRender()
 	m.tuiInst.Render()
 	return nil
 }
@@ -832,6 +874,7 @@ func (m *InteractiveMode) newFooter() *FooterComponent {
 	footer := NewFooterComponentForSession(m, NewFooterDataProvider())
 	footer.SetSubscriptionResolver(m.footerUsingSubscription)
 	footer.SetModel(m.opts.Model)
+	footer.SetThinkingLevel(m.sessionThinkingLevel())
 	return footer
 }
 
@@ -866,11 +909,11 @@ func notifyAuthDialog(dlg *tui.LoginDialogComponent, event ai.AuthEvent) {
 	switch e := event.(type) {
 	case ai.AuthURLEvent:
 		dlg.ShowAuth(e.URL, e.Instructions)
-		if !parityHarnessEnabled() {
-			_ = openBrowser(e.URL)
+		if target := tui.LoginBrowserTarget(e.URL); target != "" && !parityHarnessEnabled() {
+			_ = openBrowser(target)
 		}
 	case ai.AuthDeviceCodeEvent:
-		info := tui.OAuthDeviceCodeInfo{UserCode: e.UserCode, VerificationURI: e.VerificationURI}
+		info := tui.OAuthDeviceCodeInfo{UserCode: e.UserCode, VerificationURI: e.VerificationURI, OpenBrowserOnConfirm: e.OpenBrowserOnConfirm, CopyCodeOnConfirm: e.CopyCodeOnConfirm}
 		if e.IntervalSeconds != nil {
 			info.IntervalSeconds = *e.IntervalSeconds
 		}
@@ -918,7 +961,9 @@ func browserCommand(target string) *exec.Cmd {
 		cmd = "xdg-open"
 		args = []string{target}
 	}
+	//nolint:gosec // G204 (class a): program is the literal open, rundll32 or xdg-open by OS, with no shell; the single argument is the sign-in URL of the provider's login flow, as Pi's openBrowser passes it.
 	command := exec.Command(cmd, args...)
+	command.Dir = "/"
 	// Upstream's spawn finds the launcher with libuv's search on Windows.
 	nodespawn.SetProgram(command)
 	detachLauncher(command)
@@ -966,6 +1011,9 @@ func (m *InteractiveMode) loginDeviceID() string {
 // sourced from the status label, else its source (interactive-mode.ts:5790-5796). It returns an untyped nil, not a nil pointer in the interface.
 func authSelectorStatus(status ai.AuthStatus, usingOAuth bool) tui.AuthCheck {
 	if !status.Configured {
+		if status.Source == ai.AuthSourceStored {
+			return tui.AuthSelectorStatusUnresolved()
+		}
 		return nil
 	}
 	check := &ai.AuthCheck{Type: ai.CredentialAPIKey, Source: status.Label}

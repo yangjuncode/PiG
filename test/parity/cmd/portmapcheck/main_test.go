@@ -1,15 +1,19 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/MichaelKinsy/PiG/internal/coding/pigversion"
+	"github.com/MichaelKinsy/PiG/internal/testenv"
 )
 
 // fixture writes a small repository: one Pi file (packages/fx/src/widget.ts) with two exported members, and the PORT_MAP row for it.
@@ -421,11 +425,11 @@ func TestMarkerRowIsProvenByCoverageAndAKilledMutant(t *testing.T) {
 	}{
 		{"coverage and a killed mutant", marked, killer, ""},
 		{"no mutant listed", marked, `{}`, "names no mutant"},
-		{"the old text is ambiguous (two sites)", marked, twice, "no listed mutant makes"},
-		{"the tests assert nothing: the mutant survives", slack, killer, "no listed mutant makes the marker tests fail"},
-		{"the mutant text is absent from the file", marked, `{"packages/fx/src/widget.ts":[{"file":"lib/widget.go","old":"nope","new":"x"}]}`, "no listed mutant makes"},
-		{"the mutant does not compile", marked, `{"packages/fx/src/widget.ts":[{"file":"lib/widget.go","old":"\"hello \" + w.Name","new":"undefined"}]}`, "no listed mutant makes"},
-		{"the mutant panics: the slack test only executes the code", slack, `{"packages/fx/src/widget.ts":[{"file":"lib/widget.go","old":"\"hello \" + w.Name","new":"func() string { panic(w.Name) }()"}]}`, "no listed mutant makes"},
+		{"the old text is ambiguous (two sites)", marked, twice, "the old text occurs 2 times, not once"},
+		{"the tests assert nothing: the mutant survives", slack, killer, "no listed mutant makes the marker tests fail by an assertion [lib/widget.go: the tests passed with the mutant]"},
+		{"the mutant text is absent from the file", marked, `{"packages/fx/src/widget.ts":[{"file":"lib/widget.go","old":"nope","new":"x"}]}`, "the old text occurs 0 times, not once"},
+		{"the mutant does not compile", marked, `{"packages/fx/src/widget.ts":[{"file":"lib/widget.go","old":"\"hello \" + w.Name","new":"undefined"}]}`, "the mutant did not build: "},
+		{"the mutant panics: the slack test only executes the code", slack, `{"packages/fx/src/widget.ts":[{"file":"lib/widget.go","old":"\"hello \" + w.Name","new":"func() string { panic(w.Name) }()"}]}`, "the mutant panicked: panic: a"},
 		{"the mutant edits the evidence test", slack, `{"packages/fx/src/widget.ts":[{"file":"lib/widget_test.go","old":"_ = Widget","new":"t.Fatal(); _ = Widget"}]}`, "is a test file"},
 		{"the mutant edits an uncited file", marked, `{"packages/fx/src/widget.ts":[{"file":"lib/other.go","old":"Unrelated","new":"X"}]}`, "is not a cited file"},
 	} {
@@ -444,6 +448,24 @@ func TestMarkerRowIsProvenByCoverageAndAKilledMutant(t *testing.T) {
 		if (tc.want == "") != res[0].Proven || (tc.want != "" && !strings.Contains(got, tc.want)) {
 			t.Errorf("%s: proven=%v reasons=%q, want %q", tc.name, res[0].Proven, got, tc.want)
 		}
+	}
+}
+
+func TestMarkerMutantIsKilledWhenRootIsBehindASymbolicLink(t *testing.T) {
+	const marked = "package lib\n\nimport \"testing\"\n\n// pi: packages/fx/src/widget.ts\nfunc TestWidget(t *testing.T) {\n\tif (Widget{Name: \"a\"}).Hello() != \"hello a\" {\n\t\tt.Fatal(\"hello\")\n\t}\n}\n"
+	const killer = `{"packages/fx/src/widget.ts":[{"file":"lib/widget.go","old":"\"hello \" + w.Name","new":"\"bye \" + w.Name"}]}`
+	realRoot := markerFixture(t, marked, killer)
+	// Place a symlinked parent directory in front of the fixture root (mirroring TMPDIR=/tmp/L -> /tmp/R
+	// and macOS /tmp -> /private/tmp) so root itself is a directory whose ancestor is a symbolic link.
+	linkParent := filepath.Join(t.TempDir(), "linked-parent")
+	testenv.RequireDirectoryLink(t, filepath.Dir(realRoot), linkParent)
+	linkRoot := filepath.Join(linkParent, filepath.Base(realRoot))
+	res, err := checkWith(linkRoot, true)
+	if err != nil {
+		t.Fatalf("checkWith(linkRoot): %v", err)
+	}
+	if len(res) != 1 || !res[0].Proven || len(res[0].Reasons) != 0 {
+		t.Fatalf("linked root verdict = %+v, want proven with no reasons", res)
 	}
 }
 
@@ -834,5 +856,207 @@ func TestWidget(t *testing.T) {
 	res, err := checkWith(coverageFixture(t, body), true)
 	if err != nil || len(res) != 1 || !res[0].Proven {
 		t.Fatalf("err=%v res=%+v", err, res)
+	}
+}
+
+// A failed evidence run names the tests that failed even when a test's large output pushes its own lines out of the tail, and the full
+// output is kept in a file the report names.
+func TestFailureReportNamesTheFailingTestsAndKeepsTheFullOutput(t *testing.T) {
+	root := t.TempDir()
+	out := []byte("=== RUN   TestA\n--- FAIL: TestA (0.00s)\n    a_test.go:7: got a value\n" + strings.Repeat("      \"noise\": 1,\n", 200) + "FAIL\n")
+	report := failureReport(root, "pkg/sub", out)
+	for _, want := range []string{"--- FAIL: TestA (0.00s)", "\nFAIL", "full output: " + filepath.Join(root, "build", "portmap-failures")} {
+		if !strings.Contains(report, want) {
+			t.Fatalf("report lacks %q:\n%s", want, report)
+		}
+	}
+	_, file, _ := strings.Cut(report, "full output: ")
+	if kept, err := os.ReadFile(file); err != nil || !bytes.Equal(kept, out) {
+		t.Fatalf("kept output %q, err %v", kept, err)
+	}
+}
+
+// The evidence runs go workers() at a time, sized by the CPUs the process may use. runtime.NumCPU counts the host's CPUs, so a shard in a
+// container limited to 4 CPUs on a 192-CPU host ran 96 builds and test binaries at once, and the evidence tests failed on time bounds
+// that measured the starvation: a fixture build lock waited on for 180 s, Pi oracle runs cut off at the binary's timeout. GOMAXPROCS is
+// what Go sets from the container's CPU quota.
+func TestWorkersFollowTheCPUsTheProcessMayUse(t *testing.T) {
+	for procs, want := range map[int]int{1: 1, 2: 1, 4: 2, 8: 4} {
+		t.Run(strconv.Itoa(procs), func(t *testing.T) {
+			defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(procs))
+			if got := workers(); got != want {
+				t.Fatalf("workers() = %d with GOMAXPROCS %d, want %d", got, procs, want)
+			}
+		})
+	}
+}
+
+// TestRowsThatNameTheSameTestsButMapDifferentFilesDoNotShareARecord: a coverage record holds the executed statements of one row's mapped
+// files only, so two rows of a package that name the same evidence tests and cite files of that package (the ai providers/*.models.ts
+// rows) need different digests, or the record the last row stored would judge the others.
+func TestRowsThatNameTheSameTestsButMapDifferentFilesDoNotShareARecord(t *testing.T) {
+	root := t.TempDir()
+	for name, body := range map[string]string{
+		"lib/a.go": "package lib\n\nfunc A() {}\n", "lib/b.go": "package lib\n\nfunc B() {}\n",
+		"lib/a_test.go": "package lib\n\nimport \"testing\"\n\nfunc TestA(t *testing.T) { A() }\n",
+	} {
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(root, name)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	d := newDigester(root)
+	cited := []string{"lib/a.go", "lib/b.go"}
+	onA := result{Cited: cited, Hit: []string{"lib/a.go"}, Tests: []string{"lib#TestA"}}
+	onB := result{Cited: cited, Hit: []string{"lib/b.go"}, Tests: []string{"lib#TestA"}}
+	if d.of(onA, nil) == d.of(onB, nil) {
+		t.Fatal("rows that map different cited files share one digest, so one row's coverage record would judge the other")
+	}
+	first, second := d.of(onA, nil), d.of(onA, nil)
+	if first != second {
+		t.Fatal("the digest of one row is not stable")
+	}
+}
+
+// brokenGo puts a `go` first on PATH that fails with out whenever its arguments contain match, and otherwise runs the real go.
+func brokenGo(t *testing.T, match, out string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("the stand-in go is a shell script")
+	}
+	real, err := exec.LookPath("go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	script := "#!/bin/sh\ncase \"$*\" in *" + match + "*) echo '" + out + "' >&2; exit 1;; esac\nexec " + real + " \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(dir, "go"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+// TestInfrastructureFailuresAreNotFindingsAboutARow: a replay or build the machine failed (a full disk, a dead compiler) fails the check with
+// the real cause and leaves the row INFRASTRUCTURE, never MARKER-UNPROVEN; a mutation that merely does not compile stays "not killed".
+func TestInfrastructureFailuresAreNotFindingsAboutARow(t *testing.T) {
+	const marked = "package lib\n\nimport \"testing\"\n\n// pi: packages/fx/src/widget.ts\nfunc TestWidget(t *testing.T) {\n\tif (Widget{Name: \"a\"}).Hello() != \"hello a\" {\n\t\tt.Fatal(\"hello\")\n\t}\n}\n"
+	const mutant = `{"packages/fx/src/widget.ts":[{"file":"lib/widget.go","old":"\"hello \" + w.Name","new":"\"bye \" + w.Name"}]}`
+	for _, tc := range []struct{ name, match, out string }{
+		{"the mutant's build cache is on a full disk", "-overlay", "compile: write $WORK/b001/_pkg_.a: no space left on device"},
+		{"the compiler is killed during the mutant's build", "-overlay", "go: error obtaining buildID for go tool compile: signal: killed"},
+		{"the evidence binary cannot be linked on a full disk", "-coverpkg", "link: write $WORK/b001/exe/a.out: no space left on device"},
+	} {
+		brokenGo(t, tc.match, tc.out)
+		root := markerFixture(t, marked, mutant)
+		res, err := checkWith(root, true)
+		if err == nil || !strings.Contains(err.Error(), "infrastructure failure, not a PORT_MAP finding") || !strings.Contains(err.Error(), strings.Split(tc.out, ": ")[len(strings.Split(tc.out, ": "))-1]) {
+			t.Errorf("%s: err = %v, want the infrastructure cause named", tc.name, err)
+		}
+		for _, r := range res {
+			if strings.Contains(strings.Join(r.Reasons, ";"), "MARKER-UNPROVEN") {
+				t.Errorf("%s: row reported MARKER-UNPROVEN: %v", tc.name, r.Reasons)
+			}
+		}
+	}
+}
+
+func TestInfraFailureClassification(t *testing.T) {
+	exitErr := exec.Command("go", "tool", "no-such-tool-for-portmapcheck").Run()
+	if exitErr == nil {
+		t.Fatal("expected a failing go command")
+	}
+	for _, tc := range []struct {
+		name, out string
+		err       error
+		want      string
+	}{
+		{"success", "ok", nil, ""},
+		{"a failed assertion", "--- FAIL: TestWidget (0.00s)\n    widget_test.go:9: hello\nFAIL\n", exitErr, ""},
+		{"a failed assertion that printed a dial error", "--- FAIL: TestDial\n    dial tcp 127.0.0.1:1: connect: connection refused\nFAIL\n", exitErr, ""},
+		{"a mutation that does not compile", "# fixture/lib [fixture/lib.test]\nlib/widget.go:5:50: undefined: undefined\nFAIL\tfixture/lib [build failed]\n", exitErr, ""},
+		{"a full disk during the build", "# fixture/lib\ncompile: writing output: write /tmp/x/_pkg_.a: no space left on device\nFAIL\tfixture/lib [build failed]\n", exitErr, "compile: writing output: write /tmp/x/_pkg_.a: no space left on device"},
+		{"a full disk under a failing test", "--- FAIL: TestWidget\n    write /tmp/x: no space left on device\nFAIL\n", exitErr, "write /tmp/x: no space left on device"},
+		{"a killed compiler", "go: error obtaining buildID for go tool compile: signal: killed\n", exitErr, "go: error obtaining buildID for go tool compile: signal: killed"},
+		{"a module download that cannot connect", "go: downloading x v1.0.0\ndial tcp: lookup proxy.golang.org: no such host\n", exitErr, "dial tcp: lookup proxy.golang.org: no such host"},
+		{"the go binary cannot start", "", &exec.Error{Name: "go", Err: exec.ErrNotFound}, "exec: \"go\": executable file not found in $PATH"},
+	} {
+		if got := infraFailure(tc.out, tc.err); got != tc.want {
+			t.Errorf("%s: infraFailure = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+// TestNoCacheForcesEveryRowToRun: with a cached green record already on disk under build/portmap-coverage, a normal run replays it
+// without invoking the evidence test, while -no-cache ignores the cache, runs the evidence test again, reports 0 cached / N run, and
+// refreshes the cache entry.
+func TestNoCacheForcesEveryRowToRun(t *testing.T) {
+	runsFile := filepath.Join(t.TempDir(), "runs.log")
+	body := "package lib\n\nimport (\n\t\"os\"\n\t\"testing\"\n)\n\nfunc TestWidget(t *testing.T) {\n" +
+		"\tf, err := os.OpenFile(" + strconv.Quote(runsFile) + ", os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)\n" +
+		"\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n" +
+		"\t_, _ = f.WriteString(\"x\\n\")\n" +
+		"\t_ = f.Close()\n" +
+		"\tif (Widget{Name: \"a\"}).Hello() != \"hello a\" {\n\t\tt.Fatal(\"hello\")\n\t}\n}\n"
+	root := coverageFixture(t, body)
+
+	bin := filepath.Join(t.TempDir(), "portmapcheck")
+	build := exec.Command("go", "build", "-o", bin, ".")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build portmapcheck: %v\n%s", err, out)
+	}
+
+	runCLI := func(args ...string) (string, error) {
+		cmd := exec.Command(bin, append([]string{"-root", root}, args...)...)
+		var out bytes.Buffer
+		cmd.Stdout = &out
+		cmd.Stderr = &out
+		err := cmd.Run()
+		return out.String(), err
+	}
+
+	countRuns := func() int {
+		b, err := os.ReadFile(runsFile)
+		if err != nil {
+			return 0
+		}
+		return bytes.Count(b, []byte("\n"))
+	}
+
+	// 1. Cold run: invokes the evidence test once and writes build/portmap-coverage/<digest>.json.
+	out1, err := runCLI()
+	if err != nil {
+		t.Fatalf("cold run failed: %v\n%s", err, out1)
+	}
+	if !strings.Contains(out1, "portmap: 1 rows: 0 cached, 1 run;") {
+		t.Fatalf("cold run summary mismatch:\n%s", out1)
+	}
+	if got := countRuns(); got != 1 {
+		t.Fatalf("cold run evidence invocations = %d, want 1", got)
+	}
+
+	// 2. Warm run without -no-cache: replays the cached entry without invoking the evidence test.
+	out2, err := runCLI()
+	if err != nil {
+		t.Fatalf("warm run failed: %v\n%s", err, out2)
+	}
+	if !strings.Contains(out2, "portmap: 1 rows: 1 cached, 0 run;") {
+		t.Fatalf("warm run summary mismatch:\n%s", out2)
+	}
+	if got := countRuns(); got != 1 {
+		t.Fatalf("warm run should not re-invoke evidence test: got %d invocations, want 1", got)
+	}
+
+	// 3. Forced run with -no-cache: ignores the cache entry on disk, invokes the evidence test again, and reports 0 cached, 1 run.
+	out3, err := runCLI("-no-cache")
+	if err != nil {
+		t.Fatalf("-no-cache run failed: %v\n%s", err, out3)
+	}
+	if !strings.Contains(out3, "portmap: 1 rows: 0 cached, 1 run;") {
+		t.Fatalf("-no-cache summary mismatch:\n%s", out3)
+	}
+	if got := countRuns(); got != 2 {
+		t.Fatalf("-no-cache run evidence invocations = %d, want 2", got)
 	}
 }

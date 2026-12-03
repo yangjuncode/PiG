@@ -1,28 +1,33 @@
 // 中文导读：交互模式编辑器组件。
 package codingagent
 
+// Ports packages/coding-agent/src/modes/interactive/interactive-mode.ts (handleOpenExternalEditor, toggleToolOutputExpansion).
+
 import (
 	"context"
+	"errors"
 
 	"github.com/MichaelKinsy/PiG/tui"
 )
 
 func (m *InteractiveMode) openExternalEditor(ctx context.Context) {
-	m.openExternalEditorBuffer(ctx, m.externalEditorCommand(), m.editor.GetExpandedText(), m.editor.SetText)
+	m.openExternalEditorBuffer(ctx, m.externalEditorCommand(), m.editor.GetExpandedText(), m.editor.SetText, m.showStatus)
 }
 
 // openExternalEditorBuffer hands terminal input and output to the child off the UI loop. Completion returns to the owner loop and only a successful edit replaces the caller's buffer.
-func (m *InteractiveMode) openExternalEditorBuffer(ctx context.Context, command, initial string, apply func(string)) {
+func (m *InteractiveMode) openExternalEditorBuffer(ctx context.Context, command, initial string, apply func(string), report func(message string)) {
 	if m.externalEditorActive {
 		return
 	}
 	m.externalEditorActive = true
+	// The stop for the editor is its own transaction of the terminal: the writes of other goroutines wait behind it and run after it.
+	endStop := m.holdTerminalStop()
 	if m.surface != nil {
 		// pig additive (D91): the frontend session keeps its frames while
 		// the editor owns the terminal and learns of the handoff.
 		m.surface.Suspend()
 	} else {
-		m.tuiInst.Stop()
+		m.tuiInst.StopWithOptions(tui.StopOptions{ExitTerminal: true})
 	}
 	if m.inputReader != nil {
 		m.inputReader.pause()
@@ -32,6 +37,7 @@ func (m *InteractiveMode) openExternalEditorBuffer(ctx context.Context, command,
 		m.rawRestore = nil
 		m.rawDrain = nil
 	}
+	endStop()
 	ownerCtx := m.runCtx
 	if ownerCtx == nil {
 		ownerCtx = ctx
@@ -43,7 +49,7 @@ func (m *InteractiveMode) openExternalEditorBuffer(ctx context.Context, command,
 			if ownerCtx.Err() != nil {
 				return
 			}
-			restore, drain, rawErr := tui.EnterRawModeWithDrain()
+			restore, drain, rawErr := m.startTerminal(m.altScreen != nil)
 			if rawErr != nil {
 				m.exitIfDeadTerminal(rawErr)
 				m.failInputLoop(rawErr)
@@ -53,6 +59,10 @@ func (m *InteractiveMode) openExternalEditorBuffer(ctx context.Context, command,
 			m.rawDrain = drain
 			if runErr == nil && ctx.Err() == nil {
 				apply(result)
+			}
+			var failure *ExternalEditorFailure
+			if errors.As(runErr, &failure) && ctx.Err() == nil && report != nil {
+				report(failure.Message)
 			}
 			if m.surface != nil {
 				// pig additive (D91): the frame after the handoff carries
@@ -98,7 +108,7 @@ func (m *InteractiveMode) setAllToolsExpanded(expanded bool) {
 	if notify != nil {
 		notify()
 	}
-	for _, container := range []*tui.Container{m.loadedResourcesContainer, m.chatContainer} {
+	for _, container := range []*tui.Container{m.loadedResourcesContainer, m.chatContainer, m.pendingMessagesContainer} {
 		if container == nil {
 			continue
 		}

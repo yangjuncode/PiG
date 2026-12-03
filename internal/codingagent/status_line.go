@@ -18,6 +18,7 @@ import (
 	"github.com/MichaelKinsy/PiG/ai"
 	"github.com/MichaelKinsy/PiG/internal/jsnumber"
 	"github.com/MichaelKinsy/PiG/internal/jsstring"
+	"github.com/MichaelKinsy/PiG/internal/jsstring/localecompare"
 	"github.com/MichaelKinsy/PiG/internal/nodepath"
 	"github.com/MichaelKinsy/PiG/internal/nodespawn"
 	"github.com/MichaelKinsy/PiG/tui"
@@ -43,13 +44,15 @@ type FooterComponent struct {
 
 	mu sync.RWMutex
 
-	model                  *ai.Model
-	agentName              string
-	timings                *agent.Recorder
-	contextTokens          int // last turn's total tokens (input+output+cacheRead+cacheWrite) for context%
-	contextUnknown         bool
-	projectedContextWindow int
-	working                bool
+	model                   *ai.Model
+	agentName               string
+	timings                 *agent.Recorder
+	contextTokens           int // last turn's total tokens (input+output+cacheRead+cacheWrite) for context%
+	promptContextTokens     int // prompt-only tokens (input+cacheRead+cacheWrite+trailing) for frontend.ContextUsage
+	contextUnknown          bool
+	projectedContextWindow  int
+	compactionReserveTokens int // reserveTokens for auto-compaction threshold calculation; 0 = unset
+	working                 bool
 
 	// usageTotals reads the session's all-entry usage totals on each render,
 	// as upstream footer.ts sums every session entry's stored usage.
@@ -245,6 +248,13 @@ func (s *FooterComponent) SetExtensionStatus(key, text string) {
 	s.Invalidate()
 }
 
+// ClearExtensionStatuses removes every keyed status entry and draws the footer again, as Pi's resetExtensionUI does
+// (footerDataProvider.clearExtensionStatuses, footer.invalidate).
+func (s *FooterComponent) ClearExtensionStatuses() {
+	s.FooterDataProvider.ClearExtensionStatuses()
+	s.Invalidate()
+}
+
 // SetTurnContextUsage records the latest usage for the context-window column.
 // Token and cost totals come from the usage totals source instead.
 func (s *FooterComponent) SetTurnContextUsage(u *ai.Usage) {
@@ -257,6 +267,7 @@ func (s *FooterComponent) SetTurnContextUsage(u *ai.Usage) {
 	// estimateContextTokens → calculateContextTokens(lastAssistant.usage)
 	// = usage.totalTokens || (input + output + cacheRead + cacheWrite).
 	s.contextTokens = u.Input + u.Output + u.CacheRead + u.CacheWrite
+	s.promptContextTokens = u.Input + u.CacheRead + u.CacheWrite
 	s.mu.Unlock()
 	s.Invalidate()
 }
@@ -266,6 +277,7 @@ func (s *FooterComponent) SetTurnContextUsage(u *ai.Usage) {
 func (s *FooterComponent) ResetContextUsage() {
 	s.mu.Lock()
 	s.contextTokens = 0
+	s.promptContextTokens = 0
 	s.mu.Unlock()
 	s.Invalidate()
 }
@@ -338,43 +350,47 @@ type footerSnapshot struct {
 // footerDataLocked snapshots the footer's inputs; the caller holds s.mu.
 func (s *FooterComponent) footerDataLocked(totals footerUsageTotals, routed *RoutedModelSelection, snap footerSnapshot) footerData {
 	return footerData{
-		model:                  s.model,
-		agentName:              s.agentName,
-		sessionName:            s.name,
-		cwd:                    snap.cwd,
-		gitBranch:              snap.gitBranch,
-		usage:                  totals,
-		routed:                 routed,
-		contextTokens:          s.contextTokens,
-		contextUnknown:         s.contextUnknown,
-		projectedContextWindow: s.projectedContextWindow,
-		timings:                s.timings,
-		working:                s.working,
-		thinkingLevel:          s.thinkingLevel,
-		autoCompactEnabled:     s.autoCompactEnabled,
-		providerCount:          snap.providerCount,
-		usingSubscription:      s.usingSubscription,
-		extensionStatuses:      snap.extensionStatuses,
+		model:                   s.model,
+		agentName:               s.agentName,
+		sessionName:             s.name,
+		cwd:                     snap.cwd,
+		gitBranch:               snap.gitBranch,
+		usage:                   totals,
+		routed:                  routed,
+		contextTokens:           s.contextTokens,
+		promptContextTokens:     s.promptContextTokens,
+		contextUnknown:          s.contextUnknown,
+		projectedContextWindow:  s.projectedContextWindow,
+		compactionReserveTokens: s.compactionReserveTokens,
+		timings:                 s.timings,
+		working:                 s.working,
+		thinkingLevel:           s.thinkingLevel,
+		autoCompactEnabled:      s.autoCompactEnabled,
+		providerCount:           snap.providerCount,
+		usingSubscription:       s.usingSubscription,
+		extensionStatuses:       snap.extensionStatuses,
 	}
 }
 
 // footerData is the snapshot of all data needed to render the footer.
 // Passed to renderFooter as a value so the free function can be tested.
 type footerData struct {
-	model                  *ai.Model
-	agentName              string
-	sessionName            string
-	cwd                    string
-	gitBranch              string
-	usage                  footerUsageTotals
-	routed                 *RoutedModelSelection
-	contextTokens          int // last turn's total tokens for context% (not cumulative)
-	contextUnknown         bool
-	projectedContextWindow int
-	timings                *agent.Recorder
-	working                bool
-	thinkingLevel          string
-	autoCompactEnabled     bool
+	model                   *ai.Model
+	agentName               string
+	sessionName             string
+	cwd                     string
+	gitBranch               string
+	usage                   footerUsageTotals
+	routed                  *RoutedModelSelection
+	contextTokens           int // last turn's total tokens for context% (not cumulative)
+	promptContextTokens     int // prompt-only tokens for frontend.ContextUsage
+	contextUnknown          bool
+	projectedContextWindow  int
+	compactionReserveTokens int // effective compaction reserveTokens for frontend.ContextUsage
+	timings                 *agent.Recorder
+	working                 bool
+	thinkingLevel           string
+	autoCompactEnabled      bool
 	// providerCount is the number of authenticated+reachable providers.
 	// When >1, the model line shows "(provider) model" instead of just "model".
 	// Mirrors upstream footer.ts:165-170 / footer-data-provider.ts.
@@ -603,7 +619,7 @@ func footerExtensionStatuses(statuses map[string]string) []string {
 		return nil
 	}
 	keys := slices.Collect(maps.Keys(statuses))
-	collator := jsstring.NewCollator()
+	collator := localecompare.NewCollator()
 	slices.SortStableFunc(keys, func(a, b string) int { return collator.CompareString(a, b) })
 	parts := make([]string, len(keys))
 	for i, key := range keys {
@@ -716,11 +732,11 @@ func formatTokens(n int) string {
 	case n < 10_000:
 		return jsstring.ToFixed(float64(n)/1_000, 1) + "k"
 	case n < 1_000_000:
-		return strconv.Itoa(int(jsnumber.Round(float64(n)/1_000))) + "k"
+		return strconv.Itoa(int(jsnumber.Round(float64(n)/1_000))) + "k" //portlint:allow numbers n is an int in [10_000,1_000_000) (or >=10_000_000), so the rounded quotient is finite and below 2^63: int() is exact (node differential over 39062 counts incl. rounding boundaries and 2^53)
 	case n < 10_000_000:
 		return jsstring.ToFixed(float64(n)/1_000_000, 1) + "M"
 	default:
-		return strconv.Itoa(int(jsnumber.Round(float64(n)/1_000_000))) + "M"
+		return strconv.Itoa(int(jsnumber.Round(float64(n)/1_000_000))) + "M" //portlint:allow numbers n is an int in [10_000,1_000_000) (or >=10_000_000), so the rounded quotient is finite and below 2^63: int() is exact (node differential over 39062 counts incl. rounding boundaries and 2^53)
 	}
 }
 
@@ -739,13 +755,15 @@ func dim(s string) string {
 // are \x1b[1m<warning>text\x1b[39m\x1b[22m.
 func boldWarning(s string) string {
 	th := tui.ActiveTheme()
-	return "\x1b[1m" + th.Warning + s + "\x1b[39m" + tui.SGRBoldDimReset
+	return tui.ChalkBold(th.Warning + s + "\x1b[39m")
 }
 
 // stripANSI removes ANSI escape sequences (delegates to widthx.StripAnsi).
 func stripANSI(s string) string { return widthx.StripAnsi(s) }
 
 // resolveGitBranchFromPaths reads the bound HEAD, asking Git only for a reftable placeholder, as FooterDataProvider.resolveGitBranchSync does.
+//
+// Ports packages/coding-agent/src/core/footer-data-provider.ts (resolveGitBranchSync and resolveBranchWithGitSync).
 func resolveGitBranchFromPaths(paths gitPaths) string {
 	content, err := os.ReadFile(paths.headPath)
 	if err != nil {
@@ -789,13 +807,30 @@ func gitBranchCommand(ctx context.Context, repoDir string) *exec.Cmd {
 // SetContextUsage stores the Session projection estimate outside the render path.
 // Nil tokens indicate unknown usage after compaction until a valid response.
 func (s *FooterComponent) SetContextUsage(tokens *int, contextWindow int) {
+	s.SetContextUsageDetail(tokens, nil, contextWindow)
+}
+
+// SetContextUsageDetail stores the Session projection estimate including additive prompt-only tokens.
+func (s *FooterComponent) SetContextUsageDetail(tokens, promptTokens *int, contextWindow int) {
 	s.mu.Lock()
 	s.contextUnknown = tokens == nil && contextWindow > 0
 	s.projectedContextWindow = contextWindow
 	s.contextTokens = 0
+	s.promptContextTokens = 0
 	if tokens != nil {
 		s.contextTokens = *tokens
 	}
+	if promptTokens != nil {
+		s.promptContextTokens = *promptTokens
+	}
+	s.mu.Unlock()
+	s.Invalidate()
+}
+
+// SetCompactionReserveTokens records the effective compaction reserveTokens for frontend threshold reporting.
+func (s *FooterComponent) SetCompactionReserveTokens(reserve int) {
+	s.mu.Lock()
+	s.compactionReserveTokens = reserve
 	s.mu.Unlock()
 	s.Invalidate()
 }

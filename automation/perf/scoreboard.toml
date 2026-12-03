@@ -41,6 +41,9 @@ run = "^TestCompactionPreparePerEntryAllocationGate$"
 pkg = "./coding/extension/host/subprocess"
 run = "^TestExtensionEventRoundTripAllocationGate$"
 [[measure]]
+pkg = "./coding/cli"
+run = "^TestStartupAllocationBudgetRealModel$"
+[[measure]]
 pkg = "./test/perfgate"
 run = "."
 [[measure]]
@@ -107,6 +110,26 @@ gates = [
 ]
 
 [[metric]]
+id = "startup.print_real_model"
+area = "startup"
+title = "Print mode (-p) round trip, model resolved through the catalog (API key, OAuth, OpenAI-compatible, default model), whole process"
+impact = 4
+owner = "go-native-perf"
+target = "under 10,000 allocations and 2 MB allocated for every provider shape, as the faux path"
+basis = "The resolution of --model reads the one provider's models and its credential, as startup.print does for the faux provider; Pi resolves the model over the registry's list without copying it."
+gates = [
+  { ratchet = "process.print_real_model.api_key.allocs" },
+  { ratchet = "process.print_real_model.api_key.bytes" },
+  { ratchet = "process.print_real_model.oauth.allocs" },
+  { ratchet = "process.print_real_model.oauth.bytes" },
+  { ratchet = "process.print_real_model.openai_compatible.allocs" },
+  { ratchet = "process.print_real_model.openai_compatible.bytes" },
+  { ratchet = "process.print_real_model.default_model.allocs" },
+  { ratchet = "process.print_real_model.default_model.bytes" },
+  { test = "coding/cli:TestStartupAllocationBudgetRealModel" },
+]
+
+[[metric]]
 id = "startup.rpc"
 area = "startup"
 title = "RPC mode start and stop with no prompt"
@@ -130,7 +153,8 @@ basis = "Spawning a child and exchanging one registration frame costs a fork/exe
 gates = [
   { test = "coding/extension/host/subprocess:TestNodeRuntimeMaterializesOncePerContentHash" },
   { test = "coding/extension/host/subprocess:TestNodeJitiCachePersistsWithoutStaleSource" },
-  { test = "coding/extension/pigsdk:TestBundleHashStreamsTheWholeFileDigest" },
+  { test = "coding/extension/pigsdk:TestWarmBundleCheckDecodesNothing" },
+  { test = "coding/extension:TestMarshalModelObjectsConvertsALongListConcurrently" },
   { missing = "host allocations, bytes and frames per extension spawn (Go and Node cells), and the ten-extension start", route = "go-native-perf" },
   { missing = "ten-extension start time on the cluster with the exact-CV gate", route = "k8s-bench" },
 ]
@@ -149,6 +173,26 @@ gates = [
   { ratchet = "binary.pig.darwin_arm64.bytes" },
   { ratchet = "binary.pig.windows_amd64.bytes" },
   { test = "coding/extension/host/subprocess:TestNodeRuntimeArchiveSizeBudget" },
+]
+
+[[metric]]
+id = "binary.headless"
+area = "startup"
+title = "Headless embed binary size (examples/headless: session API, MCP, one provider), plain and with every strip tag but mcp, per release platform"
+impact = 2
+owner = "go-native-perf"
+target = "no terminal editor, word dictionary or announcement image in a program that draws no terminal; under 31 MB with the strip tags on linux/amd64"
+basis = "An embedder that runs MCP tools and one provider needs the session loop, the MCP client and TLS. A Rust or C build of the same would not carry the terminal editor, the dictionaries behind it or the Node runtime archive."
+gates = [
+  { ratchet = "binary.headless.default.linux_amd64.bytes" },
+  { ratchet = "binary.headless.default.linux_arm64.bytes" },
+  { ratchet = "binary.headless.default.darwin_arm64.bytes" },
+  { ratchet = "binary.headless.default.windows_amd64.bytes" },
+  { ratchet = "binary.headless.stripped.linux_amd64.bytes" },
+  { ratchet = "binary.headless.stripped.linux_arm64.bytes" },
+  { ratchet = "binary.headless.stripped.darwin_arm64.bytes" },
+  { ratchet = "binary.headless.stripped.windows_amd64.bytes" },
+  { test = "test/perfgate:TestHeadlessEmbedBinarySizeGate" },
 ]
 
 [[metric]]
@@ -360,6 +404,7 @@ gates = [
   { test = "coding/extension/host/subprocess:TestToolCallSubprocessHandlersShareTheEventEncodingUntilAnInputEdit" },
   { test = "coding/extension/host/subprocess:TestKeptProjectionEncodesAsTheWholePreview" },
   { test = "coding:TestBoundaryPreviewHandsGoHandlersCopiesOfTheSessionsMessages" },
+  { test = "internal/boundarywire:TestJoinedSharesTheEncodingOfTheSameParts" },
 ]
 
 [[metric]]
@@ -410,7 +455,29 @@ gates = [
   { ratchet = "extension.dispatch.host_wakes" },
   { test = "coding/extension/host/subprocess:TestNodeProviderSocketFrameCopyIsLinear" },
   { test = "coding/extension/host/subprocess:TestFrameBufferReuseKeepsLengthAndSkipsOversizedFrames" },
+  { test = "coding/extension/host/subprocess:TestParseResponseFrameAgreesWithTheFullDecode" },
+  { test = "coding/extension/host/subprocess:TestRequestIDsAreUniqueAcrossChunks" },
+  { test = "coding/extension/host/subprocess:TestResponseChannelsNeverCrossRequests" },
   { missing = "crossings per agent turn per loaded extension (frames each way) in isolated and packed cells", route = "go-native-perf" },
+]
+
+[[metric]]
+id = "extension.message_update"
+area = "extensions"
+title = "One streamed message_update dispatched to a subscribing TypeScript extension, host side, per update and subscriber (an RPC turn over a 24-delta faux stream with 1 and 4 subscribers, less the same turn with agent_end subscribers)"
+impact = 5
+owner = "go-native-perf"
+target = "under 50 allocations and 4 KB per update and subscriber at four subscribers"
+basis = "Pi hands every handler the same objects, so a host that encodes an unchanged payload once and pushes only changed state pays, per subscriber, one small frame and its reply: the state the extension already holds is not read, encoded and compared again before each of 2,000 deltas."
+gates = [
+  { ratchet = "process.rpc_message_update_ext1.allocs" },
+  { ratchet = "process.rpc_message_update_ext1.bytes" },
+  { ratchet = "process.rpc_message_update_ext4.allocs" },
+  { ratchet = "process.rpc_message_update_ext4.bytes" },
+  { test = "coding:TestRunSystemPromptFollowsEveryInput" },
+  { test = "coding:TestRunSystemPromptIsNotRebuiltForUnchangedInputs" },
+  { test = "coding:TestSystemPromptOptionsKeyTracksTheBaseOptions" },
+  { test = "coding/extension/host/subprocess:TestSnapshotEncodesSystemPromptOptionsOncePerKey" },
 ]
 
 # ---------------------------------------------------------------- sessions
@@ -428,7 +495,8 @@ gates = [
   { ratchet = "session.load_line.bytes" },
   { ratchet = "session.load_line.retained_bytes" },
   { test = "internal/codingagent:TestCachePriceBindingWithoutMissesDoesNotReparseHistory" },
-  { branch = "perf-session", path = "internal/codingagent/session_index_test.go" },
+  { test = "internal/codingagent:TestIDIndexMatchesAMap" },
+  { test = "internal/codingagent:TestIDArenaRoundTrips" },
 ]
 
 [[metric]]
@@ -444,7 +512,8 @@ gates = [
   { ratchet = "session.turn.bytes" },
   { ratchet = "session.turn.allocs_per_existing_entry" },
   { ratchet = "session.turn.bytes_per_existing_entry" },
-  { branch = "perf-session", path = "internal/codingagent/session_branch_cache_test.go" },
+  { ratchet = "session.context_copy.allocs_per_entry" },
+  { ratchet = "session.context_copy.bytes_per_entry" },
 ]
 
 [[metric]]
@@ -456,8 +525,12 @@ owner = "perf-session"
 target = "resume RSS under 100 MB at 3M tokens; per-turn work independent of length"
 basis = "With an offset index, resume memory is the index plus the active context; the per-turn bound follows from session.turn."
 gates = [
-  { branch = "perf-session", path = "internal/codingagent/sessiongen" },
-  { missing = "resume and turn at generated 1M and 3M-token sessions: live heap, allocations and peak RSS", route = "perf-session" },
+  { ratchet = "session.long.resume_allocs_per_line" },
+  { ratchet = "session.long.resume_heap_bytes" },
+  { ratchet = "session.long.first_turn_heap_bytes" },
+  { ratchet = "session.long.turn_allocs" },
+  { ratchet = "session.long.turn_allocs_growth" },
+  { ratchet = "session.long.turn_bytes_per_existing_entry" },
 ]
 
 [[metric]]
@@ -535,14 +608,16 @@ title = "Memory at ready (RSS and PSS, rpi's metric) beside peak RSS: interactiv
 impact = 4
 owner = "go-native-perf"
 target = "RSS at ready under 15 MB interactive and under 12 MB RPC; peak at most a fifth above ready"
-basis = "rpi, a Rust port of Pi, self-reports 12.0 MiB RSS at ready (Windows 11, its author's benchmark): a different machine and OS, so the target stands until the same-machine run of the comparison protocol replaces it."
+basis = "rpi, a Rust port of Pi, self-reports 12.0 MiB RSS at ready (Windows 11, its author's benchmark): a different machine and OS, so the target stands until the same-machine run of the comparison protocol replaces it. The ratchet gates anonymous memory at ready (the heap, stacks and written data pig itself holds), by the owner's decision: RSS and PSS also count every page of the pig binary the kernel has in its page cache, which varied from 38 to 42 MB of an RPC start's 42-48 MB RSS on one idle machine while the anonymous 3.8-3.9 MB did not, so a ceiling on them failed with no change to pig. RSS, PSS and the peak RSS are recorded beside it, not gated."
 gates = [
-  { ratchet = "process.interactive_first_frame.rss_bytes_at_ready" },
-  { ratchet = "process.interactive_first_frame.pss_bytes_at_ready" },
-  { ratchet = "process.interactive_first_frame.max_rss_bytes" },
-  { ratchet = "process.rpc_ready.rss_bytes" },
-  { ratchet = "process.rpc_ready.pss_bytes" },
-  { ratchet = "process.rpc_ready.max_rss_bytes" },
+  { ratchet = "process.interactive_first_frame.anon_bytes_at_ready" },
+  { measured = "process.interactive_first_frame.rss_bytes_at_ready" },
+  { measured = "process.interactive_first_frame.pss_bytes_at_ready" },
+  { measured = "process.interactive_first_frame.max_rss_bytes" },
+  { ratchet = "process.rpc_ready.anon_bytes" },
+  { measured = "process.rpc_ready.rss_bytes" },
+  { measured = "process.rpc_ready.pss_bytes" },
+  { measured = "process.rpc_ready.max_rss_bytes" },
   { ratchet = "process.print.max_rss_bytes" },
   { ratchet = "process.rpc_turn.max_rss_bytes_at_22_turns" },
   { missing = "steady RSS after a long idle interactive session (scavenger returns memory)", route = "go-native-perf" },
@@ -601,7 +676,7 @@ owner = "xlang-bench (requested)"
 target = "per-session memory (PSS at ready plus growth per turn) under 16 MB, at least 60 idle RPC sessions per GB"
 basis = "Sessions per GB follow from per-session PSS; rpi's self-reported 12 MiB RSS at ready plus a turn's growth gives the 16 MB figure, and the same-machine sweep replaces it."
 gates = [
-  { ratchet = "process.rpc_ready.pss_bytes" },
+  { measured = "process.rpc_ready.pss_bytes" },
   { missing = "sessions-per-host sweep with cgroup accounting", route = "xlang-bench (requested)" },
 ]
 
@@ -699,10 +774,8 @@ route = "go-native-perf"
 [[resource]]
 name = "Session memory (resident entries, active branch copies, decoded message cache)"
 growth = "resident memory proportional to the session file; per-turn copies proportional to the branch"
-tests = []
+tests = ["internal/codingagent:TestSessionLongGate"]
 gates = ["session.load_line.retained_bytes", "session.turn.bytes_per_existing_entry", "process.rpc_turn.heap_live_growth_bytes"]
-missing = "resume of a generated 300 MiB session under a live-heap ceiling (perf-session's session_index_test heap bound, not in this tree)"
-route = "perf-session"
 
 [[resource]]
 name = "TUI transcript and render caches"
@@ -983,11 +1056,11 @@ techniques = []
 route = "go-native-perf"
 
 [[plan]]
-gap = "Per-turn work grows with the session: 5 allocations and 850 bytes per existing entry per turn (session.turn); checkCompaction rebuilds the session projection and the context deep-copies its messages every turn."
-plan = "Land the perf-session lane's cached active branch, then cache the projection and the context messages per leaf and extend them on append; gate allocations per delta at turn 3,500 equal to turn 50."
-gain = "a 43,000-entry session drops from about 37 MB and 215,000 allocations per turn to the constant session.turn cost"
+gap = "A turn's allocations no longer grow with the session (about 72 at 200 entries and at 14,000, session.turn), but its bytes still grow by about 32 per existing entry: the request's context slice is copied each turn."
+plan = "Hand the model call a shared, copy-on-write view of the cached context messages instead of a copy of the slice (the transcript is immutable once appended), so the bytes per turn stop growing too."
+gain = "a 43,000-entry session drops another 1.4 MB per turn, to the constant session.turn cost"
 techniques = ["T5"]
-route = "perf-session (land), go-native-perf (projection cache, turn-3,500 gate)"
+route = "go-native-perf"
 
 [[plan]]
 gap = "Interactive start allocates about 96,000 objects and 22 MB and holds 58 MB RSS at the first frame, against print mode's 34,800 and rpi's self-reported 12 MiB at ready (process.interactive_first_frame): the model catalog materialized and deep-cloned for provider info (28,000 profiled start allocations) The lazy JSON-schema compile, the typed grammar snapshot decoder and the per-language grammar decode on first use (the start decodes 385 allocations and 2.3 MB of grammar, tui.hljs_grammar_load) have landed."
@@ -997,11 +1070,11 @@ techniques = ["T2", "T8", "T9"]
 route = "go-native-perf"
 
 [[plan]]
-gap = "A loaded session retains about 1,840 bytes per JSONL line, about four times the line (session.load_line.retained_bytes)."
-plan = "Land perf-session's indexed loader (offset index plus bounded LRUs), then lower the ceilings to its counts."
-gain = "retained bytes per line to under 64: a session of 100,000 lines holds about 6 MB instead of about 184 MB"
+gap = "A loaded session retains about 79 bytes per JSONL line (session.load_line.retained_bytes): a 32-byte slot, a 16-byte cold part (file offset, size, hash), the id index cell and the id arena."
+plan = "Move the assistant tree facts out of the slot into a sparse paged table, derive a line's offset from its neighbour's where the file is contiguous, and drop the per-slot cold reference for file-backed sessions."
+gain = "retained bytes per line to under 64: a session of 100,000 lines holds about 6 MB"
 techniques = []
-route = "perf-session (land)"
+route = "perf-session"
 
 [[plan]]
 gap = "Streaming Markdown re-lexes the whole message on every token: 289 allocations per token averaged over a 200-token message, and the average grows by 135 for each further 100 tokens (tui.stream_frame), so one frame costs about 2.7 allocations per token already in the message: about 5,400 at token 2,000."

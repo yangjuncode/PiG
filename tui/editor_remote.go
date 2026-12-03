@@ -40,6 +40,8 @@ type editorRemoteState struct {
 	frame           []string
 	frameWidth      int
 	wantsKeyRelease bool
+	// capturesViewportInput is the remote component's capturesViewportInput as its latest frame reported it.
+	capturesViewportInput bool
 	// expanded is the component's getExpandedText for the mirrored text.
 	expanded        string
 	expandedFor     string
@@ -165,6 +167,14 @@ func (e *Editor) AsBase(fn func()) {
 // forwards reports whether the host's editor operations go to the remote.
 func (e *Editor) forwards() bool { return e.remote != nil && !e.inBase }
 
+// refreshDelegatedRemote asks a delegated remote component to re-render when the host base editor's
+// state (such as an async autocomplete popup or completion) changed outside a direct AsBase call.
+func (e *Editor) refreshDelegatedRemote() {
+	if e.IsDelegated() && !e.inBase {
+		e.remote.remote.StateChanged()
+	}
+}
+
 // Remote returns the installed remote, or nil.
 func (e *Editor) Remote() EditorRemote {
 	if e.remote == nil {
@@ -187,6 +197,13 @@ func (e *Editor) SetRemoteFrame(lines []string, width int, wantsKeyRelease bool)
 	e.remote.frameWidth = width
 	e.remote.wantsKeyRelease = wantsKeyRelease
 	e.Invalidate()
+}
+
+// SetRemoteCapturesViewportInput records the remote component's capturesViewportInput (Component.capturesViewportInput) for the frame that follows.
+func (e *Editor) SetRemoteCapturesViewportInput(captures bool) {
+	if e.remote != nil {
+		e.remote.capturesViewportInput = captures
+	}
 }
 
 // ApplyRemoteChange mirrors the remote's text (its onChange) and the same
@@ -318,6 +335,10 @@ func NewAutocompleteQuery(provider AutocompleteProvider, lines []string, cursorL
 	}
 	return query
 }
+
+// AwaitsIO reports whether RunResult waits for work Pi awaits off the loop (a command's Promise-returning argument completer, the fd search):
+// the answer cannot settle in the microtask checkpoint after the read that asked.
+func (q *RemoteSuggestionQuery) AwaitsIO() bool { return q.argumentTask != nil || q.fileTask != nil }
 
 // RunResult awaits the query and preserves callback errors for its caller.
 func (q *RemoteSuggestionQuery) RunResult(ctx context.Context) (*AutocompleteSuggestions, error) {

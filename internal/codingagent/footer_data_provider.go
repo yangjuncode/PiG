@@ -12,6 +12,8 @@ import (
 // FooterDataProvider is the data a footer reads about its surroundings (footer-data-provider.ts FooterDataProvider): the working directory and
 // the git branch of the repository bound to it, the statuses extensions set, the number of available providers, and the branch-change
 // subscribers. A footer built with NewFooterComponentForSession shares one provider with the host that feeds it.
+//
+// Ports packages/coding-agent/src/core/footer-data-provider.ts (FooterDataProvider).
 type FooterDataProvider struct {
 	mu                sync.RWMutex
 	cwd               string
@@ -86,7 +88,7 @@ func (d *FooterDataProvider) GetExtensionStatuses() map[string]string {
 	return maps.Clone(d.extensionStatuses)
 }
 
-// SetExtensionStatus sets, or with empty text clears, a keyed status entry (setExtensionStatus, clearExtensionStatuses).
+// SetExtensionStatus sets, or with empty text clears, a keyed status entry (setExtensionStatus).
 func (d *FooterDataProvider) SetExtensionStatus(key, text string) {
 	d.mu.Lock()
 	if text == "" {
@@ -94,6 +96,13 @@ func (d *FooterDataProvider) SetExtensionStatus(key, text string) {
 	} else {
 		d.extensionStatuses[key] = text
 	}
+	d.mu.Unlock()
+}
+
+// ClearExtensionStatuses removes every extension status (clearExtensionStatuses).
+func (d *FooterDataProvider) ClearExtensionStatuses() {
+	d.mu.Lock()
+	clear(d.extensionStatuses)
 	d.mu.Unlock()
 }
 

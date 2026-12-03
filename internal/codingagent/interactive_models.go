@@ -1,6 +1,8 @@
 // 中文导读：交互模式的模型选择与刷新。
 package codingagent
 
+// Ports packages/coding-agent/src/modes/interactive/interactive-mode.ts (showModelSelector, showModelsSelector, cycleModel).
+
 import (
 	"context"
 	"errors"
@@ -39,6 +41,25 @@ func (m *InteractiveMode) scopedModelItems(items []tui.ModelSelectorItem) []tui.
 type modelSelectorRuntime struct {
 	m        *InteractiveMode
 	registry *ModelRegistry
+	// ctx is the lifetime of the selector's caller: the selector's refresh ends with it.
+	ctx context.Context
+}
+
+// StartModelSelectorTask is where Pi's unawaited `void this.refreshModels()` (model-selector.ts:162) lives in the interactive mode: an owned background task that ends when the selector's caller or the session shuts down, and that the session's shutdown joins with the other background tasks. A mode that is already shutting down admits none.
+func (r modelSelectorRuntime) StartModelSelectorTask(refresh func(context.Context)) bool {
+	background := r.m.backgroundCtx
+	if background != nil && background.Err() != nil {
+		return false
+	}
+	ctx, cancel := context.WithCancel(r.ctx)
+	r.m.backgroundTasks.Go(func() {
+		defer cancel()
+		if background != nil {
+			defer context.AfterFunc(background, cancel)()
+		}
+		refresh(ctx)
+	})
+	return true
 }
 
 func (r modelSelectorRuntime) GetAvailableSnapshot() []*ai.Model {
@@ -46,12 +67,7 @@ func (r modelSelectorRuntime) GetAvailableSnapshot() []*ai.Model {
 }
 
 func (r modelSelectorRuntime) GetModel(provider, id string) *ai.Model {
-	for _, model := range r.registry.GetAllModelData() {
-		if model.ProviderID() == provider && model.ModelID() == id {
-			return model
-		}
-	}
-	return nil
+	return r.registry.modelData(provider, id)
 }
 
 func (r modelSelectorRuntime) GetError() string { return r.registry.LoadError() }
@@ -69,7 +85,7 @@ func (r modelSelectorRuntime) Refresh(ctx context.Context, _ ...ai.ModelsRefresh
 
 // pickModel shows the model selector until the user decides. An accepted selection stays shown and focused until the caller calls done, as Pi's showModelSelector closes the selector only once setModel settles (interactive-mode.ts:5313-5320). Meanwhile its cancel closes it, and another selection is applied after the pending one, as Pi's selectModel starts another setModel.
 func (m *InteractiveMode) pickModel(ctx context.Context, initialQuery string) (spec string, accepted, persist bool, done func()) {
-	runtime := modelSelectorRuntime{m: m, registry: m.modelRegistryOrDefault()}
+	runtime := modelSelectorRuntime{m: m, registry: m.modelRegistryOrDefault(), ctx: ctx}
 	var defaultModel *tui.DefaultModelReference
 	if sm := m.opts.SettingsManager; sm != nil && sm.GetDefaultProvider() != "" && sm.GetDefaultModel() != "" {
 		defaultModel = &tui.DefaultModelReference{Provider: sm.GetDefaultProvider(), ID: sm.GetDefaultModel()}
@@ -126,17 +142,12 @@ func (m *InteractiveMode) switchModel(ctx context.Context, spec string, persist 
 		finish(err)
 		return
 	}
-	showModel := func() {
-		m.opts.Model = newModel
-		m.statusLine.SetModel(newModel)
-		m.refreshThinkingLevel()
-	}
 	handle := m.opts.SessionHandle
 	if handle == nil {
 		if m.agent != nil {
 			m.agent.SetModel(newModel)
 		}
-		showModel()
+		m.showModel(newModel)
 		if persist {
 			if err := m.persistDefaultModel(newModel); err != nil {
 				finish(err)
@@ -154,7 +165,7 @@ func (m *InteractiveMode) switchModel(ctx context.Context, spec string, persist 
 			}
 			// Pi's footer reads the current Session's model.
 			if m.opts.SessionHandle == handle {
-				showModel()
+				m.showModel(newModel)
 			}
 			return nil
 		})
@@ -173,6 +184,15 @@ func (m *InteractiveMode) switchModel(ctx context.Context, spec string, persist 
 		}
 		finish(err)
 	})
+}
+
+// showModel binds the mode and the footer to model and refreshes the thinking level the model implies. It runs on the owner loop, in the same unit as the Session's mutation (Pi's footer reads the Session's model on every frame, so no frame shows the Session on one model and the footer on another).
+func (m *InteractiveMode) showModel(model *ai.Model) {
+	m.opts.Model = model
+	if m.statusLine != nil {
+		m.statusLine.SetModel(model)
+	}
+	m.refreshThinkingLevel()
 }
 
 // modelNotificationContext bounds a model change's auth check and extension notifications by the mode's lifetime. Stop cancels it
@@ -280,9 +300,7 @@ func (m *InteractiveMode) cycleModel(forward bool) {
 		m.showStatus(message)
 		return
 	}
-	m.opts.Model = result.Model
-	m.statusLine.SetModel(result.Model)
-	m.refreshThinkingLevel()
+	m.showModel(result.Model)
 	m.awaitModelChange(ctx, func() error {
 		if complete != nil {
 			complete()

@@ -14,7 +14,7 @@ func TestSupportsMultimodalFunctionResponseMatchesGoogleMajorVersion(t *testing.
 		{"gemini-live-3-flash", true},
 		{"gemini-2.5-pro", false},
 		{"claude-sonnet-via-google", true},
-		{"prefix-gemini-2", true},
+		{"prefix-gemini-2", false},
 	}
 	for _, test := range tests {
 		if got := supportsMultimodalFunctionResponse(test.model); got != test.want {
@@ -79,17 +79,17 @@ func TestGeminiToolResultImageOrderingMatchesUpstream(t *testing.T) {
 	}
 }
 
-// google-shared.ts:441-472 mapStopReason: STOP and MAX_TOKENS map to stop and length, every other FinishReason enum member maps to error, and a value outside
+// google-shared.ts:441-472 mapStopReason: STOP, MAX_TOKENS and CONTINUATION (:505-506, Pi f72f799a4) map to stop, length and length, every other FinishReason enum member maps to error, and a value outside
 // the enum reaches the exhaustive switch's default, which throws `Unhandled stop reason: <reason>` (google-generative-ai.ts:226 and google-vertex.ts:234 call it
 // inside the stream try, so the throw ends the stream with that message). google-generative-ai.ts:276-283 turns a pending stop reason into "Google stream ended
 // without a finish reason" and an error stop into `Provider stopped with: <raw>`.
 func TestMapGoogleFinishReasonFollowsMapStopReason(t *testing.T) {
-	for reason, want := range map[string]StopReason{"STOP": StopReasonStop, "MAX_TOKENS": StopReasonLength} {
+	for reason, want := range map[string]StopReason{"STOP": StopReasonStop, "MAX_TOKENS": StopReasonLength, "CONTINUATION": StopReasonLength} {
 		if got, err := mapStopReason(reason); err != nil || got != want {
 			t.Errorf("mapStopReason(%q) = (%q, %v), want %q", reason, got, err, want)
 		}
-		if got, message := mapGoogleFinishReason(APIGoogleGenerativeAI, reason); got != want || message != "" {
-			t.Errorf("mapGoogleFinishReason(APIGoogleGenerativeAI, %q) = (%q, %q)", reason, got, message)
+		if got, message := mapGoogleFinishReason(reason); got != want || message != "" {
+			t.Errorf("mapGoogleFinishReason(%q) = (%q, %q)", reason, got, message)
 		}
 	}
 	for _, reason := range []string{"BLOCKLIST", "PROHIBITED_CONTENT", "SPII", "SAFETY", "IMAGE_SAFETY", "IMAGE_PROHIBITED_CONTENT", "IMAGE_RECITATION", "IMAGE_OTHER",
@@ -97,18 +97,15 @@ func TestMapGoogleFinishReasonFollowsMapStopReason(t *testing.T) {
 		if got, err := mapStopReason(reason); err != nil || got != StopReasonError {
 			t.Errorf("mapStopReason(%q) = (%q, %v), want an error stop without a throw", reason, got, err)
 		}
-		if got, message := mapGoogleFinishReason(APIGoogleGenerativeAI, reason); got != StopReasonError || message != "Provider stopped with: "+reason {
-			t.Errorf("mapGoogleFinishReason(APIGoogleGenerativeAI, %q) = (%q, %q)", reason, got, message)
+		if got, message := mapGoogleFinishReason(reason); got != StopReasonError || message != "Provider stopped with: "+reason {
+			t.Errorf("mapGoogleFinishReason(%q) = (%q, %q)", reason, got, message)
 		}
 	}
 	if got, err := mapStopReason("future_reason"); err == nil || err.Error() != "Unhandled stop reason: future_reason" || got != StopReasonError {
 		t.Errorf("mapStopReason(future_reason) = (%q, %v)", got, err)
 	}
-	if got, message := mapGoogleFinishReason(APIGoogleGenerativeAI, "future_reason"); got != StopReasonError || message != "Unhandled stop reason: future_reason" {
-		t.Errorf("mapGoogleFinishReason(APIGoogleGenerativeAI, future_reason) = (%q, %q)", got, message)
-	}
-	if got, message := mapGoogleFinishReason(APIGoogleGenerativeAI, ""); got != StopReasonError || message != "Google stream ended without a finish reason" {
-		t.Errorf("mapGoogleFinishReason(APIGoogleGenerativeAI, \"\") = (%q, %q)", got, message)
+	if got, message := mapGoogleFinishReason("future_reason"); got != StopReasonError || message != "Unhandled stop reason: future_reason" {
+		t.Errorf("mapGoogleFinishReason(future_reason) = (%q, %q)", got, message)
 	}
 }
 

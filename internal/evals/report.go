@@ -21,6 +21,7 @@ import (
 	"github.com/MichaelKinsy/PiG/internal/jsnumber"
 	"github.com/MichaelKinsy/PiG/internal/jsonstringify"
 	"github.com/MichaelKinsy/PiG/internal/jsstring"
+	"github.com/MichaelKinsy/PiG/internal/jsstring/localecompare"
 )
 
 // PiSessionSnapshotArtifact is the harness artifact that carries the Session JSONL snapshot.
@@ -179,9 +180,9 @@ func validateScore(value *float64) (*float64, error) {
 	return new(*value), nil
 }
 
-// ClassifyCaseStatus maps a failed case to errored, a skipped, to-do or disabled case to skipped, and a pending case to
+// classifyCaseStatus maps a failed case to errored, a skipped, to-do or disabled case to skipped, and a pending case to
 // pending. It returns "" for any other status.
-func ClassifyCaseStatus(status ReportCaseStatus) EvalOutcome {
+func classifyCaseStatus(status ReportCaseStatus) EvalOutcome {
 	switch status {
 	case ReportCaseStatusFailed:
 		return EvalOutcomeErrored
@@ -240,26 +241,34 @@ func ReadTaskObservation(task EvalTask, reportPath, artifactDirectory string) (E
 	}
 	workspace := collectReportCases(report)
 	reportedFullName := task.EvalSet + " " + task.CaseID
+	// A report may hold sibling cases of the same file; only the requested case is this task's observation.
 	var assertions []vitestAssertion
 	for _, file := range report.TestResults {
-		assertions = append(assertions, file.AssertionResults...)
+		for _, assertion := range file.AssertionResults {
+			if assertion.FullName == reportedFullName {
+				assertions = append(assertions, assertion)
+			}
+		}
 	}
 	if len(assertions) != 1 {
 		return errored, nil
 	}
 	assertion := assertions[0]
-	if assertion.FullName != reportedFullName {
-		return errored, nil
-	}
-	statusOutcome := ClassifyCaseStatus(assertion.Status)
+	statusOutcome := classifyCaseStatus(assertion.Status)
 	if statusOutcome == EvalOutcomeSkipped || statusOutcome == EvalOutcomePending {
 		return EvalObservation{EvalRunIdentity: identity, Outcome: statusOutcome}, nil
 	}
-	if len(workspace) != 1 {
+	var caseResults []reportCase
+	for _, candidate := range workspace {
+		if candidate.FullName == reportedFullName {
+			caseResults = append(caseResults, candidate)
+		}
+	}
+	if len(caseResults) != 1 {
 		return errored, nil
 	}
-	caseResult := workspace[0]
-	if caseResult.FullName != reportedFullName || caseResult.Status != assertion.Status {
+	caseResult := caseResults[0]
+	if caseResult.Status != assertion.Status {
 		return errored, nil
 	}
 	run := caseResult.Run
@@ -380,7 +389,7 @@ func groupPairs(expectedRuns []ExpectedEvalRun, observations []EvalObservation) 
 		group := getGroup(observation.EvalRunIdentity)
 		group.observations[observation.Variant] = append(group.observations[observation.Variant], observation)
 	}
-	collator := jsstring.NewCollator()
+	collator := localecompare.NewCollator()
 	slices.SortStableFunc(order, func(left, right *pairGroup) int {
 		if c := collator.CompareString(left.evalSet, right.evalSet); c != 0 {
 			return c
@@ -551,7 +560,7 @@ func SummarizeEvalObservations(protocolDigest string, expectedRuns []ExpectedEva
 			pairsByEvalSet[group.evalSet] = append(pairsByEvalSet[group.evalSet], *p)
 		}
 	}
-	collator := jsstring.NewCollator()
+	collator := localecompare.NewCollator()
 	slices.SortStableFunc(evalSets, collator.CompareString)
 	comparisons := []EvalSetComparison{}
 	for _, evalSet := range evalSets {
@@ -644,10 +653,6 @@ var nodeTermEnvs = map[string]bool{
 	"rxvt-unicode-24bit": true, "terminator": true, "xterm-kitty": true,
 }
 
-// nodeObjectPrototypeLowercaseKeys are the lowercase Object.prototype properties: TERM_ENVS is a plain object, so
-// such a TERM returns a non-number, which is not above two colors.
-var nodeObjectPrototypeLowercaseKeys = map[string]bool{"constructor": true, "__proto__": true}
-
 var teamCityColorVersion = regexp.MustCompile(`^(9\.(0*[1-9]\d*)\.|\d{2,}\.)`)
 
 // nodeColorDepthAboveTwo is getColorDepth(env) > 2 from Node 24's lib/internal/tty.js.
@@ -699,11 +704,9 @@ func nodeColorDepthAboveTwo(lookup func(string) (string, bool), goos string) boo
 			return true
 		}
 		termEnv := strings.ToLower(term)
+		// pig divergence (D645): Node's TERM_ENVS is a plain object, so for TERM=constructor and TERM=__proto__ getColorDepth returns a member inherited from Object.prototype as the depth, which is not above two colors whatever COLORTERM says. Here such a TERM is one the table does not hold.
 		if nodeTermEnvs[termEnv] {
 			return true
-		}
-		if nodeObjectPrototypeLowercaseKeys[termEnv] {
-			return false
 		}
 		for _, pattern := range nodeTermColorPatterns {
 			if pattern.MatchString(termEnv) {

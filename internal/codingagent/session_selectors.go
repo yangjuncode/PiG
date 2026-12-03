@@ -8,6 +8,8 @@
 //
 // Two flavours: FilterableList (returns int index) and TreeSelectorComponent
 // (returns string id).
+//
+// Ports packages/coding-agent/src/modes/interactive/interactive-mode.ts (showSelector and the selector hosts).
 
 // 中文导读：会话选择器相关（agent-session-runtime.ts fork 等）。对应上游 packages/coding-agent/src/core/agent-session-runtime.ts (fork)。
 package codingagent
@@ -467,8 +469,8 @@ func (m *InteractiveMode) runEditorSlotExtensionSelectorAs(sel *tui.ExtensionSel
 // Uses the modal input channel to avoid racing with the main input
 // goroutine for stdin reads (same pattern as runEditorSlotTreeSelector).
 func (m *InteractiveMode) runEditorSlotExtensionEditor(ed *ExtensionEditorComponent, result func() (value string, done, cancelled bool)) (string, bool) {
-	ed.SetExternalEditor(func(command, content string, apply func(string)) {
-		m.openExternalEditorBuffer(m.runCtx, command, content, apply)
+	ed.SetExternalEditor(func(command, content string, apply func(string), report func(string)) {
+		m.openExternalEditorBuffer(m.runCtx, command, content, apply, report)
 	})
 	if m.layout == nil {
 		return "", false
@@ -554,7 +556,7 @@ func (m *InteractiveMode) runEditorSlotUserMessageSelector(items []tui.UserMessa
 		sel.Invalidate()
 	}
 	for !done.Load() {
-		buf, ok := m.readModalInputFor(sel, inputCh)
+		buf, ok := m.readModalInputFor(list, inputCh)
 		if !ok {
 			return "", false
 		}
@@ -841,26 +843,28 @@ func treeSearchBody(e SessionEntry, raw json.RawMessage) searchBody {
 		parts = append(parts, "compaction")
 	case "branch_summary":
 		var ent BranchSummaryEntry
-		_ = json.Unmarshal(e.Raw(), &ent)
+		_ = json.Unmarshal(raw, &ent)
 		parts = append(parts, "branch summary", ent.Summary)
 	case "session_info":
 		var ent SessionInfoEntry
-		_ = json.Unmarshal(e.Raw(), &ent)
+		_ = json.Unmarshal(raw, &ent)
 		parts = append(parts, "title")
 		if ent.Name != "" {
 			parts = append(parts, ent.Name)
 		}
 	case "model_change":
 		var ent ModelChangeEntry
-		_ = json.Unmarshal(e.Raw(), &ent)
+		_ = json.Unmarshal(raw, &ent)
 		parts = append(parts, "model", ent.ModelID)
 	case "thinking_level_change":
 		var ent ThinkingLevelEntry
-		_ = json.Unmarshal(e.Raw(), &ent)
+		_ = json.Unmarshal(raw, &ent)
 		parts = append(parts, "thinking", ent.ThinkingLevel)
 	case "custom":
-		var ent CustomEntry
-		_ = json.Unmarshal(e.Raw(), &ent)
+		var ent struct {
+			CustomType string `json:"customType"`
+		}
+		_ = json.Unmarshal(raw, &ent)
 		parts = append(parts, "custom", ent.CustomType)
 	case "context_edit":
 		mode, targetID := contextEditSummary(e)

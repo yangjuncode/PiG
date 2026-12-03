@@ -44,22 +44,38 @@ func newGraphObject(c Context, kind, op string, args ...any) (*graphObject, erro
 	if reply.Handle == "" {
 		return nil, errors.New("host returned no session graph handle")
 	}
-	object := &graphObject{context: c, handle: reply.Handle}
-	// Pi frees an object when it is unreachable; the host keeps its reference until the extension's connection closes or the object is released.
-	runtime.AddCleanup(object, func(release graphRelease) {
-		go func() { _, _ = release.context.callHost(graphReleaseCall, map[string]any{"handle": release.handle}) }()
-	}, graphRelease{context: c, handle: reply.Handle})
-	return object, nil
+	return adoptGraphObject(c, reply.Handle), nil
 }
 
-// Handle is the host's name for the object, which an option that takes the object (createAgentSession) puts on the wire.
+// adoptGraphObject is the extension's reference to the host object handle names, which the host made without a sessionGraph.new call (the log of a child session).
+func adoptGraphObject(c Context, handle string) *graphObject {
+	object := &graphObject{context: c, handle: handle}
+	// Pi frees an object when it is unreachable; the host keeps its reference until the extension's connection closes or the object is released.
+	// The handle is a string on the wire, so the host's object lives only while this value does: whatever names the handle (a call in flight, a
+	// LoadedExtension) must keep the value reachable until the host has used the name (keepAlive, and the object a data value holds).
+	runtime.AddCleanup(object, func(release graphRelease) {
+		go func() { _, _ = release.context.callHost(graphReleaseCall, map[string]any{"handle": release.handle}) }()
+	}, graphRelease{context: c, handle: handle})
+	return object
+}
+
+// keepAlive keeps values reachable until the function that deferred it returns. A call that puts an object's handle on the wire defers it, so that the object is not collected, and its handle released, before the host has read the name.
+func keepAlive(values ...any) {
+	for _, value := range values {
+		runtime.KeepAlive(value)
+	}
+}
+
+// Handle is the host's name for the object, which an option that takes the object (createAgentSession) puts on the wire. The name is valid while the object is reachable: a caller that holds only the string keeps the object alive (runtime.KeepAlive) until the host has used it.
 func (o *graphObject) Handle() string { return o.handle }
 
 func graphMethodCall[T any](o *graphObject, method string, args ...any) (T, error) {
+	defer runtime.KeepAlive(o)
 	return hostDecoded[T](o.context, graphCall, map[string]any{"handle": o.handle, "method": method, "args": args})
 }
 
 func graphMethodAsync[T any](o *graphObject, method string, args ...any) (T, error) {
+	defer runtime.KeepAlive(o)
 	return hostDecoded[T](o.context, graphAsync, map[string]any{"handle": o.handle, "method": method, "args": args})
 }
 
@@ -97,6 +113,13 @@ func (r *graphCallbackRegistry) add(callback graphCallback) string {
 	id := "cb" + strconv.FormatUint(r.next, 10)
 	r.callbacks[id] = callback
 	return id
+}
+
+// remove forgets a function that will not be called again (the callbacks of a closed transport).
+func (r *graphCallbackRegistry) remove(id string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.callbacks, id)
 }
 
 func (r *graphCallbackRegistry) get(id string) graphCallback {

@@ -64,6 +64,9 @@ fn make_provider() -> Arc<Provider> {
         name: "Carrier Provider".into(),
         base_url: Some("http://127.0.0.1:9".into()),
         headers: Some(json!({"X-Carrier":"present"})),
+        refresh_models_auth: std::env::var("CARRIER_REFRESH_AUTH")
+            .ok()
+            .filter(|v| !v.is_empty()),
         auth: ProviderAuth {
             api_key: Some(APIKeyAuth {
                 name: "Carrier API key".into(),
@@ -106,7 +109,9 @@ fn make_provider() -> Arc<Provider> {
                         Some(get) => get()?,
                         None => "none".to_string(),
                     };
-                    Ok(json!({"type":"oauth","access":format!("{key}@{device}"),"refresh":"refresh","expires":100}))
+                    Ok(
+                        json!({"type":"oauth","access":format!("{key}@{device}"),"refresh":"refresh","expires":100}),
+                    )
                 }),
                 refresh: Arc::new(|mut credential, _| {
                     credential["access"] = json!("rotated");
@@ -142,13 +147,11 @@ fn make_provider() -> Arc<Provider> {
             })
         }),
         filter_all_models: Some(Arc::new(|models, credential| {
-            Ok(
-                if credential.as_ref().is_some_and(|c| c["key"] == "all") {
-                    models.to_vec()
-                } else {
-                    vec![]
-                },
-            )
+            Ok(if credential.as_ref().is_some_and(|c| c["key"] == "all") {
+                models.to_vec()
+            } else {
+                vec![]
+            })
         })),
         refresh_models: Some(Arc::new(move |input| {
             if input.force != Some(true) {
@@ -157,7 +160,13 @@ fn make_provider() -> Arc<Provider> {
             let models = models.clone();
             let model = model.clone();
             // An SDK that drops RefreshModelsContext.baseUrl publishes "refreshed:None".
-            let refreshed_id = format!("refreshed:{}", input.base_url.clone().unwrap_or_else(|| "None".to_string()));
+            let mut refreshed_id = format!(
+                "refreshed:{}",
+                input.base_url.clone().unwrap_or_else(|| "None".to_string())
+            );
+            if std::env::var("CARRIER_REFRESH_AUTH").is_ok_and(|v| !v.is_empty()) {
+                refreshed_id += &format!("|credential={}", input.credential.is_some());
+            }
             (input.publish)(ModelsPublication {
                 persist: Some(Value::Null),
                 update: Some(Arc::new(move || {
@@ -235,7 +244,10 @@ fn probe(ctx: &Context, path: &str) -> Result<(), String> {
     let api_login = api.login.as_ref().unwrap()(interaction.clone())?;
     let login = (oauth.login)(
         interaction,
-        LoginOptions { get_device_id: Some(Arc::new(|| Ok("caller-device".to_string()))), agent_name: None },
+        LoginOptions {
+            get_device_id: Some(Arc::new(|| Ok("caller-device".to_string()))),
+            agent_name: None,
+        },
     )?;
     let rotated = (oauth.refresh)(login.clone(), ProviderSignal::new())?;
     let oauth_auth = (oauth.to_auth)(rotated.clone())?;
@@ -298,7 +310,7 @@ fn probe(ctx: &Context, path: &str) -> Result<(), String> {
         .iter()
         .map(|model| model["id"].clone())
         .collect::<Vec<_>>();
-    let output = json!({"headers":provider.headers,"check":check,"auth":auth,"apiLogin":api_login,"login":login,"rotated":rotated,"oauth":oauth_auth,"order":*order.lock().unwrap(),"models":ids,"result":result["content"],"simple":simple["content"],"deferred":deferred["content"],"cancelled":cancelled["stopReason"]});
+    let output = json!({"refreshModelsAuth":provider.refresh_models_auth,"headers":provider.headers,"check":check,"auth":auth,"apiLogin":api_login,"login":login,"rotated":rotated,"oauth":oauth_auth,"order":*order.lock().unwrap(),"models":ids,"result":result["content"],"simple":simple["content"],"deferred":deferred["content"],"cancelled":cancelled["stopReason"]});
     std::fs::write(
         path,
         serde_json::to_vec(&output).map_err(|e| e.to_string())?,

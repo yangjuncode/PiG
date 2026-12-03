@@ -39,8 +39,8 @@ type oauthProbeState struct {
 func randomOAuthProbes() []oauthProbe {
 	rng := rand.New(rand.NewSource(20261026))
 	names := []string{"Anthropic", "OpenAI", "GitHub Copilot", "google vertex", "Mistral AI", "日本語 Provider", "e\u0301cole", "xAI", "Azure OpenAI", "openrouter", "A very long provider display name that needs truncating at narrow widths", "ollama-local", "😀 fun", "Z.AI", "Amazon Bedrock"}
-	// Pi 1.1.0 has no select page keys; Pig pages the selection (D155, Pi PR #7680), so PageUp and PageDown stay out of the script.
-	keys := []string{"\x1b[A", "\x1b[B", "\r", "\n", "\x1b", "\x03", "\x7f", "\x1b[3~", "\x1b[D", "\x1b[C", "\x01", "\x05", "\x17", "\x15", "\x0b", "a", "o", "p", "e", "n", " ", "-", "é", "日", "\x1b[200~gith\x1b[201~", "\x1b[1;5D", "\x1b[1;5C"}
+	// PageUp and PageDown move by the selector's eight visible rows (oauth-selector.ts getSelectPageIndex).
+	keys := []string{"\x1b[A", "\x1b[B", "\x1b[5~", "\x1b[6~", "\r", "\n", "\x1b", "\x03", "\x7f", "\x1b[3~", "\x1b[D", "\x1b[C", "\x01", "\x05", "\x17", "\x15", "\x0b", "a", "o", "p", "e", "n", " ", "-", "é", "日", "\x1b[200~gith\x1b[201~", "\x1b[1;5D", "\x1b[1;5C"}
 	var probes []oauthProbe
 	for range 400 {
 		var list []oauthProbeProvider
@@ -91,6 +91,10 @@ func TestOAuthSelectorHandleInputMatchesPi(t *testing.T) {
 		{Mode: "login", Providers: providers, Bindings: map[string][]string{KBSelectConfirm: {"ctrl+y"}, KBSelectCancel: {"ctrl+q"}}, Keys: []string{"\x19"}},
 		{Mode: "login", Providers: providers, Bindings: map[string][]string{KBSelectConfirm: {"ctrl+y"}, KBSelectCancel: {"ctrl+q"}}, Keys: []string{"\x11"}},
 		{Mode: "login", Providers: providers, Bindings: map[string][]string{KBSelectUp: {"ctrl+p"}, KBSelectDown: {"ctrl+n"}}, Keys: []string{"\x0e", "\x0e", "\x10", "\r"}},
+		// Pi 37b74c546 (#12246) and 5bcf370a5 (#12334): a query after scrolling selects the first match, and a cursor key keeps the selection.
+		{Mode: "login", Providers: providers, Keys: []string{"\x1b[B", "\x1b[B", "\x1b[B", "o", "p", "e", "n", "a", "i", "\r"}},
+		{Mode: "login", Providers: providers, Keys: []string{"o", "\x1b[B", "\x1b[D", "\x1b[H", "\x1b[C", "\x1b[F", "\r"}},
+		{Mode: "login", Providers: providers, Keys: []string{"o", "\x1b[B", "\x7f", "\x1b[D", "\r"}},
 	}
 	probes = append(probes, randomOAuthProbes()...)
 	// A cursor in the middle of a list longer than the eight visible rows: the window starts four rows above it (oauth-selector.ts startIndex).
@@ -103,6 +107,7 @@ func TestOAuthSelectorHandleInputMatchesPi(t *testing.T) {
 		for n := 5; n <= 9; n++ {
 			probes = append(probes, oauthProbe{Mode: "login", Providers: list, Keys: slices.Repeat([]string{down}, n)})
 		}
+		probes = append(probes, oauthProbe{Mode: "login", Providers: list, Keys: append(slices.Repeat([]string{down}, 5), "1", "\r")})
 	}
 	input, err := json.Marshal(probes)
 	if err != nil {
@@ -140,7 +145,7 @@ func TestOAuthSelectorHandleInputMatchesPi(t *testing.T) {
 		got := make([]oauthProbeState, 0, len(probe.Keys))
 		for _, key := range probe.Keys {
 			component.HandleInput(key)
-			lines := component.Render(80)
+			lines := slices.Clone(component.Render(80))
 			for j := range lines {
 				lines[j] = strings.TrimRight(stripANSI(lines[j]), " ")
 			}

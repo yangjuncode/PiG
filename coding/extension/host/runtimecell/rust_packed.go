@@ -71,7 +71,7 @@ func BuildRustPackedCell(ctx context.Context, cacheRoot, key string, extensions 
 	if err != nil {
 		return nil, err
 	}
-	if cell, ok := reuseRustPackedCell(cacheRoot, key, normalized); ok {
+	if cell, ok := reuseRustPackedCell(ctx, cacheRoot, key, normalized); ok {
 		return cell, nil
 	}
 	lockCandidates := []string{os.Getenv("PIG_SDK_RS_ROOT")}
@@ -199,13 +199,15 @@ func normalizeRustExtensions(extensions []RustExtension, requireFactory bool) ([
 }
 
 // reuseRustPackedCell returns an already-built cell without the staged-SDK
-// lease; see reuseGoPackedCell for why a content-hash hit is safe.
-func reuseRustPackedCell(cacheRoot, key string, normalized []RustExtension) (*RustPackedCell, bool) {
+// lease; see reuseGoPackedCell for why a content-hash hit is safe. The cells of
+// one load read the SDK tree once between them (WithLoadTreeHashes), so for them
+// the content just read is the content the load's first cell read.
+func reuseRustPackedCell(ctx context.Context, cacheRoot, key string, normalized []RustExtension) (*RustPackedCell, bool) {
 	sdkRoot, err := findRustSDKRoot(normalized)
 	if err != nil {
 		return nil, false
 	}
-	hash := rustPackedCellHash(cacheRoot, key, normalized, sdkRoot)
+	hash := rustPackedCellHashOfSDK(cacheRoot, key, normalized, loadTreeHash(ctx, sdkRoot))
 	if strings.HasPrefix(hash, "error:") {
 		return nil, false
 	}
@@ -217,7 +219,11 @@ func reuseRustPackedCell(cacheRoot, key string, normalized []RustExtension) (*Ru
 }
 
 func rustPackedCellHash(cacheRoot, key string, extensions []RustExtension, sdkRoot string) string {
-	sdkHash := hashTree(sdkRoot)
+	return rustPackedCellHashOfSDK(cacheRoot, key, extensions, hashTree(sdkRoot))
+}
+
+// rustPackedCellHashOfSDK is the key of a cell for the hash of its SDK tree (an "error:" hash is returned as it is).
+func rustPackedCellHashOfSDK(cacheRoot, key string, extensions []RustExtension, sdkHash string) string {
 	if strings.HasPrefix(sdkHash, "error:") {
 		return sdkHash
 	}
@@ -334,6 +340,25 @@ func copyRustSDKLockfile(sdkRoot, cellDir string) error {
 	return nil
 }
 
+// WriteRustWarmCell writes a Rust cell crate with no extensions into dir: the manifest and the lock copy a real cell gets,
+// and an empty main. Building it fills a Cargo target with the units every cell of that SDK shares, pig-sdk included
+// (Cargo keys a path dependency's unit on its path), so make test-warm seeds the cell's own unit and not a lookalike.
+func WriteRustWarmCell(dir, sdkRoot string) error {
+	if err := os.MkdirAll(filepath.Join(dir, "src"), 0o755); err != nil {
+		return fmt.Errorf("create Rust warm cell: %w", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "Cargo.toml"), []byte(renderRustCargoToml(nil, sdkRoot, "pig-warm-cell")), 0o644); err != nil {
+		return fmt.Errorf("write warm cell Cargo.toml: %w", err)
+	}
+	if err := copyRustSDKLockfile(sdkRoot, dir); err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(dir, "src", "main.rs"), []byte("fn main() {}\n"), 0o644); err != nil {
+		return fmt.Errorf("write warm cell main.rs: %w", err)
+	}
+	return nil
+}
+
 func renderRustCargoToml(extensions []RustExtension, sdkRoot, packageName string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "[package]\nname = %q\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[dependencies]\n", packageName)
@@ -384,20 +409,40 @@ fn build<T>(sock: &str, factory: impl FnOnce() -> T) -> T {
     match built { Ok(built) => built, Err(payload) => std::panic::resume_unwind(payload) }
 }
 
+// The panic of a member's factory or serve loop, as the member's failure line reads it: where it panicked and what it said. The thread that panicked runs the hook, and it is the thread that catches the panic.
+thread_local! { static PANIC_REPORT: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) }; }
+
+fn install_panic_report() {
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let payload = info.payload();
+        let message = payload.downcast_ref::<&str>().map(|text| text.to_string()).or_else(|| payload.downcast_ref::<String>().cloned()).unwrap_or_else(|| "Box<dyn Any>".to_string());
+        let location = info.location().map(|at| format!(" at {}:{}:{}", at.file(), at.line(), at.column())).unwrap_or_default();
+        PANIC_REPORT.with(|slot| *slot.borrow_mut() = Some(format!("panicked{location}: {message}")));
+        default(info);
+    }));
+}
+
+fn take_panic_report() -> String {
+    PANIC_REPORT.with(|slot| slot.borrow_mut().take()).unwrap_or_else(|| "extension panicked".to_string())
+}
+
 // The host percent-encodes the four characters that delimit a control line (packed_go.go encodeAdmissionField); the percent sign decodes last.
 fn unescape_field(field: &str) -> String {
     field.replace("%09", "\t").replace("%0A", "\n").replace("%0D", "\r").replace("%25", "%")
 }
 
-// start runs a member on a thread of its own and returns a receiver that ends once the member's factory has returned, panicked or never ran.
+// start runs a member on a thread of its own and returns a receiver that ends once the member's factory has returned and, when it failed, the member's failure is reported: its line is in the log and the host's wait for it has ended. The next member starts after that, as the Go runner's deferred built() does, so a failing member's line is never written beside the panic output of the member after it (the panic hook writes in pieces, and a log line that carries another member's text is no line the host reads a cause from).
 fn start(item: Item, sock: String, shared: Shared) -> std::sync::mpsc::Receiver<()> {
     shared.0.lock().unwrap().live += 1;
     let (built_sender, built) = std::sync::mpsc::channel::<()>();
+    let reported = built_sender.clone();
     thread::spawn(move || {
         let built: Box<dyn FnOnce() + Send> = Box::new(move || { let _ = built_sender.send(()); });
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (item.run)(sock.clone(), built)));
-        let result = match result { Ok(result) => result, Err(_) => Err(std::io::Error::other("extension panicked")) };
-        if let Err(err) = &result { eprintln!("{}: {}", item.name, err); let _ = pig_sdk::report_load_failure(&sock); }
+        let result = match result { Ok(result) => result, Err(_) => Err(std::io::Error::other(take_panic_report())) };
+        if let Err(err) = &result { eprintln!("extension \"{}\" load failed: {}", item.name, err); let _ = pig_sdk::report_load_failure(&sock); }
+        drop(reported);
         let (state, cond) = &*shared;
         let mut state = state.lock().unwrap();
         state.live -= 1;
@@ -410,7 +455,8 @@ fn start(item: Item, sock: String, shared: Shared) -> std::sync::mpsc::Receiver<
 `
 
 // rustRunnerMain starts each member's factory, then admits a further generation of a member's factory for every "admit" line on stdin: Pi re-invokes an extension's factory in the process that already holds its static state. The runner exits once every generation has ended, unless the host parked it for a replacement Session. A "park" line names a socket the runner connects to once it holds the process open, so the host retires its last generation only after the notice took effect.
-const rustRunnerMain = `    let shared: Shared = Arc::new((Mutex::new(State::default()), Condvar::new()));
+const rustRunnerMain = `    install_panic_report();
+    let shared: Shared = Arc::new((Mutex::new(State::default()), Condvar::new()));
     let active = env::var("PIG_EXT_ACTIVE_MEMBERS").ok();
     let mut started = 0;
     for item in items.iter().copied() {

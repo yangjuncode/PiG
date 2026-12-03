@@ -68,7 +68,7 @@ func baseline() (inventory, mapping, map[string]string, string) {
 		UpstreamVersion: coding.UpstreamVersion,
 		Entries: []mappingEntry{
 			{Path: "packages/ai/test/a.test.ts", Disposition: "ported", UpstreamTestHash: hashA, Evidence: []string{"ai/a_test.go#packages/ai/test/a.test.ts"}, Rationale: "ported"},
-			{Path: "packages/server/test/b.test.ts", Disposition: "designed-out", UpstreamTestHash: hashB, Rationale: "server package outside pig scope"},
+			{Path: "packages/server/test/b.test.ts", Disposition: "designed-out", UpstreamTestHash: hashB, Rationale: "server package outside pig scope", Protects: "server request routing", PigTest: "none: PiG has no HTTP server package to host the case", WhyNot: "the package is outside the PiG product; no Go API or Node-host form exists"},
 		},
 	}
 	evidence := map[string]string{"ai/a_test.go": "// upstream: packages/ai/test/a.test.ts\nfunc TestA(t *testing.T){}"}
@@ -190,7 +190,48 @@ func mixedClosure() (inventory, mapping, map[string]string, string) {
 		Line      int      `json:"line"`
 	}{{ID: "official › runs", Kind: "it", Line: 10}, {ID: "analytics › ported", Kind: "it", Line: 20}}
 	m.Entries[0].DesignedOutCases = []string{"official › runs"}
+	m.Entries[0].Protects = "runs reports the official provider"
+	m.Entries[0].PigTest = "vendored Pi TypeScript in the Node host"
+	m.Entries[0].WhyNot = "the case reads a TS-only module global"
 	return inv, m, evidence, div
+}
+
+// TestCheckIntentionFields proves a designed-out entry, a divergence entry and a
+// mixed closure each reject a missing or blank protects, pigTest or whyNot.
+func TestCheckIntentionFields(t *testing.T) {
+	fields := map[string]func(*mappingEntry, string){
+		"protects": func(e *mappingEntry, v string) { e.Protects = v },
+		"pigTest":  func(e *mappingEntry, v string) { e.PigTest = v },
+		"whyNot":   func(e *mappingEntry, v string) { e.WhyNot = v },
+	}
+	shapes := map[string]struct {
+		build func() (inventory, mapping, map[string]string, string)
+		entry int
+	}{
+		"designed-out":  {baseline, 1},
+		"mixed closure": {mixedClosure, 0},
+		"divergence entry": {func() (inventory, mapping, map[string]string, string) {
+			inv, m, e, _ := baseline()
+			m.Entries[1].Disposition = "divergence"
+			m.Entries[1].Divergence = "D77"
+			return inv, m, e, "## D77 something\n"
+		}, 1},
+	}
+	for shape, sh := range shapes {
+		for name, set := range fields {
+			for _, blank := range []string{"", "  \t"} {
+				t.Run(shape+"/"+name+"/"+strings.TrimSpace(blank)+"blank", func(t *testing.T) {
+					inv, m, evidence, div := sh.build()
+					set(&m.Entries[sh.entry], blank)
+					root, invPath, mapPath := writeRepo(t, inv, m, evidence, div)
+					err := check(invPath, mapPath, "docs/parity/DIVERGENCES.md", root, false)
+					if err == nil || !strings.Contains(err.Error(), "non-empty "+name) {
+						t.Fatalf("error %v does not demand a non-empty %s", err, name)
+					}
+				})
+			}
+		}
+	}
 }
 
 // TestCheckMixedClosure proves each designedOutCases rule rejects its own
@@ -254,23 +295,99 @@ func TestCheckMixedClosure(t *testing.T) {
 	}
 }
 
-// TestCheckRejectsAmbiguousDesignedOutCase proves a case id shared by two source
-// sites (packages/ai/test/total-tokens.test.ts:726 and :777 upstream) cannot be
-// designed out: the schema names ids, so it cannot say which site is exempt.
-func TestCheckRejectsAmbiguousDesignedOutCase(t *testing.T) {
-	inv, m, evidence, div := mixedClosure()
-	inv.Files[0].Cases = append(inv.Files[0].Cases, inv.Files[0].Cases[0])
-	inv.Files[0].Cases[2].Line = 30
-	root, invPath, mapPath := writeRepo(t, inv, m, evidence, div)
-	err := check(invPath, mapPath, "docs/parity/DIVERGENCES.md", root, false)
-	if err == nil || !strings.Contains(err.Error(), "ambiguous") {
-		t.Fatalf("error %v does not reject the ambiguous id", err)
+// TestCheckSiteQualifiedDesignedOutCase proves a case id shared by two source
+// sites (packages/ai/test/total-tokens.test.ts:726 and :777 upstream) is named
+// `<id>@<line>`; the bare id stays ambiguous.
+func TestCheckSiteQualifiedDesignedOutCase(t *testing.T) {
+	cases := []struct {
+		name string
+		list []string
+		want string
+	}{
+		{"qualified duplicate accepted", []string{"official › runs@10"}, ""},
+		{"qualified second site accepted", []string{"official › runs@30"}, ""},
+		{"both sites qualified accepted", []string{"official › runs@10", "official › runs@30"}, ""},
+		{"qualified unshared id accepted", []string{"analytics › ported@20"}, ""},
+		{"unshared id stays designable", []string{"analytics › ported"}, ""},
+		{"unqualified duplicate rejected", []string{"official › runs"}, "official › runs@<line>"},
+		{"wrong line rejected", []string{"official › runs@11"}, "not an upstream case site"},
+		{"unknown id with line rejected", []string{"official › typo@10"}, "not an upstream case site"},
+		{"non-numeric line rejected", []string{"official › runs@x"}, "not an upstream case"},
+		{"same site qualified twice rejected", []string{"official › runs@10", "official › runs@10"}, "duplicate designedOutCases"},
+		{"same site qualified and unqualified rejected", []string{"analytics › ported", "analytics › ported@20"}, "same upstream case site"},
+		{"qualified list covering every site rejected", []string{"official › runs@10", "official › runs@30", "analytics › ported@20"}, "classify the file designed-out"},
 	}
-	// The unshared case of the same file stays designable.
-	m.Entries[0].DesignedOutCases = []string{"analytics › ported"}
-	root, invPath, mapPath = writeRepo(t, inv, m, evidence, div)
-	if err := check(invPath, mapPath, "docs/parity/DIVERGENCES.md", root, false); err != nil {
-		t.Fatalf("unshared id rejected: %v", err)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			inv, m, evidence, div := mixedClosure()
+			inv.Files[0].Cases = append(inv.Files[0].Cases, inv.Files[0].Cases[0])
+			inv.Files[0].Cases[2].Line = 30
+			m.Entries[0].DesignedOutCases = tc.list
+			root, invPath, mapPath := writeRepo(t, inv, m, evidence, div)
+			err := check(invPath, mapPath, "docs/parity/DIVERGENCES.md", root, false)
+			if tc.want == "" {
+				if err != nil {
+					t.Fatalf("rejected: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error %v does not contain %q", err, tc.want)
+			}
+		})
+	}
+}
+
+// TestCheckSiteQualifiedMissingCase proves missingCases takes the same
+// `<id>@<line>` names for an id that two inventory sites share.
+func TestCheckSiteQualifiedMissingCase(t *testing.T) {
+	cases := []struct {
+		name string
+		list []string
+		out  []string
+		want string
+	}{
+		{"qualified duplicate accepted", []string{"analytics › ported@20"}, nil, ""},
+		{"qualified second site accepted", []string{"analytics › ported@30"}, nil, ""},
+		{"both sites qualified accepted", []string{"analytics › ported@20", "analytics › ported@30"}, nil, ""},
+		{"unqualified duplicate rejected", []string{"analytics › ported"}, nil, "analytics › ported@<line>"},
+		{"wrong line rejected", []string{"analytics › ported@21"}, nil, "not an upstream case site"},
+		{"same site qualified twice rejected", []string{"analytics › ported@20", "analytics › ported@20"}, nil, "duplicate missingCases"},
+		{"same site bare and qualified rejected", []string{"analytics › ported", "analytics › ported@20"}, nil, "analytics › ported@<line>"},
+		{"qualified list covering every site rejected", []string{"official › runs", "analytics › ported@20", "analytics › ported@30"}, nil, "classify the file pending"},
+		{"site both missing and designed out rejected", []string{"analytics › ported@20"}, []string{"analytics › ported@20"}, "both missing and designed out"},
+		{"other site designed out accepted", []string{"analytics › ported@20"}, []string{"analytics › ported@30"}, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			inv, m, evidence, div := partialEntry()
+			inv.Files[0].Cases = append(inv.Files[0].Cases, inv.Files[0].Cases[1])
+			inv.Files[0].Cases[2].Line = 30
+			m.Entries[0].MissingCases = tc.list
+			m.Entries[0].DesignedOutCases = tc.out
+			root, invPath, mapPath := writeRepo(t, inv, m, evidence, div)
+			err := check(invPath, mapPath, "docs/parity/DIVERGENCES.md", root, false)
+			if tc.want == "" {
+				if err != nil {
+					t.Fatalf("rejected: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error %v does not contain %q", err, tc.want)
+			}
+		})
+	}
+}
+
+// TestReleasePolicyAcceptsSiteQualifiedDesignedOutCases proves the policy list
+// and the mapping list compare as strings, qualified suffix included.
+func TestReleasePolicyAcceptsSiteQualifiedDesignedOutCases(t *testing.T) {
+	_, m, policy := designedOutPolicy()
+	m.Entries[0].DesignedOutCases = []string{"official › runs@10"}
+	policy.Entries[0].DesignedOutCases = []string{"official › runs@10"}
+	if err := validateDesignedOutApproval(policy.Entries[0], m.Entries[0]); err != nil {
+		t.Fatalf("agreeing qualified lists rejected: %v", err)
 	}
 }
 
@@ -281,6 +398,9 @@ func TestCheckDivergenceCloses(t *testing.T) {
 	m.Entries[1].Disposition = "divergence"
 	m.Entries[1].Divergence = "D77"
 	m.Entries[1].Rationale = "pig differs"
+	m.Entries[1].Protects = "user agent format"
+	m.Entries[1].PigTest = "Go test of the bug report environment"
+	m.Entries[1].WhyNot = "n/a: the Go test exists and asserts the divergent form"
 	root, invPath, mapPath := writeRepo(t, inv, m, evidence, "## D77 something\n")
 	if err := check(invPath, mapPath, "docs/parity/DIVERGENCES.md", root, false); err != nil {
 		t.Fatalf("divergence with a ledger entry rejected: %v", err)
@@ -534,5 +654,71 @@ func TestCarryMappingKeepsOnlyEntriesWhoseUpstreamTestIsUnchanged(t *testing.T) 
 	}}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("carried mapping = %+v\nwant %+v", got, want)
+	}
+}
+
+// partialEntry returns a partial file with two upstream cases: "official › runs"
+// is covered by the evidence, "analytics › ported" is the one that is missing.
+func partialEntry() (inventory, mapping, map[string]string, string) {
+	inv, m, evidence, div := mixedClosure()
+	m.Entries[0].DesignedOutCases = nil
+	m.Entries[0].Disposition = "partial"
+	m.Entries[0].Rationale = "the analytics case needs the exporter, which is not ported"
+	m.Entries[0].MissingCases = []string{"analytics › ported"}
+	return inv, m, evidence, div
+}
+
+// TestCheckPartialEnumeratesMissingCases proves AGENTS.md's rule that a partial
+// disposition enumerates the missing cases: a partial entry without a list, with
+// an unknown, duplicate, ambiguous or designed-out id, or naming every case is
+// rejected, and the list is refused on any other disposition.
+func TestCheckPartialEnumeratesMissingCases(t *testing.T) {
+	cases := []struct {
+		name   string
+		mutate func(*inventory, *mapping)
+		want   string
+	}{
+		{"accepts a partial entry that names its missing case", func(*inventory, *mapping) {}, ""},
+		{"partial without missingCases", func(_ *inventory, m *mapping) {
+			m.Entries[0].MissingCases = nil
+		}, "enumerate its missingCases"},
+		{"partial with an empty list", func(_ *inventory, m *mapping) {
+			m.Entries[0].MissingCases = []string{}
+		}, "enumerate its missingCases"},
+		{"unknown case id", func(_ *inventory, m *mapping) {
+			m.Entries[0].MissingCases = []string{"analytics › typo"}
+		}, "not an upstream case"},
+		{"duplicate case id", func(_ *inventory, m *mapping) {
+			m.Entries[0].MissingCases = []string{"analytics › ported", "analytics › ported"}
+		}, "duplicate missingCases"},
+		{"every case missing", func(_ *inventory, m *mapping) {
+			m.Entries[0].MissingCases = []string{"official › runs", "analytics › ported"}
+		}, "classify the file pending"},
+		{"a case that is also designed out", func(_ *inventory, m *mapping) {
+			m.Entries[0].DesignedOutCases = []string{"analytics › ported"}
+		}, "both missing and designed out"},
+		{"ambiguous case id", func(inv *inventory, _ *mapping) {
+			inv.Files[0].Cases = append(inv.Files[0].Cases, inv.Files[0].Cases[1])
+		}, "ambiguous"},
+		{"missingCases on a ported entry", func(_ *inventory, m *mapping) {
+			m.Entries[0].Disposition = "ported"
+		}, "only partial entries"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			inv, m, evidence, div := partialEntry()
+			tc.mutate(&inv, &m)
+			root, invPath, mapPath := writeRepo(t, inv, m, evidence, div)
+			err := check(invPath, mapPath, "docs/parity/DIVERGENCES.md", root, false)
+			if tc.want == "" {
+				if err != nil {
+					t.Fatalf("partial entry with missingCases rejected: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error %v does not contain %q", err, tc.want)
+			}
+		})
 	}
 }

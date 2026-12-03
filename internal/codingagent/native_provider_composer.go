@@ -36,7 +36,7 @@ func chatModelsOf(models []ai.AnyModel) []*ai.Model {
 // NativeModelEntry lowers native model data to the configured backend representation without resolving credentials.
 func NativeModelEntry(model *ai.Model) ModelEntry {
 	cost := model.CostRates()
-	return ModelEntry{Type: model.Type, CatalogRecord: ai.CatalogRecordOf(model), ProviderID: model.ProviderMeta.ProviderID, ModelID: model.ID, DisplayName: model.DisplayName, API: string(model.ProviderMeta.API), BaseURL: model.ProviderMeta.BaseURL, Reasoning: model.ProviderMeta.Reasoning || model.Capabilities.MaxThinking != "", Input: slices.Clone(model.Input), ContextWindow: model.Capabilities.ContextWindow, MaxTokens: model.Capabilities.MaxOutputTokens, InputCost: cost.Input, OutputCost: cost.Output, CacheReadCost: cost.CacheRead, CacheWriteCost: cost.CacheWrite, CostTiers: slices.Clone(cost.Tiers), ModelHeaders: maps.Clone(model.ProviderMeta.Headers), Headers: maps.Clone(model.ProviderMeta.Headers), Compat: mergeCompat((*providerCompat)(model.ProviderMeta.Compat), nil), ThinkingLevelMap: cloneThinkingLevelMap(model.ThinkingLevelMap), SamplingParams: maps.Clone(model.SamplingParams), SamplingParamsByThinkingLevel: cloneSamplingParamsByThinkingLevel(model.SamplingParamsByThinkingLevel), PromptCache: maps.Clone(model.PromptCache), InputLimits: model.InputLimits.Clone()}
+	return ModelEntry{Type: model.Type, CatalogRecord: ai.CatalogRecordRefOf(model), ProviderID: model.ProviderMeta.ProviderID, ModelID: model.ID, DisplayName: model.DisplayName, API: string(model.ProviderMeta.API), BaseURL: model.ProviderMeta.BaseURL, Reasoning: model.ProviderMeta.Reasoning || model.Capabilities.MaxThinking != "", Input: slices.Clone(model.Input), ContextWindow: model.Capabilities.ContextWindow, MaxTokens: model.Capabilities.MaxOutputTokens, InputCost: cost.Input, OutputCost: cost.Output, CacheReadCost: cost.CacheRead, CacheWriteCost: cost.CacheWrite, CostTiers: slices.Clone(cost.Tiers), ModelHeaders: maps.Clone(model.ProviderMeta.Headers), Headers: maps.Clone(model.ProviderMeta.Headers), Compat: mergeCompat((*providerCompat)(model.ProviderMeta.Compat), nil), ThinkingLevelMap: cloneThinkingLevelMap(model.ThinkingLevelMap), SamplingParams: maps.Clone(model.SamplingParams), SamplingParamsByThinkingLevel: cloneSamplingParamsByThinkingLevel(model.SamplingParamsByThinkingLevel), SamplingParamsOrder: model.SamplingParamsOrder, SamplingParamsByThinkingLevelOrder: model.SamplingParamsByThinkingLevelOrder, PromptCache: maps.Clone(model.PromptCache), InputLimits: model.InputLimits.Clone()}
 }
 
 func nativeModelFromEntry(entry ModelEntry) *ai.Model {
@@ -45,10 +45,11 @@ func nativeModelFromEntry(entry ModelEntry) *ai.Model {
 	model.Type = entry.Type
 	model.Capabilities = generated.ToCapabilities()
 	model.SamplingParamsByThinkingLevel = cloneSamplingParamsByThinkingLevel(entry.SamplingParamsByThinkingLevel)
+	model.SamplingParamsOrder, model.SamplingParamsByThinkingLevelOrder = entry.SamplingParamsOrder, entry.SamplingParamsByThinkingLevelOrder
 	return model
 }
 
-func applyNativeExtensionModels(id string, base []*ai.Model, anyDefinitions []ai.AnyModel, extension ProviderConfigInput) ([]*ai.Model, error) {
+func applyNativeExtensionModels(id string, base []*ai.Model, anyDefinitions []ai.AnyModel, extension ProviderConfigInput, carrier bool) ([]*ai.Model, error) {
 	definitions := chatModelsOf(anyDefinitions)
 	models := make([]*ai.Model, 0, len(definitions))
 	baseIndex := newNativeModelIndex(base)
@@ -66,7 +67,7 @@ func applyNativeExtensionModels(id string, base []*ai.Model, anyDefinitions []ai
 			// provider-composer.ts extensionModelFromDefinition:286 words this differently from the models.json check.
 			return nil, fmt.Errorf(`Provider %s, model %s: no "api" specified. Set it at model level or provider level.`, id, model.ID)
 		}
-		if model.ProviderMeta.BaseURL == "" {
+		if model.ProviderMeta.BaseURL == "" && !carrier {
 			return nil, fmt.Errorf(`Provider %s: "baseUrl" is required when defining custom models.`, id)
 		}
 		// upstream: packages/coding-agent/src/core/provider-composer.ts:applyExtension sets headers: undefined; request headers come from ModelRuntime.getAuth.
@@ -308,7 +309,7 @@ func anyModelAPI(model ai.AnyModel) string {
 }
 
 // extensionNonChatModel materializes an extension image or classifier definition (provider-composer.ts extensionModelFromDefinition).
-func extensionNonChatModel(id string, models []ai.AnyModel, extension ProviderConfigInput, definition ai.AnyModel) (ai.AnyModel, error) {
+func extensionNonChatModel(id string, models []ai.AnyModel, extension ProviderConfigInput, definition ai.AnyModel, carrier bool) (ai.AnyModel, error) {
 	defaults := findExtensionModelDefaults(models, definition)
 	api := anyModelAPI(definition)
 	if api == "" && defaults != nil {
@@ -321,7 +322,7 @@ func extensionNonChatModel(id string, models []ai.AnyModel, extension ProviderCo
 	if baseURL == "" && defaults != nil {
 		baseURL = anyModelBaseURL(defaults)
 	}
-	if baseURL == "" {
+	if baseURL == "" && !carrier {
 		return nil, fmt.Errorf(`Provider %s: "baseUrl" is required when defining custom models.`, id)
 	}
 	// upstream: provider-composer.ts extensionModelFromDefinition sets headers: undefined; request headers come from ModelRuntime.getAuth.
@@ -349,6 +350,25 @@ func (r *ModelRegistry) nativeModelConfig(id string) (providerConfig, bool) {
 }
 
 func (r *ModelRegistry) composeNativeProvider(base *ai.ModelsProvider, extension *ProviderConfigInput) (*ai.ModelsProvider, error) {
+	return r.composeProvider(base, extension, false)
+}
+
+// composeCarrierProvider composes the provider of a native Provider object the extension registered through a carrier (Pi's registerNativeProvider): extension holds the carrier's models and callbacks, not an extension's provider configuration. Pi composes such a provider untouched (model-runtime.ts composeProvider: `base` is the Provider object): its models keep the base URL they have, or none, and a provider-level base URL is only the refresh context's.
+func (r *ModelRegistry) composeCarrierProvider(base *ai.ModelsProvider, extension *ProviderConfigInput) (*ai.ModelsProvider, error) {
+	return r.composeProvider(base, extension, true)
+}
+
+func (r *ModelRegistry) composeProvider(base *ai.ModelsProvider, extension *ProviderConfigInput, carrier bool) (*ai.ModelsProvider, error) {
+	// modelExtension is what the models are composed from: a carrier's provider-level base URL never reaches its models.
+	var modelExtension *ProviderConfigInput
+	if extension != nil {
+		modelExtension = extension
+		if carrier && extension.BaseURL != "" {
+			stripped := *extension
+			stripped.BaseURL = ""
+			modelExtension = &stripped
+		}
+	}
 	config, configured := r.nativeModelConfig(base.ID)
 	if !configured && extension == nil {
 		return base, nil
@@ -416,19 +436,23 @@ func (r *ModelRegistry) composeNativeProvider(base *ai.ModelsProvider, extension
 				definitions = dynamic
 			}
 			if definitions != nil {
-				models, err = applyNativeExtensionModels(base.ID, models, definitions, *extension)
+				models, err = applyNativeExtensionModels(base.ID, models, definitions, *modelExtension, carrier)
 				if err != nil {
 					return nil, err
 				}
-			} else if extension.BaseURL != "" {
+			} else if modelExtension.BaseURL != "" {
 				for i, model := range models {
 					copy := new(*model)
-					copy.ProviderMeta.BaseURL = extension.BaseURL
+					copy.ProviderMeta.BaseURL = modelExtension.BaseURL
 					models[i] = copy
 				}
 			}
 			if credential != nil && extension.OAuth != nil && extension.OAuth.ModifyModels != nil {
-				models = extension.OAuth.ModifyModels(models, *credential)
+				// provider-composer.ts:566-575: an exception of the synchronous hook reaches the caller of the model listing; the error is the listing's.
+				models, err = extension.OAuth.ModifyModels(models, *credential)
+				if err != nil {
+					return nil, err
+				}
 			}
 		}
 		for i, model := range models {
@@ -486,7 +510,7 @@ func (r *ModelRegistry) composeNativeProvider(base *ai.ModelsProvider, extension
 					}
 					continue
 				}
-				model, err := extensionNonChatModel(base.ID, configuredAll, *extension, definition)
+				model, err := extensionNonChatModel(base.ID, configuredAll, *modelExtension, definition, carrier)
 				if err != nil {
 					return nil, err
 				}
@@ -507,7 +531,7 @@ func (r *ModelRegistry) composeNativeProvider(base *ai.ModelsProvider, extension
 					continue
 				}
 				if extension != nil {
-					model = withBaseURL(model, firstModelValue(extension.BaseURL, anyModelBaseURL(model)))
+					model = withBaseURL(model, firstModelValue(modelExtension.BaseURL, anyModelBaseURL(model)))
 				}
 				all = append(all, model)
 			}
@@ -550,7 +574,17 @@ func (r *ModelRegistry) composeNativeProvider(base *ai.ModelsProvider, extension
 		if extension.OAuth != nil {
 			legacy := extension.OAuth
 			auth.OAuth = &ai.OAuthAuth{Name: legacy.Name, IsSubscription: legacy.IsSubscription, Login: adaptExtensionOAuthLogin(legacy.Login), Refresh: legacy.RefreshToken, ToAuth: func(credential ai.Credential) (ai.ModelAuth, error) {
-				return ai.ModelAuth{APIKey: legacy.GetAPIKey(credential)}, nil
+				if legacy.GetAPIKeyContext != nil {
+					key, err := legacy.GetAPIKeyContext(context.Background(), credential) //portlint:allow ctxbackground ai.OAuthAuth.ToAuth signature does not carry a context.Context
+					if err != nil {
+						return ai.ModelAuth{}, err
+					}
+					return ai.ModelAuth{APIKey: key}, nil
+				}
+				if legacy.GetAPIKey != nil {
+					return ai.ModelAuth{APIKey: legacy.GetAPIKey(credential)}, nil
+				}
+				return ai.ModelAuth{APIKey: credential.Access}, nil
 			}}
 		}
 	}
@@ -571,6 +605,12 @@ func (r *ModelRegistry) composeNativeProvider(base *ai.ModelsProvider, extension
 	}
 	provider.GetModels = currentModels
 	provider.GetAllModels = currentAllModels
+	// Extension hooks read context.credential, so they need the default credential refresh.
+	if extension != nil && (extension.RefreshModels != nil || extension.OAuth != nil && extension.OAuth.ModifyModels != nil) {
+		provider.RefreshModelsAuth = ""
+	} else {
+		provider.RefreshModelsAuth = base.RefreshModelsAuth
+	}
 	provider.Auth = ai.ProviderAuth{APIKey: composeAPIKeyAuth(base.ID, auth, authConfig), OAuth: composeOAuthAuth(base.ID, auth.OAuth, authConfig)}
 	if base.RefreshModels != nil || (extension != nil && (extension.RefreshModels != nil || extension.OAuth != nil && extension.OAuth.ModifyModels != nil)) {
 		provider.RefreshModels = func(ctx ai.RefreshModelsContext) error {
@@ -595,7 +635,7 @@ func (r *ModelRegistry) composeNativeProvider(base *ai.ModelsProvider, extension
 				if err != nil {
 					return err
 				}
-				if _, err := applyNativeExtensionModels(base.ID, defaults, models, *extension); err != nil {
+				if _, err := applyNativeExtensionModels(base.ID, defaults, models, *modelExtension, carrier); err != nil {
 					return err
 				}
 				configuredAll, err := configuredAllModels()
@@ -606,7 +646,7 @@ func (r *ModelRegistry) composeNativeProvider(base *ai.ModelsProvider, extension
 					if ai.IsModelType(definition, ai.ModelTypeChat) {
 						continue
 					}
-					if _, err := extensionNonChatModel(base.ID, configuredAll, *extension, definition); err != nil {
+					if _, err := extensionNonChatModel(base.ID, configuredAll, *modelExtension, definition, carrier); err != nil {
 						return err
 					}
 				}

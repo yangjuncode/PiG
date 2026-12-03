@@ -10,7 +10,7 @@ Variables named `PI_*` are read for compatibility with upstream Pi. Directory va
 
 | Variable | Effect |
 |---|---|
-| `PIG_HOME` | Configuration root. Default `~/.pig` |
+| `PIG_HOME` | Configuration root. Default `$XDG_CONFIG_HOME/pig` when `XDG_CONFIG_HOME` is set, else `~/.pig`. An empty value is ignored |
 | `XDG_CONFIG_HOME` | When `PIG_HOME` is not set, the configuration root is `$XDG_CONFIG_HOME/pig` |
 | `PIG_CODING_AGENT_DIR` | Agent directory alone in default mode. Default `$PIG_HOME/agent` |
 | `PIG_USE_PI_DIRS` | Exact value `1` selects Pi's agent directory and project `.pi` resources (D2). Off by default |
@@ -24,13 +24,13 @@ In default mode, `PIG_HOME` moves settings, keybindings, sessions, trust decisio
 |---|---|
 | `PIG_OFFLINE`, `PI_OFFLINE` | Do not check for package updates or refresh dynamic model catalogs such as Radius. Accepts `1`, `true` or `yes`; any `PI_OFFLINE` value stops the catalog refresh |
 | `PIG_UPDATE_URL` | Release manifest used by `pig update` |
+| `PIG_SELF_UPDATE_COMMAND` / `PI_SELF_UPDATE_COMMAND` | Command `pig update` runs to update PiG itself, split on whitespace (no quoting), with `{packageName}`, `{version}` and `{installSpec}` placeholders. `PIG_SELF_UPDATE_COMMAND` is read first and either takes precedence over the `selfUpdateCommand` setting. |
 | `PIG_UPDATE_TRUST_ROOT` | Public key that signs the release manifest |
 | `PI_SKIP_VERSION_CHECK` | Do not check for a newer PiG release at startup. Any non-empty value disables the check, as in Pi. `pig update` still checks |
 | `PI_OAUTH_CALLBACK_HOST` | Host the OAuth callback listens on |
 | `PI_SHARE_GATEWAY_URL` | Artifact upload endpoint used only when you run `/share`. Default `https://pi-in-go.dev/v1/artifacts?visibility=unlisted&title=PiG+session` |
 | `PI_CODEMODE_MAX_WORKERS` | Maximum codemode VMs alive at once across all sessions in the process; default `2`. Each VM's script may use up to 256 MB. Raise it when one process runs several sessions, such as in-process subagents. A value that is not a positive integer is ignored; the variable is read on every script. Further scripts wait for a free VM. See [Codemode](codemode.md) |
 | `PI_TELEMETRY` | Override the `enableInstallTelemetry` setting: `1`, `true` or `yes` enables it, anything else disables it. Gates the install/update ping to `https://pi-in-go.dev/api/report-install?version=<version>` (sent only after a fresh install or an update with new changelog entries) and the OpenRouter/NVIDIA/Cloudflare attribution headers. `PI_OFFLINE` also stops the ping regardless of this setting. |
-| `PIG_INSTALL_TELEMETRY_URL` | Overrides the install/update ping's destination URL. No upstream equivalent; tests use it to point at a local server instead of the network. |
 
 Set `PIG_OFFLINE` in CI. Without it, every run checks for updates and fails
 slowly when the network is blocked.
@@ -50,7 +50,7 @@ mode.
 | `PIG_RENDER_DEBUG` | Write render diagnostics |
 | `PI_TUI_DEBUG_REDRAW` | Log why the screen was fully repainted. Needs the exact value `1` |
 | `PIG_STARTUP_TRACE` | Time each startup step |
-| `PIG_PROFILE` | Write Go runtime profiles when PiG exits. Takes a comma-separated list of `cpu`, `heap`, `allocs`, `block`, `mutex`, `goroutine`, `trace`, `metrics` and `flight`. `metrics` writes `pig-<pid>-metrics.json`: allocation and GC counts for the whole run, live heap, peak RSS, and the goroutines, open files and child processes left at exit. `flight` keeps the last 10 seconds of the execution trace in memory and writes it as `<agent dir>/crash-output/<pid>.flight.trace` (mode 0600) when the session ends without a user request, beside the crash output file; it writes nothing at a normal exit |
+| `PIG_PROFILE` | Write Go runtime profiles when PiG exits. Takes a comma-separated list of `cpu`, `heap`, `allocs`, `block`, `mutex`, `goroutine`, `trace`, `metrics` and `flight`. `metrics` writes `pig-<pid>-metrics.json`: allocation and GC counts for the whole run, live heap, peak RSS, and the goroutines, open files and child processes left at exit. `flight` keeps the last 10 seconds of the execution trace in memory and writes it as `<agent dir>/crash-output/<pid>.flight.trace` (mode 0600) when the session ends without a user request, beside the crash output file; it writes nothing at a normal exit. Heap-profile sampling is off unless the process asks for it (D627): a heap profile that another tool takes from a default run is empty, while `heap` and `allocs` here, or `GODEBUG=memprofilerate=N`, keep it on from the start of the process. |
 | `PIG_PROFILE_DIR` | Directory for `PIG_PROFILE` output. Default: the working directory |
 
 Use `PIG_DEBUG_KEYS` when a keybinding does not respond: it shows whether the key
@@ -111,6 +111,7 @@ Each has a setting that does the same thing. A `terminal.hyperlinks`,
 |---|---|
 | `PIG_PIGLET_NAME` | Piglet to run |
 | `PIG_PIGLET_PATH` | Directories searched for piglets |
+| `PIG_ACTIVE_PIGLET_SOURCE` | A session sets it for its tools: the path of the Piglet it runs, or the name of a Piglet Binary. `pig status`, `pig diagnose` and `pig piglet show` read it. Setting it does not select a Piglet. |
 | `PIG_SDK_GO_ROOT` | Go SDK used when building an extension |
 | `PIG_SDK_PY_ROOT` | Python SDK used when building an extension |
 | `PIG_SDK_RS_ROOT` | Rust SDK used when building an extension |

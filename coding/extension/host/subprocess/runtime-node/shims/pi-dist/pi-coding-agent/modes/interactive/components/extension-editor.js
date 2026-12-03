@@ -1,6 +1,6 @@
 /**
  * Multi-line editor component for extensions.
- * Supports Ctrl+G for external editor.
+ * Supports the app.editor.external keybinding for an external editor.
  */
 import { Container, Editor, getKeybindings, Spacer, Text, } from "../../../../../pi-tui.mjs";
 import { editInExternalEditor } from "../external-editor.js";
@@ -14,6 +14,8 @@ export class ExtensionEditorComponent extends Container {
     tui;
     keybindings;
     externalEditorCommand;
+    /** Shows external editor failures; renders nothing while empty. */
+    externalEditorStatus = new Text("", 1, 0);
     _focused = false;
     get focused() {
         return this._focused;
@@ -54,9 +56,10 @@ export class ExtensionEditorComponent extends Container {
             this.onSubmitCallback(text);
         };
         this.addChild(this.editor);
+        this.addChild(this.externalEditorStatus);
         this.addChild(new Spacer(1));
         // Add hint
-        const hint = keyHint("tui.select.confirm", "submit") +
+        const hint = keyHint("tui.input.submit", "submit") +
             "  " +
             keyHint("tui.input.newLine", "newline") +
             "  " +
@@ -90,6 +93,7 @@ export class ExtensionEditorComponent extends Container {
                 command: this.externalEditorCommand,
                 content,
             });
+            this.externalEditorStatus.setText(result.status === "failed" ? theme.fg("warning", result.message) : "");
             if (result.status === "complete") {
                 this.editor.setText(result.content);
             }

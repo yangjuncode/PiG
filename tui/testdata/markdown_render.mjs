@@ -3,7 +3,8 @@ import { readFileSync, realpathSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 const root = realpathSync(new URL("../../extensions/sdk-ts/node_modules/@earendil-works/pi-coding-agent/", import.meta.url)) + "/";
 if (JSON.parse(readFileSync(root + "package.json", "utf8")).version !== process.argv[2]) throw new Error("Wrong Pi oracle version");
-const { Markdown, setCapabilities } = await import(pathToFileURL(root + "node_modules/@earendil-works/pi-tui/dist/index.js"));
+const { Markdown: pinnedMarkdown, setCapabilities } = await import(pathToFileURL(root + "node_modules/@earendil-works/pi-tui/dist/index.js"));
+const Markdown = pinnedMarkdown;
 setCapabilities({ images: null, trueColor: true, hyperlinks: false });
 let input = "";
 process.stdin.setEncoding("utf8"); // decode across chunk boundaries: `input += chunk` on Buffers splits a multi-byte character at a 64 KiB edge
@@ -15,6 +16,16 @@ const theme = {
 };
 const results = JSON.parse(input).map((probe) => {
   const md = new Markdown(probe.text, probe.paddingX, probe.paddingY, theme);
-  return probe.widths.map((width) => md.render(width));
+  return probe.widths.map((width) => {
+    if (!probe.then) return md.render(width);
+    // A component that rendered the text and is then given others, as the interactive mode streams an answer.
+    const streamed = new Markdown(probe.text, probe.paddingX, probe.paddingY, theme);
+    let rows = streamed.render(width);
+    for (const text of probe.then) {
+      streamed.setText(text);
+      rows = streamed.render(width);
+    }
+    return rows;
+  });
 });
 process.stdout.write(JSON.stringify(results));

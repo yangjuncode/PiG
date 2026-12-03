@@ -3,6 +3,7 @@ package ai
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -270,27 +271,19 @@ func TestCopilotTokenManager_MissingRefresh(t *testing.T) {
 }
 
 func TestCopilotTokenManager_Expired_Refreshes(t *testing.T) {
-	// Stand up a fake token endpoint that returns a fresh copilot token.
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !strings.Contains(r.URL.Path, "/copilot_internal/v2/token") {
-			w.WriteHeader(404)
-			return
+	// refreshCopilotToken asks https://api.github.com/copilot_internal/v2/token through http.DefaultClient; the stand-in answers what GitHub answers a refresh
+	// token it does not know, so the test needs no network.
+	var tokenRequests []string
+	defaultTransport := http.DefaultTransport
+	http.DefaultTransport = roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		if request.URL.Scheme != "https" || request.URL.Host != "api.github.com" || request.URL.Path != "/copilot_internal/v2/token" {
+			t.Errorf("unexpected request %s %s", request.Method, request.URL)
+			return nil, errors.New("unexpected request")
 		}
-		// Verify bearer token is the refresh token
-		if got := r.Header.Get("Authorization"); got != "Bearer ghu_test_refresh" {
-			t.Errorf("Authorization = %q, want Bearer ghu_test_refresh", got)
-		}
-		futureExp := time.Now().Add(30 * time.Minute).Unix()
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"token":"fresh-access-token","expires_at":`+
-			strings.TrimRight(strings.TrimRight(
-				func() string { s := time.Unix(futureExp, 0).Format("2006"); return s }(), "0"), "0")+`}`)
-		// Simpler: just write a valid response
-	}))
-	t.Cleanup(srv.Close)
-
-	// This test can't fully work without overriding the refresh URL.
-	// Instead, test that an expired token triggers an error mentioning refresh.
+		tokenRequests = append(tokenRequests, request.Header.Get("Authorization"))
+		return &http.Response{StatusCode: http.StatusUnauthorized, Status: "401 Unauthorized", Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"message":"Bad credentials"}`)), Request: request}, nil
+	})
+	t.Cleanup(func() { http.DefaultTransport = defaultTransport })
 	auth, err := NewAuthStorage(t.TempDir() + "/auth.json")
 	if err != nil {
 		t.Fatal(err)
@@ -308,9 +301,11 @@ func TestCopilotTokenManager_Expired_Refreshes(t *testing.T) {
 
 	mgr := &copilotTokenManager{auth: auth}
 	_, err = mgr.getAccessToken(context.Background())
-	// Will fail because refreshCopilotToken hits real github.com: expect error
 	if err == nil {
-		t.Fatal("expected error when refresh hits real endpoint")
+		t.Fatal("expected error when the refresh token is rejected")
+	}
+	if len(tokenRequests) != 1 || tokenRequests[0] != "Bearer ghu_test_refresh" {
+		t.Errorf("token requests = %q, want one with Bearer ghu_test_refresh", tokenRequests)
 	}
 	if !strings.Contains(err.Error(), "refresh failed") {
 		t.Errorf("error = %q, want mention of 'refresh failed'", err.Error())
@@ -609,7 +604,7 @@ func TestNewCopilotProvider_APIRouting(t *testing.T) {
 	// anthropic-messages → anthropic provider (Copilot Claude models).
 	p, err = NewCopilotProvider(CopilotProviderConfig{
 		Auth:  auth,
-		Model: "claude-opus-5",
+		Model: "claude-opus-4.8",
 		API:   APIAnthropicMessages,
 	})
 	if err != nil {
@@ -628,13 +623,13 @@ func TestNewCopilotProvider_APIRouting(t *testing.T) {
 // Ports packages/ai/test/github-copilot-anthropic.test.ts:59,83,117.
 func TestCopilotAnthropicUpstream(t *testing.T) {
 	t.Run("applies Copilot-specific adaptive thinking effort overrides", func(t *testing.T) {
-		for _, id := range []string{"claude-opus-5", "claude-opus-5.5", "claude-sonnet-4.6"} {
+		for _, id := range []string{"claude-opus-4.8", "claude-opus-5.5", "claude-sonnet-4.6"} {
 			m := mustGeneratedModel(t, "github-copilot", id)
 			levels := GetSupportedThinkingLevels(m.ToModel())
 			if !slices.Contains(levels, ThinkingMax) || (id != "claude-sonnet-4.6" && !slices.Contains(levels, ThinkingXHigh)) || (id == "claude-sonnet-4.6" && slices.Contains(levels, ThinkingXHigh)) {
 				t.Fatalf("%s levels = %v", id, levels)
 			}
-			if id == "claude-opus-5" || id == "claude-opus-5.5" {
+			if id == "claude-opus-4.8" || id == "claude-opus-5.5" {
 				if m.API != APIAnthropicMessages || m.ContextWindow != 1000000 {
 					t.Fatalf("%s metadata = %+v", id, m)
 				}
@@ -714,7 +709,7 @@ func TestCopilotAnthropicUpstream(t *testing.T) {
 func TestCopilotSSE_AnthropicMessages(t *testing.T) {
 	// Anthropic-format SSE that the Copilot proxy returns for Claude models.
 	sseData := `event: message_start
-data: {"type":"message_start","message":{"id":"msg-1","type":"message","role":"assistant","content":[],"model":"claude-opus-5","stop_reason":null,"usage":{"input_tokens":100,"output_tokens":0}}}
+data: {"type":"message_start","message":{"id":"msg-1","type":"message","role":"assistant","content":[],"model":"claude-opus-4.8","stop_reason":null,"usage":{"input_tokens":100,"output_tokens":0}}}
 
 event: content_block_start
 data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}
@@ -758,7 +753,7 @@ data: {"type":"message_stop"}
 	// Build provider directly using the Anthropic config with Copilot callbacks,
 	// matching what NewCopilotProvider does for APIAnthropicMessages.
 	inner := NewAnthropicProvider(AnthropicConfig{
-		Model:        "claude-opus-5",
+		Model:        "claude-opus-4.8",
 		ProviderID:   "github-copilot",
 		ExtraHeaders: copilotStaticHeaders,
 		Compat:       &AnthropicMessagesCompat{ForceAdaptiveThinking: new(true)},
@@ -868,8 +863,8 @@ data: {"type":"message_stop"}
 	if err := json.Unmarshal(capturedBody, &body); err != nil {
 		t.Fatalf("unmarshal body: %v", err)
 	}
-	if m, ok := body["model"]; !ok || m != "claude-opus-5" {
-		t.Errorf("body model = %v, want %q", m, "claude-opus-5")
+	if m, ok := body["model"]; !ok || m != "claude-opus-4.8" {
+		t.Errorf("body model = %v, want %q", m, "claude-opus-4.8")
 	}
 	// Anthropic format uses "messages" array and "max_tokens"
 	if _, ok := body["messages"]; !ok {
@@ -1293,8 +1288,9 @@ func TestCopilotRuntimeTokenOutranksStoredCredential(t *testing.T) {
 // upstream API leaves read model.compat. github-copilot.json gives
 // claude-haiku-4.5 supportsEagerToolInputStreaming false, so its tools omit
 // eager_input_streaming (.upstream/v0.87.1/packages/ai/src/api/anthropic-messages.ts:209),
-// and gemini-3.8-flash supportsDeveloperRole false, so its instructions use the
-// system role (openai-completions.ts:1225).
+// and gemini-3.8-flash supportsStore false, so its request omits store (the
+// system instruction role is the openai-completions default for every host
+// except OpenAI's).
 func TestNewCopilotProviderCatalogCompat(t *testing.T) {
 	cases := []struct {
 		model string
@@ -1306,7 +1302,7 @@ func TestNewCopilotProviderCatalogCompat(t *testing.T) {
 				t.Errorf("claude-haiku-4.5 tools must omit eager_input_streaming: %s", body)
 			}
 		}},
-		{"claude-opus-5", APIAnthropicMessages, func(t *testing.T, body string) {
+		{"claude-opus-4.8", APIAnthropicMessages, func(t *testing.T, body string) {
 			if !strings.Contains(body, `"eager_input_streaming":true`) {
 				t.Errorf("claude-opus-5 tools must keep eager_input_streaming (compat unset): %s", body)
 			}
@@ -1314,6 +1310,9 @@ func TestNewCopilotProviderCatalogCompat(t *testing.T) {
 		{"gemini-3.8-flash", APIOpenAICompletions, func(t *testing.T, body string) {
 			if !strings.Contains(body, `"role":"system"`) || strings.Contains(body, `"role":"developer"`) {
 				t.Errorf("gemini-3.8-flash must send the system role: %s", body)
+			}
+			if strings.Contains(body, `"store"`) {
+				t.Errorf("gemini-3.8-flash must omit store (catalog compat supportsStore=false): %s", body)
 			}
 		}},
 	}

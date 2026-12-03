@@ -1,6 +1,6 @@
 # Models
 
-A model in PiG is identified by a **provider-qualified spec**: `provider/modelID`. Model-selection options such as `--model`, `/model`, `Ctrl+P` cycling, and the extension `setModel()` call accept provider-qualified specs. Scoped model entries in settings also use that form. The saved default is an exception: set `defaultProvider` to the provider and `defaultModel` to the model ID without the provider prefix. A provider-qualified `defaultModel` does not select that model at startup.
+A model in PiG is identified by a **provider-qualified spec**: `provider/modelID`. Model-selection options such as `--model`, `/model` and `Ctrl+P` cycling accept provider-qualified specs. An extension's `setModel()` takes a model object, as Pi's does; the Go, Python, Rust and Lisp SDKs also take the spec. Scoped model entries in settings also use that form. The saved default is an exception: set `defaultProvider` to the provider and `defaultModel` to the model ID without the provider prefix. A provider-qualified `defaultModel` does not select that model at startup.
 
 `--model` and `/model` resolve a bare model ID across all providers, as Pi does. The Go function `coding.BuildModel` is different: it reads a spec without a `/` as `openai/<id>`. Always pass `provider/id` to `BuildModel`.
 
@@ -13,7 +13,7 @@ A model in PiG is identified by a **provider-qualified spec**: `provider/modelID
 | `Ctrl+P` / `Shift+Ctrl+P` | Cycle next/previous within scoped models. |
 | `/scoped-models` | Edit the cycle list interactively. |
 | `--models a,b,c` | Set scope for this run only (does not persist). |
-| `setModel(spec)` (extension API) | Programmatic switch. The Go SDK's `Context.SetModel` returns `(applied, error)`. |
+| `setModel(model)` (extension API) | Programmatic switch to a model object: one from the model registry, as it is or edited, or one built by hand for a provider PiG knows. The session uses the object's context window, limits, base URL and compat. Go `Context.SetModel(model)` returns `(applied, error)`; `Context.SetModelNamed("provider/id")`, and a `provider/id` string in Python, Rust and Lisp, switch by spec. |
 
 The selector lists models from providers with configured authentication. It uses `GEMINI_API_KEY` for Google Gemini, not `GOOGLE_API_KEY`. Providers without configured authentication are omitted.
 
@@ -23,7 +23,7 @@ An extension can add models that choose a physical model for each request. See [
 
 PiG integrates with the llama.cpp router. The router discovers GGUF files and loads models on demand. The `/llama` command manages the router, and `/model` selects one of its models. See [llama.cpp](llama-cpp.md).
 
-For Ollama, LM Studio, vLLM, SGLang, and other compatible servers, [configure a compatible endpoint](#configure-a-compatible-endpoint) in `models.json`.
+For Ollama, LM Studio, vLLM, SGLang, and other compatible servers, [configure a compatible endpoint](#configure-a-compatible-endpoint) in `models.json`. [llama-swap](llama-cpp.md#llama-swap) is one of them: `/llama` manages a llama.cpp router, not llama-swap.
 
 ## Configure a compatible endpoint
 
@@ -49,6 +49,8 @@ The dummy key makes the model available; Ollama ignores it. For an authenticated
 A custom model needs an `api` on the model or on its provider, unless it replaces a built-in model of that provider. Without one, PiG reports `Provider "<provider>": Provider <provider>, model <model>: no "api" specified. Set at provider or model level.` and ignores that provider's `models.json` entry, as Pi does. PiG 0.4.x defaulted the `api`. A model whose `contextWindow` or `maxTokens` is zero or negative is rejected the same way (`Provider <provider>, model <model>: invalid contextWindow`).
 
 A `models` entry adds or replaces a model with the same ID on that provider. Use `modelOverrides` to change the metadata of an existing built-in or extension-provided model without replacing the provider's model list. Unknown override IDs are ignored.
+
+[Models Configuration](models-configuration.md) lists every field of `models.json`.
 
 ### Describe model input and caching
 
@@ -82,6 +84,20 @@ Use `promptCache` to declare the provider's cache lifetime in seconds for the `s
 ```
 
 A model without a lifetime for the active tier is not eligible for cache warming. A `modelOverrides` entry can set `inputLimits` or `promptCache` for a built-in or extension model. See [cache warming](settings.md#cache-warming).
+
+### Map thinking levels
+
+Use `thinkingLevelMap` to choose which thinking levels `/thinking` offers and which provider value PiG sends for each:
+
+```json
+{
+  "id": "reasoning-model",
+  "reasoning": true,
+  "thinkingLevelMap": { "minimal": null, "xhigh": "xhigh", "max": "max" }
+}
+```
+
+A string is sent to the provider as the effort value, and `null` hides the level. Levels left out use the provider's default value for `off` through `high`. `xhigh` and `max` are opt-in: PiG offers them only when the map gives them a string, which must be a value the provider accepts. Set the map in `models.json`, on a custom model or in a `modelOverrides` entry for a built-in model, not in `settings.json`.
 
 ### Configure sampling by thinking level
 
@@ -136,7 +152,7 @@ A model is reasoning-capable when its catalog entry sets `reasoning: true`; `thi
 
 Extensions read the active model with `ctx.model` (Node) or `Context.GetModelInfo()` (Go SDK, returns `(*ModelInfo, error)`). The Go SDK's `ModelInfo` carries `ID`, `Name`, `Provider`, `ContextWindow`, `MaxOutputTokens`, `Reasoning`, `InputLimits` and the per-million-token costs `InputCostPer1M`, `OutputCostPer1M`, `CacheReadCostPer1M` and `CacheWriteCostPer1M`.
 
-## Use classifier models
+## Use decision models
 
 Classifier models do not chat. They answer typed questions about JSON state: pick one of several choices, answer yes or no, or give a score, each with probabilities. The built-in catalog includes TypeSafe's Jev model from these providers, Cloudflare's Clef and Clef Flash models from Workers AI, and OpenAI's GPT-6 Luna through the [Decisions API](https://developers.openai.com/api/docs/guides/decisions):
 

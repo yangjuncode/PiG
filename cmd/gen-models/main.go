@@ -1,20 +1,27 @@
-// Command gen-models reads upstream pi's catalog and emits ai/models_generated.go. Optional raw models.dev and OpenRouter API snapshots regenerate verified effort controls before emission.
-//
-// Run via `go generate ./ai/...` or directly:
+// Command gen-models has two jobs. With -src it reads upstream pi's generated catalog (models.generated.ts or .js and the provider
+// data its shards import) and emits ai/models_generated.go and its companions:
 //
 //	go run ./cmd/gen-models \
 //	  -src .upstream/current/packages/ai/src/models.generated.ts \
 //	  -out ai/models_generated.go
 //
 // 中文导读：模型目录生成器——main；职责：Record is the entry's JSON as the catalog data spells it, compacted: Pi's model object, member order included。
+// Without -src it ports packages/ai/catalog/generate.ts: it fetches models.dev (v2), OpenRouter, Vercel AI Gateway, NVIDIA NIM and
+// Radius, builds every provider's catalog (internal/modelgen/providers) and writes the provider data files (-data-output) and
+// the public catalog JSON (-json-output), byte for byte as Pi's generator writes them.
+//
+// The responses it builds from come from the network, from -record/-replay (a directory of recorded responses), or from a catalog source,
+// the committed recording the repository's catalogs are made of (automation/gen/catalog-source): -record-source fetches live and replaces
+// the source when the run succeeds (make model-catalogs-live), -replay-source runs offline over it and writes the manifest generatedAt the
+// source's fetch time, so a regeneration writes the same bytes on any day.
 package main
 
 import (
 	"bufio"
 	"bytes"
 	"cmp"
-	"context"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"errors"
 	"flag"
 	"fmt"
@@ -30,6 +37,7 @@ import (
 	"time"
 
 	"github.com/MichaelKinsy/PiG/internal/jsnumber"
+	"github.com/MichaelKinsy/PiG/internal/jsonopts"
 )
 
 type modelRow struct {
@@ -51,6 +59,7 @@ type modelRow struct {
 	OutputCost       float64
 	CacheRead        float64
 	CacheWrite       float64
+	ImageOutput      *float64
 	Tiers            []jsonCostTier
 	Reasoning        bool
 	Inputs           []string // text/image/audio/video
@@ -75,12 +84,16 @@ type ModelCompat struct {
 	MaxTokensField                              string                     `json:"maxTokensField,omitempty"`
 	RequiresToolResultName                      *bool                      `json:"requiresToolResultName,omitempty"`
 	RequiresAssistantAfterToolResult            *bool                      `json:"requiresAssistantAfterToolResult,omitempty"`
+	RequiresNonNullAssistantContent             *bool                      `json:"requiresNonNullAssistantContent,omitempty"`
+	RequiresToolsWithToolHistory                *bool                      `json:"requiresToolsWithToolHistory,omitempty"`
+	PromptCacheKeyMode                          string                     `json:"promptCacheKeyMode,omitempty"`
 	RequiresThinkingAsText                      *bool                      `json:"requiresThinkingAsText,omitempty"`
 	RequiresReasoningContentOnAssistantMessages *bool                      `json:"requiresReasoningContentOnAssistantMessages,omitempty"`
 	ThinkingFormat                              string                     `json:"thinkingFormat,omitempty"`
 	CacheControlFormat                          string                     `json:"cacheControlFormat,omitempty"`
 	SendSessionAffinityHeaders                  *bool                      `json:"sendSessionAffinityHeaders,omitempty"`
 	SupportsStrictMode                          *bool                      `json:"supportsStrictMode,omitempty"`
+	SupportsReasoningReplay                     *bool                      `json:"supportsReasoningReplay,omitempty"`
 	SupportsStrictTools                         *bool                      `json:"supportsStrictTools,omitempty"`
 	SupportsOpenAIGrammarTools                  *bool                      `json:"supportsOpenAIGrammarTools,omitempty"`
 	SupportsExplicitPromptCacheMode             *bool                      `json:"supportsExplicitPromptCacheMode,omitempty"`
@@ -126,32 +139,91 @@ var (
 	reDataImport = regexp.MustCompile(`import\s+values\s+from\s+"(\./data/[^"]+\.json)"`)
 )
 
+// runGeneration runs the generator over live responses, a recording, or a catalog source, and returns the exit status. It owns the
+// scratch directories, so the process exit leaves none behind.
+func runGeneration(options generatorOptions, record, replay, recordSourceDir, replaySourceDir string) int {
+	modes := 0
+	for _, mode := range []string{record, replay, recordSourceDir, replaySourceDir} {
+		if mode != "" {
+			modes++
+		}
+	}
+	if modes > 1 {
+		fmt.Fprintln(os.Stderr, "Error: -record, -replay, -record-source and -replay-source cannot be combined")
+		return 1
+	}
+	var finish func() error
+	switch {
+	case recordSourceDir != "":
+		var cleanup func()
+		var err error
+		if finish, cleanup, err = recordSource(recordSourceDir); err != nil {
+			fmt.Fprintln(os.Stderr, "Error:", err)
+			return 1
+		}
+		defer cleanup()
+	case replaySourceDir != "":
+		cleanup, err := replaySource(replaySourceDir)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "Error:", err)
+			return 1
+		}
+		defer cleanup()
+	default:
+		if err := configureFixtures(record, replay); err != nil {
+			fmt.Fprintln(os.Stderr, "Error:", err)
+			return 1
+		}
+	}
+	if err := generateModels(options); err != nil {
+		fmt.Fprintln(os.Stderr, "Error:", err)
+		return 1
+	}
+	if finish != nil {
+		if err := finish(); err != nil {
+			fmt.Fprintln(os.Stderr, "Error:", err)
+			return 1
+		}
+		fmt.Println("Recorded the catalog source under", recordSourceDir)
+	}
+	return 0
+}
+
 func main() {
-	src := flag.String("src", "", "path to upstream models.generated.ts or .js")
+	src := flag.String("src", "", "path to upstream models.generated.ts or .js: emit the Go catalogs from it")
 	out := flag.String("out", "ai/models_generated.go", "output Go file for chat models")
 	imageOut := flag.String("image-out", "", "output Go file for image models (default image_models_generated.go beside -out)")
 	classifierOut := flag.String("classifier-out", "", "output Go file for classifier models (default classifier_models_generated.go beside -out)")
 	providerOut := flag.String("provider-out", "", "output Go file for the barrel's provider ids (default providers_generated.go beside -out)")
-	modelsDev := flag.String("models-dev", "", "raw models.dev API JSON snapshot for verified reasoning controls")
-	openRouter := flag.String("openrouter", "", "raw OpenRouter models API JSON snapshot for reasoning controls")
-	strict := flag.Bool("strict", false, "validate models.dev Individual model membership before publication")
-	jsonOnly := flag.Bool("json-only", false, "emit the models.dev Fireworks and Qwen Token Plan stages as JSON without changing Go catalogs")
-	jsonOutput := flag.String("json-output", "", "output directory for models.dev JSON catalogs")
-	pretty := flag.Bool("pretty", false, "indent JSON catalog output")
+	strict := flag.Bool("strict", false, "generation: fail instead of degrading when upstream data is unexpected")
+	dataOnly := flag.Bool("data-only", false, "generation: regenerate the provider data files of the providers already in -data-output")
+	jsonOnly := flag.Bool("json-only", false, "generation: write only the public catalog JSON (-json-output)")
+	jsonOutput := flag.String("json-output", "", "generation: output directory for the public catalog JSON")
+	dataOutput := flag.String("data-output", "", "generation: directory for the provider data files (<provider>.json and .manifest.json)")
+	pretty := flag.Bool("pretty", false, "generation: indent JSON output")
+	record := flag.String("record", "", "generation: store every upstream response under this directory")
+	replay := flag.String("replay", "", "generation: serve the responses recorded under this directory instead of fetching")
+	recordSourceDir := flag.String("record-source", "", "generation: fetch live and, when the run succeeds, replace the catalog source (responses.tar.gz and meta.json) in this directory")
+	replaySourceDir := flag.String("replay-source", "", "generation: serve the catalog source in this directory instead of fetching; the manifest generatedAt is its fetch time")
+	mergeSourceDir := flag.String("merge-source", "", "take the models named by -merge-ids from one live models.dev fetch into the catalog source in this directory; every other byte of the recording stays")
+	mergeIDs := flag.String("merge-ids", "", "with -merge-source: comma-separated <provider>/<model> ids of the models.dev response")
 	flag.Parse()
-	if *src == "" && (*strict || *jsonOnly || *jsonOutput != "") {
-		if *jsonOnly && *jsonOutput == "" {
-			fmt.Fprintln(os.Stderr, "--json-only requires --json-output")
-			os.Exit(1)
+	if *mergeSourceDir != "" {
+		if *src != "" || *strict || *dataOnly || *jsonOnly || *jsonOutput != "" || *dataOutput != "" || *record != "" || *replay != "" || *recordSourceDir != "" || *replaySourceDir != "" {
+			fmt.Fprintln(os.Stderr, "gen-models: -merge-source cannot be combined with another mode")
+			os.Exit(2)
 		}
-		if err := generateModelsDev(context.Background(), modelsDevGeneratorOptions{Strict: *strict, JSONOnly: *jsonOnly, JSONOutput: *jsonOutput, Pretty: *pretty, GoOutput: *out}); err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
-		}
-		return
+		os.Exit(runMergeSource(*mergeSourceDir, *mergeIDs))
 	}
 	if *src == "" {
+		if *strict || *dataOnly || *jsonOnly || *jsonOutput != "" || *dataOutput != "" || *record != "" || *replay != "" || *recordSourceDir != "" || *replaySourceDir != "" {
+			os.Exit(runGeneration(generatorOptions{strict: *strict, dataOnly: *dataOnly, jsonOnly: *jsonOnly, jsonOutputDir: *jsonOutput, dataOutputDir: *dataOutput, pretty: *pretty}, *record, *replay, *recordSourceDir, *replaySourceDir))
+		}
 		fmt.Fprintln(os.Stderr, "gen-models: -src is required")
+		os.Exit(2)
+	}
+	if *strict || *dataOnly || *jsonOnly || *jsonOutput != "" || *dataOutput != "" || *record != "" || *replay != "" || *recordSourceDir != "" || *replaySourceDir != "" {
+		fmt.Fprintln(os.Stderr, "gen-models: -strict, -data-only, -json-only, -json-output, -data-output, -record, -replay, -record-source and -replay-source generate catalog data and cannot be combined with -src")
 		os.Exit(2)
 	}
 	if *imageOut == "" {
@@ -170,13 +242,8 @@ func main() {
 		fmt.Fprintln(os.Stderr, "load:", err)
 		os.Exit(1)
 	}
-	applyCarriedFixes(&catalog)
 	if len(catalog.Chat) == 0 {
 		fmt.Fprintln(os.Stderr, "gen-models: parsed 0 models: refusing to clobber output")
-		os.Exit(1)
-	}
-	if err := applyVendorReasoning(catalog.Chat, *modelsDev, *openRouter); err != nil {
-		fmt.Fprintln(os.Stderr, "reasoning:", err)
 		os.Exit(1)
 	}
 	if err := emit(*out, *src, catalog.Chat); err != nil {
@@ -385,11 +452,12 @@ func (value *jsonOptionalInt) UnmarshalJSON(data []byte) error {
 
 // jsonCost is a catalog cost; a nil Tiers is a cost with no tiers member and an empty one a cost with tiers: [].
 type jsonCost struct {
-	Input      float64        `json:"input"`
-	Output     float64        `json:"output"`
-	CacheRead  float64        `json:"cacheRead"`
-	CacheWrite float64        `json:"cacheWrite"`
-	Tiers      []jsonCostTier `json:"tiers,omitzero"`
+	Input       float64        `json:"input"`
+	Output      float64        `json:"output"`
+	CacheRead   float64        `json:"cacheRead"`
+	CacheWrite  float64        `json:"cacheWrite"`
+	ImageOutput *float64       `json:"imageOutput,omitempty"`
+	Tiers       []jsonCostTier `json:"tiers,omitzero"`
 }
 
 // jsNumber marshals like JSON.stringify: a number that is not finite is null, and negative zero is 0.
@@ -401,13 +469,19 @@ func (n jsNumber) MarshalJSON() ([]byte, error) {
 
 // MarshalJSON writes the cost the way JSON.stringify writes it, so a NaN price (an unparsable OpenRouter price string) is null.
 func (c jsonCost) MarshalJSON() ([]byte, error) {
+	var imageOutput *jsNumber
+	if c.ImageOutput != nil {
+		v := jsNumber(*c.ImageOutput)
+		imageOutput = &v
+	}
 	return json.Marshal(struct {
-		Input      jsNumber       `json:"input"`
-		Output     jsNumber       `json:"output"`
-		CacheRead  jsNumber       `json:"cacheRead"`
-		CacheWrite jsNumber       `json:"cacheWrite"`
-		Tiers      []jsonCostTier `json:"tiers,omitzero"`
-	}{jsNumber(c.Input), jsNumber(c.Output), jsNumber(c.CacheRead), jsNumber(c.CacheWrite), c.Tiers})
+		Input       jsNumber       `json:"input"`
+		Output      jsNumber       `json:"output"`
+		CacheRead   jsNumber       `json:"cacheRead"`
+		CacheWrite  jsNumber       `json:"cacheWrite"`
+		ImageOutput *jsNumber      `json:"imageOutput,omitempty"`
+		Tiers       []jsonCostTier `json:"tiers,omitzero"`
+	}{jsNumber(c.Input), jsNumber(c.Output), jsNumber(c.CacheRead), jsNumber(c.CacheWrite), imageOutput, c.Tiers})
 }
 
 type jsonCostTier struct {
@@ -440,36 +514,33 @@ func parseDataJSON(path string) ([]modelRow, error) {
 	if err != nil {
 		return nil, err
 	}
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	token, err := decoder.Token()
+	decoder := jsontext.NewDecoder(bytes.NewReader(data), jsonopts.Parse)
+	token, err := decoder.ReadToken()
 	if err != nil {
 		return nil, fmt.Errorf("decode catalog root: %w", err)
 	}
-	if token != json.Delim('{') {
+	if token.Kind() != '{' {
 		return nil, fmt.Errorf("catalog root is %v, want object", token)
 	}
 	var models []jsonModel
 	seen := make(map[string]string)
-	for decoder.More() {
-		keyToken, err := decoder.Token()
+	for decoder.PeekKind() != '}' {
+		keyToken, err := decoder.ReadToken()
 		if err != nil {
 			return nil, err
 		}
-		api, ok := keyToken.(string)
-		if !ok {
-			return nil, fmt.Errorf("catalog key is %T, want string", keyToken)
-		}
-		var encoded json.RawMessage
-		if err := decoder.Decode(&encoded); err != nil {
+		api := keyToken.String() // a Token and the bytes ReadValue returns are void after the next call on the decoder
+		encoded, err := decoder.ReadValue()
+		if err != nil {
 			return nil, fmt.Errorf("%s: %w", api, err)
 		}
-		group, err := decodeJSONModelGroup(encoded, seen)
+		group, err := decodeJSONModelGroup(encoded, seen) // reads encoded before the decoder moves; keeps none of it
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", api, err)
 		}
 		models = append(models, group...)
 	}
-	if _, err := decoder.Token(); err != nil {
+	if _, err := decoder.ReadToken(); err != nil {
 		return nil, err
 	}
 	rows := make([]modelRow, 0, len(models))
@@ -502,6 +573,7 @@ func parseDataJSON(path string) ([]modelRow, error) {
 			row.OutputCost = jm.Cost.Output
 			row.CacheRead = jm.Cost.CacheRead
 			row.CacheWrite = jm.Cost.CacheWrite
+			row.ImageOutput = jm.Cost.ImageOutput
 			row.Tiers = jm.Cost.Tiers
 		}
 		rows = append(rows, row)
@@ -511,28 +583,26 @@ func parseDataJSON(path string) ([]modelRow, error) {
 
 // decodeJSONModelGroup decodes one API group. seen maps every "<type>:<id>" key of the file to its API group.
 func decodeJSONModelGroup(data []byte, seen map[string]string) ([]jsonModel, error) {
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	token, err := decoder.Token()
+	decoder := jsontext.NewDecoder(bytes.NewReader(data), jsonopts.Parse)
+	token, err := decoder.ReadToken()
 	if err != nil {
 		return nil, fmt.Errorf("decode model group: %w", err)
 	}
-	if token != json.Delim('{') {
+	if token.Kind() != '{' {
 		return nil, fmt.Errorf("model group root is %v, want object", token)
 	}
 	var models []jsonModel
-	for decoder.More() {
-		keyToken, err := decoder.Token()
+	for decoder.PeekKind() != '}' {
+		keyToken, err := decoder.ReadToken()
 		if err != nil {
 			return nil, err
 		}
-		key, ok := keyToken.(string)
-		if !ok {
-			return nil, fmt.Errorf("model key is %T, want string", keyToken)
-		}
-		var encoded json.RawMessage
-		if err := decoder.Decode(&encoded); err != nil {
+		key := keyToken.String() // a Token and the bytes ReadValue returns are void after the next call on the decoder
+		value, err := decoder.ReadValue()
+		if err != nil {
 			return nil, fmt.Errorf("%s: %w", key, err)
 		}
+		encoded := json.RawMessage(bytes.Clone(value)) // the next call on the decoder voids value
 		model, err := decodeJSONModel(encoded)
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", key, err)
@@ -551,7 +621,7 @@ func decodeJSONModelGroup(data []byte, seen map[string]string) ([]jsonModel, err
 		seen[key] = model.API
 		models = append(models, model)
 	}
-	if _, err := decoder.Token(); err != nil {
+	if _, err := decoder.ReadToken(); err != nil {
 		return nil, err
 	}
 	return models, nil
@@ -736,12 +806,14 @@ func emit(path, src string, rows []modelRow) error {
 	b.WriteString("\tEnabled              *bool\n")
 	b.WriteString("\tLab                  string\n")
 	b.WriteString("\tProviders            []ModelCatalogProvider\n")
-	b.WriteString("\t// Record is the entry's JSON as Pi's catalog data spells it: the model object Pi serializes, member order included.\n")
+	b.WriteString("\t// Record is the entry's JSON as Pi's catalog data spells it: the model object Pi serializes, member order included. A built-in row holds a three-byte reference (NUL, row index high and low byte) to its record in the compressed chunks of catalog_records/; ResolveCatalogRecord returns the JSON, so no read of it may skip that call.\n")
 	b.WriteString("\tRecord string\n")
 	b.WriteString("}\n\n")
-	fmt.Fprintf(&b, "// GeneratedModels is the static catalog (%d entries).\n", len(rows))
-	b.WriteString("var GeneratedModels = []GeneratedModel{\n")
-	for _, r := range rows {
+	fmt.Fprintf(&b, "// GeneratedModels is the static catalog (%d entries). generatedCatalog gives its rows the shared maps the tables below hold.\n", len(rows))
+	b.WriteString("var GeneratedModels = generatedCatalog()\n\n")
+	b.WriteString("// generatedRows are the catalog's rows as the linker lays them out: a row's maps are not part of the layout, so generatedCatalog sets them.\n")
+	b.WriteString("var generatedRows = [...]GeneratedModel{\n")
+	for i, r := range rows {
 		b.WriteString("\t{\n")
 		fmt.Fprintf(&b, "\t\tID: %q,\n", r.ID)
 		fmt.Fprintf(&b, "\t\tProvider: %q,\n", r.Provider)
@@ -749,7 +821,7 @@ func emit(path, src string, rows []modelRow) error {
 		fmt.Fprintf(&b, "\t\tAPI: %q,\n", r.API)
 		fmt.Fprintf(&b, "\t\tBaseURL: %q,\n", r.BaseURL)
 		if len(r.Headers) > 0 {
-			fmt.Fprintf(&b, "\t\tHeaders: %s,\n", catalogHeaderMaps.ref(fmt.Sprintf("%#v", r.Headers)))
+			catalogHeaderMaps.assign(i, pairsLiteral(r.Headers, strconv.Quote))
 		}
 		if r.Compat != nil {
 			compat, err := json.Marshal(r.Compat)
@@ -759,15 +831,13 @@ func emit(path, src string, rows []modelRow) error {
 			fmt.Fprintf(&b, "\t\tCompat: %s,\n", catalogCompats.ref(compatLiteral(string(compat))))
 		}
 		if len(r.ThinkingLevelMap) > 0 {
-			fmt.Fprintf(&b, "\t\tThinkingLevelMap: %s,\n", catalogThinkingLevelMaps.ref(thinkingLevelMapLiteral(r.ThinkingLevelMap)))
+			catalogThinkingLevelMaps.assign(i, thinkingLevelPairs(r.ThinkingLevelMap))
 		}
 		if len(r.SamplingParams) > 0 {
-			// %#v spells map[string]any as map[string]interface {}; the table's literals spell their element type.
-			literal := "map[string]any" + strings.TrimPrefix(fmt.Sprintf("%#v", r.SamplingParams), "map[string]interface {}")
-			fmt.Fprintf(&b, "\t\tSamplingParams: %s,\n", catalogSamplingParams.ref(literal))
+			catalogSamplingParams.assign(i, pairsLiteral(r.SamplingParams, samplingValueLiteral))
 		}
 		if len(r.PromptCache) > 0 {
-			fmt.Fprintf(&b, "\t\tPromptCache: %s,\n", promptCacheLiteral(r.PromptCache))
+			catalogPromptCaches.assign(i, pairsLiteral(r.PromptCache, func(v float64) string { return strconv.FormatFloat(v, 'g', -1, 64) }))
 		}
 		if r.InputLimits != nil {
 			fmt.Fprintf(&b, "\t\tInputLimits: %s,\n", catalogInputLimits.ref(inputLimitsLiteral(r.InputLimits)))
@@ -801,7 +871,9 @@ func emit(path, src string, rows []modelRow) error {
 		if len(r.Providers) > 0 {
 			fmt.Fprintf(&b, "\t\tProviders: %s,\n", catalogProvidersLiteral(r.Providers))
 		}
-		fmt.Fprintf(&b, "\t\tRecord: %q,\n", r.Record)
+		if r.Record != "" {
+			fmt.Fprintf(&b, "\t\tRecord: %q,\n", catalogRecordRef(i))
+		}
 		b.WriteString("\t},\n")
 	}
 	b.WriteString("}\n")
@@ -811,11 +883,15 @@ func emit(path, src string, rows []modelRow) error {
 			b.WriteString(table.declaration())
 		}
 	}
+	b.WriteString(catalogResolver())
 	formatted, err := format.Source([]byte(b.String()))
 	if err != nil {
 		return fmt.Errorf("format generated source: %w", err)
 	}
-	return os.WriteFile(path, formatted, 0o644)
+	if err := os.WriteFile(path, formatted, 0o644); err != nil {
+		return err
+	}
+	return writeCatalogRecordChunks(filepath.Join(filepath.Dir(path), "catalog_records"), rows)
 }
 
 // unsupportedFields names the model fields a row of its type cannot carry. ImageModel and ClassifierModel hold the base
@@ -874,14 +950,35 @@ func systemOneCompatLiteral(compat *ModelCompat) string {
 func emitImages(path, src string, rows []modelRow) error {
 	var b strings.Builder
 	writeCatalogHeader(&b, src, len(rows))
+	var imageRates []string
+	rateIndex := map[string]int{}
+	internRate := func(v float64) string {
+		lit := floatLit(v)
+		i, ok := rateIndex[lit]
+		if !ok {
+			i = len(imageRates)
+			rateIndex[lit] = i
+			imageRates = append(imageRates, lit)
+		}
+		return fmt.Sprintf("&generatedImageOutputRates[%d]", i)
+	}
 	fmt.Fprintf(&b, "// GeneratedImageModels is the static image model catalog (%d entries).\n", len(rows))
 	b.WriteString("var GeneratedImageModels = []ImageModel{\n")
 	for _, row := range rows {
 		fmt.Fprintf(&b, "\t{ID: %q, Name: %q, API: ImageAPI(%q), Provider: %q, BaseURL: %q,", row.ID, row.Name, row.API, row.Provider, row.BaseURL)
 		writeBaseModelFields(&b, row)
-		fmt.Fprintf(&b, " Output: %s, Cost: %s},\n", stringSliceLiteral(row.Output), modelCostLiteral(row))
+		cost := costLiteralWithRate(jsonCost{Input: row.InputCost, Output: row.OutputCost, CacheRead: row.CacheRead, CacheWrite: row.CacheWrite, ImageOutput: row.ImageOutput, Tiers: row.Tiers}, internRate)
+		fmt.Fprintf(&b, " Output: %s, Cost: %s},\n", stringSliceLiteral(row.Output), cost)
 	}
 	b.WriteString("}\n")
+	if len(imageRates) > 0 {
+		b.WriteString("\n// generatedImageOutputRates holds the static imageOutput rates Referenced by GeneratedImageModels without per-entry init allocations.\n")
+		b.WriteString("var generatedImageOutputRates = [...]float64{\n")
+		for _, lit := range imageRates {
+			fmt.Fprintf(&b, "\t%s,\n", lit)
+		}
+		b.WriteString("}\n")
+	}
 	return writeGoSource(path, b.String())
 }
 
@@ -987,12 +1084,23 @@ func stringSliceLiteral(values []string) string {
 }
 
 func modelCostLiteral(row modelRow) string {
-	return costLiteral(jsonCost{Input: row.InputCost, Output: row.OutputCost, CacheRead: row.CacheRead, CacheWrite: row.CacheWrite, Tiers: row.Tiers})
+	return costLiteral(jsonCost{Input: row.InputCost, Output: row.OutputCost, CacheRead: row.CacheRead, CacheWrite: row.CacheWrite, ImageOutput: row.ImageOutput, Tiers: row.Tiers})
 }
 
 // costLiteral is a ModelCost literal for cost: one with no tiers member has no Tiers, and one with tiers: [] an empty Tiers.
 func costLiteral(cost jsonCost) string {
+	return costLiteralWithRate(cost, nil)
+}
+
+func costLiteralWithRate(cost jsonCost, ratePtr func(float64) string) string {
 	literal := fmt.Sprintf("ModelCost{Input: %s, Output: %s, CacheRead: %s, CacheWrite: %s", floatLit(cost.Input), floatLit(cost.Output), floatLit(cost.CacheRead), floatLit(cost.CacheWrite))
+	if cost.ImageOutput != nil {
+		if ratePtr != nil {
+			literal += ", ImageOutput: " + ratePtr(*cost.ImageOutput)
+		} else {
+			literal += fmt.Sprintf(", ImageOutput: new(float64(%s))", floatLit(*cost.ImageOutput))
+		}
+	}
 	if cost.Tiers != nil {
 		literal += ", Tiers: " + tiersLiteral(cost.Tiers)
 	}
@@ -1067,17 +1175,6 @@ func inputLimitsLiteral(limits *jsonModelInputLimits) string {
 	return "&ModelInputLimits{" + strings.Join(fields, ", ") + "}"
 }
 
-func promptCacheLiteral(values map[string]float64) string {
-	keys := slices.Sorted(maps.Keys(values))
-	var b strings.Builder
-	b.WriteString("ModelPromptCache{")
-	for _, key := range keys {
-		fmt.Fprintf(&b, "%q: %s, ", key, strconv.FormatFloat(values[key], 'g', -1, 64))
-	}
-	b.WriteString("}")
-	return b.String()
-}
-
 func catalogProvidersLiteral(providers []jsonCatalogProvider) string {
 	var b strings.Builder
 	b.WriteString("[]ModelCatalogProvider{")
@@ -1125,6 +1222,12 @@ func compatLiteral(jsonText string) string {
 	if compat.RequiresAssistantAfterToolResult != nil {
 		fields = append(fields, fmt.Sprintf("RequiresAssistantAfterToolResult:%s", boolPtrLit(*compat.RequiresAssistantAfterToolResult)))
 	}
+	if compat.RequiresNonNullAssistantContent != nil {
+		fields = append(fields, fmt.Sprintf("RequiresNonNullAssistantContent:%s", boolPtrLit(*compat.RequiresNonNullAssistantContent)))
+	}
+	if compat.RequiresToolsWithToolHistory != nil {
+		fields = append(fields, fmt.Sprintf("RequiresToolsWithToolHistory:%s", boolPtrLit(*compat.RequiresToolsWithToolHistory)))
+	}
 	if compat.RequiresThinkingAsText != nil {
 		fields = append(fields, fmt.Sprintf("RequiresThinkingAsText:%s", boolPtrLit(*compat.RequiresThinkingAsText)))
 	}
@@ -1142,6 +1245,9 @@ func compatLiteral(jsonText string) string {
 	}
 	if compat.SupportsStrictMode != nil {
 		fields = append(fields, fmt.Sprintf("SupportsStrictMode:%s", boolPtrLit(*compat.SupportsStrictMode)))
+	}
+	if compat.SupportsReasoningReplay != nil {
+		fields = append(fields, fmt.Sprintf("SupportsReasoningReplay:%s", boolPtrLit(*compat.SupportsReasoningReplay)))
 	}
 	if compat.SupportsStrictTools != nil {
 		fields = append(fields, fmt.Sprintf("SupportsStrictTools:%s", boolPtrLit(*compat.SupportsStrictTools)))
@@ -1198,6 +1304,9 @@ func compatLiteral(jsonText string) string {
 	}
 	if compat.SessionAffinityFormat != "" {
 		fields = append(fields, fmt.Sprintf("SessionAffinityFormat:%q", compat.SessionAffinityFormat))
+	}
+	if compat.PromptCacheKeyMode != "" {
+		fields = append(fields, fmt.Sprintf("PromptCacheKeyMode:%q", compat.PromptCacheKeyMode))
 	}
 	if compat.SupportsToolSearch != nil {
 		fields = append(fields, fmt.Sprintf("SupportsToolSearch:%s", boolPtrLit(*compat.SupportsToolSearch)))
@@ -1256,53 +1365,113 @@ func resetCatalogStrings() {
 	catalogStrings.index = map[string]int{}
 	catalogStrings.list = nil
 	for _, table := range catalogMapTables {
-		table.index, table.list = map[string]int{}, nil
+		table.index, table.list, table.refs = map[string]int{}, nil, nil
 	}
 }
 
 // The catalog's map members, and its Compat and InputLimits pointers, refer to one shared value per distinct content instead of a literal per model: every map in a package-level initializer is built when the process starts, and most models repeat a few thinking-level, header and sampling maps. Nothing writes through them; the registry copies a model's maps, compat and input limits before handing them out.
+//
+// A map is not laid out by the linker, so a row cannot name one in generatedRows without code that stores it when the process starts, one store for each row that has one. A table of maps therefore holds each distinct map as a list of key and value pairs, which the linker does lay out and generatedMaps builds the maps from, and a list of refs that generatedCatalog walks to give each row its map: a few instructions for all rows, where a store for each row cost kilobytes of code.
 type catalogMapTable struct {
 	name, doc, elem string
 	// pointer means the table's literals are &elem{...} and ref names an element's address.
 	pointer bool
-	index   map[string]int
-	list    []string
+	// field, keyType and valueType make the table one of maps: field is the row member a map is set on, and keyType and valueType spell the map's.
+	field, keyType, valueType string
+	// own means each row that has a map of the table gets a map of its own, as a map literal on the row would give it; the others share one map for
+	// each distinct content, as Headers and ThinkingLevelMap do.
+	own   bool
+	index map[string]int
+	list  []string
+	// refs are the rows that have a map of the table, in row order, and the element each has.
+	refs []catalogMapRef
 }
 
+// catalogMapRef is a row and the element of a table of maps it has.
+type catalogMapRef struct{ row, element int }
+
 var (
-	catalogHeaderMaps        = &catalogMapTable{name: "generatedHeaders", doc: "the distinct Headers maps", elem: "map[string]string"}
-	catalogThinkingLevelMaps = &catalogMapTable{name: "generatedThinkingLevelMaps", doc: "the distinct ThinkingLevelMap maps", elem: "map[ModelThinkingLevel]*string"}
-	catalogSamplingParams    = &catalogMapTable{name: "generatedSamplingParams", doc: "the distinct SamplingParams maps", elem: "map[string]any"}
+	catalogHeaderMaps        = &catalogMapTable{name: "generatedHeaders", doc: "the distinct Headers maps", field: "Headers", keyType: "string", valueType: "string"}
+	catalogThinkingLevelMaps = &catalogMapTable{name: "generatedThinkingLevelMaps", doc: "the distinct ThinkingLevelMap maps", field: "ThinkingLevelMap", keyType: "ModelThinkingLevel", valueType: "*string"}
+	catalogSamplingParams    = &catalogMapTable{name: "generatedSamplingParams", doc: "the distinct SamplingParams maps", field: "SamplingParams", keyType: "string", valueType: "any", own: true}
+	catalogPromptCaches      = &catalogMapTable{name: "generatedPromptCaches", doc: "the distinct PromptCache maps", field: "PromptCache", keyType: "string", valueType: "float64", own: true}
 	catalogCompats           = &catalogMapTable{name: "generatedCompats", doc: "the distinct Compat values", elem: "ModelCompat", pointer: true}
 	catalogInputLimits       = &catalogMapTable{name: "generatedInputLimits", doc: "the distinct InputLimits values", elem: "ModelInputLimits", pointer: true}
-	catalogMapTables         = []*catalogMapTable{catalogHeaderMaps, catalogThinkingLevelMaps, catalogSamplingParams, catalogCompats, catalogInputLimits}
+	catalogMapTables         = []*catalogMapTable{catalogHeaderMaps, catalogThinkingLevelMaps, catalogSamplingParams, catalogPromptCaches, catalogCompats, catalogInputLimits}
 )
 
-// ref interns literal, a map literal spelling the table's element type, in first-use order and returns the expression naming its shared map.
-func (t *catalogMapTable) ref(literal string) string {
-	if literal == "nil" {
-		return literal
-	}
+// intern returns the index of literal in the table, adding it in first-use order.
+func (t *catalogMapTable) intern(literal string) int {
 	i, ok := t.index[literal]
 	if !ok {
 		i = len(t.list)
 		t.index[literal] = i
 		t.list = append(t.list, literal)
 	}
+	return i
+}
+
+// ref interns literal, a value literal spelling the table's element type, in first-use order and returns the expression naming its shared value.
+func (t *catalogMapTable) ref(literal string) string {
+	if literal == "nil" {
+		return literal
+	}
+	i := t.intern(literal)
 	if t.pointer {
 		return fmt.Sprintf("&%s[%d]", t.name, i)
 	}
 	return fmt.Sprintf("%s[%d]", t.name, i)
 }
 
-// declaration declares the table's shared maps. The array's elements elide the element type their literals spell.
+// assign interns literal, the pairs of a map as pairsLiteral spells them, and records that row has the map.
+func (t *catalogMapTable) assign(row int, literal string) {
+	t.refs = append(t.refs, catalogMapRef{row, t.intern(literal)})
+}
+
+// declaration declares the table's shared values. The array's elements elide the element type their literals spell.
 func (t *catalogMapTable) declaration() string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "\n// %s is %s the catalog refers to.\nvar %s = [...]%s{\n", t.name, t.doc, t.name, t.elem)
+	if t.pointer {
+		fmt.Fprintf(&b, "\n// %s is %s the catalog refers to.\nvar %s = [...]%s{\n", t.name, t.doc, t.name, t.elem)
+		for _, literal := range t.list {
+			fmt.Fprintf(&b, "\t%s,\n", strings.TrimPrefix(literal, "&"+t.elem))
+		}
+		b.WriteString("}\n")
+		return b.String()
+	}
+	if t.own {
+		fmt.Fprintf(&b, "\n// %sPairs is %s the catalog refers to; generatedCatalog builds a map of its own from one of them for each row.\n", t.name, t.doc)
+	} else {
+		fmt.Fprintf(&b, "\n// %s is %s the catalog refers to; generatedCatalog builds them from %sPairs.\nvar %s [%d]map[%s]%s\n\n", t.name, t.doc, t.name, t.name, len(t.list), t.keyType, t.valueType)
+	}
+	fmt.Fprintf(&b, "var %sPairs = [...][]generatedPair[%s, %s]{\n", t.name, t.keyType, t.valueType)
 	for _, literal := range t.list {
-		fmt.Fprintf(&b, "\t%s,\n", strings.TrimPrefix(literal, map[bool]string{true: "&"}[t.pointer]+t.elem))
+		fmt.Fprintf(&b, "\t%s,\n", literal)
 	}
 	b.WriteString("}\n")
+	fmt.Fprintf(&b, "\n// %sRefs lists the rows that have one of %s, and the one each has.\nvar %sRefs = [...]generatedMapRef{", t.name, t.name, t.name)
+	for i, ref := range t.refs {
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		fmt.Fprintf(&b, "{%d, %d}", ref.row, ref.element)
+	}
+	b.WriteString("}\n")
+	return b.String()
+}
+
+// catalogResolver is generatedCatalog, which gives the rows their maps.
+func catalogResolver() string {
+	var b strings.Builder
+	b.WriteString("\n// generatedCatalog sets the maps of generatedRows and returns them as the catalog.\nfunc generatedCatalog() []GeneratedModel {\n")
+	for _, table := range catalogMapTables {
+		if table.own && len(table.list) > 0 {
+			fmt.Fprintf(&b, "\tfor _, ref := range %sRefs[:] {\n\t\tgeneratedRows[ref.row].%s = generatedMap(%sPairs[ref.element])\n\t}\n", table.name, table.field, table.name)
+		} else if table.field != "" && len(table.list) > 0 {
+			fmt.Fprintf(&b, "\tgeneratedBuildMaps(%s[:], %sPairs[:])\n\tfor _, ref := range %sRefs[:] {\n\t\tgeneratedRows[ref.row].%s = %s[ref.element]\n\t}\n", table.name, table.name, table.name, table.field, table.name)
+		}
+	}
+	b.WriteString("\treturn generatedRows[:]\n}\n")
 	return b.String()
 }
 
@@ -1327,18 +1496,39 @@ func catalogPointerValues() string {
 	return b.String()
 }
 
-func thinkingLevelMapLiteral(m map[string]*string) string {
+// pairsLiteral spells m as the pairs of a generatedPair list, in key order, with literal spelling a value.
+func pairsLiteral[V any](m map[string]V, literal func(V) string) string {
 	keys := slices.Sorted(maps.Keys(m))
 	parts := make([]string, 0, len(keys))
 	for _, key := range keys {
-		value := m[key]
-		if value == nil {
-			parts = append(parts, fmt.Sprintf("ModelThinkingLevel(%q): nil", key))
-			continue
-		}
-		parts = append(parts, fmt.Sprintf("ModelThinkingLevel(%q): %s", key, stringPtrLit(*value)))
+		parts = append(parts, fmt.Sprintf("{%q, %s}", key, literal(m[key])))
 	}
-	return "map[ModelThinkingLevel]*string{" + strings.Join(parts, ", ") + "}"
+	return "{" + strings.Join(parts, ", ") + "}"
+}
+
+// samplingValueLiteral spells a JSON sampling value as a Go value of type any: null is nil, and a number is a float64, as encoding/json decodes it.
+func samplingValueLiteral(v any) string {
+	switch v := v.(type) {
+	case nil:
+		return "nil"
+	case float64:
+		return "float64(" + strconv.FormatFloat(v, 'g', -1, 64) + ")"
+	case string:
+		return strconv.Quote(v)
+	case bool:
+		return strconv.FormatBool(v)
+	}
+	return fmt.Sprintf("%#v", v)
+}
+
+// thinkingLevelPairs spells a thinking level map as the pairs of a generatedPair list.
+func thinkingLevelPairs(m map[string]*string) string {
+	return pairsLiteral(m, func(value *string) string {
+		if value == nil {
+			return "nil"
+		}
+		return stringPtrLit(*value)
+	})
 }
 
 func basename(p string) string {

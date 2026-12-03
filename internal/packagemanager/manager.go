@@ -19,6 +19,7 @@ import (
 	"github.com/MichaelKinsy/PiG/coding/extension/installresolver"
 	sourceref "github.com/MichaelKinsy/PiG/coding/source"
 	"github.com/MichaelKinsy/PiG/internal/codingagent"
+	"github.com/MichaelKinsy/PiG/internal/noderealpath"
 	"github.com/MichaelKinsy/PiG/internal/nodeurl"
 	"github.com/MichaelKinsy/PiG/internal/resolvepath"
 )
@@ -32,6 +33,7 @@ type ConfiguredPackage struct {
 }
 
 // GetGitDependencyInstallArgs selects the install arguments of a Git package's dependencies from the package manager the npmCommand names, without auto-installing peer dependencies.
+// Ports packages/coding-agent/src/core/package-manager.ts (getGitDependencyInstallArgs).
 // Ports .upstream/v0.99.1/packages/coding-agent/src/core/package-manager.ts:1821-1838 (getGitDependencyInstallArgs).
 func GetGitDependencyInstallArgs(sm *codingagent.SettingsManager, opts ...InstallOption) ([]string, error) {
 	manager, err := PackageManagerName(DefaultNpmCommand(sm))
@@ -45,7 +47,7 @@ func GetGitDependencyInstallArgs(sm *codingagent.SettingsManager, opts ...Instal
 	case "pnpm":
 		args = []string{"install", "--prod", "--config.auto-install-peers=false", "--config.strict-peer-dependencies=false", "--config.strict-dep-builds=false"}
 	case "npm":
-		args = []string{"install", "--omit=dev", "--legacy-peer-deps"}
+		args = []string{"install", "--omit=dev", "--legacy-peer-deps", "--no-audit", "--no-fund"}
 	default:
 		args = []string{"install"}
 	}
@@ -60,7 +62,7 @@ func SettingsBaseDir(cwd, agentDir string, local bool) string {
 	return agentDir
 }
 
-func InstallPackageArtifacts(cwd, agentDir string, sm *codingagent.SettingsManager, pkg codingagent.PackageSource, local bool, progress ProgressCallback) error {
+func InstallPackageArtifacts(cwd, agentDir string, sm *codingagent.SettingsManager, pkg codingagent.PackageSource, local bool, progress ProgressCallback, opts ...InstallOption) error {
 	if local && !sm.IsProjectTrusted() {
 		return errors.New("Project is not trusted; refusing to access project package storage")
 	}
@@ -76,9 +78,9 @@ func InstallPackageArtifacts(cwd, agentDir string, sm *codingagent.SettingsManag
 			}
 			return nil
 		case "npm":
-			return InstallManagedNPM(cwd, agentDir, sm, pkg.Source, local)
+			return InstallManagedNPM(cwd, agentDir, sm, pkg.Source, local, opts...)
 		case "git":
-			return InstallManagedGit(cwd, agentDir, sm, pkg.Source, local)
+			return InstallManagedGit(cwd, agentDir, sm, pkg.Source, local, append([]InstallOption{WithProgressReporter(progress)}, opts...)...)
 		default:
 			return fmt.Errorf("unsupported package source: %s", pkg.Source)
 		}
@@ -342,6 +344,9 @@ func PackageSourceIdentityChecked(baseDir, raw string) (string, error) {
 		}
 		return "unsupported:" + strings.TrimSpace(raw), nil
 	}
+	if path, local := strings.CutPrefix(identity, "local:"); local && ref.Kind == sourceref.KindLocal && resolvepath.FoldsCase() {
+		identity = "local:" + resolvepath.ComparisonKey(path)
+	}
 	return identity, nil
 }
 
@@ -381,8 +386,22 @@ func InstallManagedNPM(cwd, agentDir string, sm *codingagent.SettingsManager, so
 	if err != nil {
 		return err
 	}
-	args = append(args, NpmInstallArgs(manager, ref.Locator, installRoot, ref.NPMRegistry, opts...)...)
-	return RunPackageProcess("", command[0], args...)
+	realRoot, err := RealInstallRoot(installRoot)
+	if err != nil {
+		return err
+	}
+	args = append(args, NpmInstallArgs(manager, ref.Locator, realRoot, ref.NPMRegistry, opts...)...)
+	return RunPackageProcess(resolveInstallOptions(opts).output, "", command[0], args...)
+}
+
+// RealInstallRoot is the install root npm gets as --prefix: its real path when it exists, itself otherwise (package-manager.ts
+// getNpmInstallArgs, realpathSync: on Windows the spelling of a component that is not a link, 8.3 short names included, is kept). npm writes broken nested package-lock.json paths when --prefix goes through a symlink, such as a ~/.pi linked
+// into a dotfiles repository; every later install would nest one level deeper.
+func RealInstallRoot(root string) (string, error) {
+	if _, err := os.Stat(root); err != nil {
+		return root, nil
+	}
+	return noderealpath.Sync(root)
 }
 
 func NpmInstallArgs(manager, spec, installRoot, registry string, opts ...InstallOption) []string {
@@ -398,7 +417,8 @@ func NpmInstallArgs(manager, spec, installRoot, registry string, opts ...Install
 			"--config.strict-dep-builds=false",
 		}
 	default:
-		args = []string{"install", spec, "--prefix", installRoot, "--legacy-peer-deps"}
+		// npm audit fix would run without --legacy-peer-deps and install pi peers, so skip audit advice.
+		args = []string{"install", spec, "--prefix", installRoot, "--legacy-peer-deps", "--no-audit", "--no-fund"}
 	}
 	if registry != "" {
 		args = append(args, "--registry", registry)
@@ -468,7 +488,7 @@ func InstallGitCheckout(sm *codingagent.SettingsManager, ref sourceref.Ref, chec
 		}
 		target := GitUpdateTarget{ref: "FETCH_HEAD", fetchArgs: []string{"fetch", "origin", ref.GitRef}}
 		if ref.GitRef == "" {
-			target, err = GetLocalGitUpdateTarget(checkout)
+			target, err = GetLocalGitUpdateTarget(checkout, opts...)
 			if err != nil {
 				return err
 			}
@@ -497,11 +517,11 @@ func InstallGitCheckout(sm *codingagent.SettingsManager, ref sourceref.Ref, chec
 	if !strings.Contains(repo, "://") && !strings.HasPrefix(repo, "git@") {
 		repo = "https://" + repo
 	}
-	if err := RunPackageProcess("", "git", "clone", GitCloneRepo(runtime.GOOS, repo), checkout); err != nil {
+	if err := RunPackageProcess(resolveInstallOptions(opts).output, "", "git", "clone", GitCloneRepo(runtime.GOOS, repo), checkout); err != nil {
 		return err
 	}
 	if ref.GitRef != "" {
-		if err := RunPackageProcess(checkout, "git", "checkout", ref.GitRef); err != nil {
+		if err := RunPackageProcess(resolveInstallOptions(opts).output, checkout, "git", "checkout", ref.GitRef); err != nil {
 			return err
 		}
 	}
@@ -583,9 +603,11 @@ func fileCheckoutSegments(repoPath string) []string {
 // localhost file URL with a drive becomes the equivalent file:///C:/....
 func GitCloneRepo(goos, repo string) string {
 	const localhost = "file://localhost/"
+	//portlint:allow utf16units PiG-only Windows clone fix with no Pi counterpart; the prefix is ASCII, and EqualFold can only accept the first 17 bytes when they are ASCII (the only non-ASCII fold to a prefix letter is U+017F for s, which takes 2 bytes for one letter and so cannot fill 17 bytes with 17 letters), so the slice ends on a character boundary
 	if goos != "windows" || len(repo) < len(localhost) || !strings.EqualFold(repo[:len(localhost)], localhost) {
 		return repo
 	}
+	//portlint:allow utf16units the first len(localhost) bytes matched the ASCII prefix above, so this offset is a character boundary
 	rest := repo[len(localhost):]
 	drive, _, _ := strings.Cut(rest, "/")
 	if !IsDriveSegment(drive) {
@@ -596,6 +618,7 @@ func GitCloneRepo(goos, repo string) string {
 
 // IsDriveSegment reports whether segment is a Windows drive such as C:.
 func IsDriveSegment(segment string) bool {
+	//portlint:allow utf16units PiG-only drive check: a segment of 2 bytes whose bytes are an ASCII letter and a colon is exactly a 2-unit string of those characters, and any non-ASCII segment fails the byte tests and has more than 2 bytes or a non-letter first byte
 	return len(segment) == 2 && segment[1] == ':' && ('A' <= segment[0] && segment[0] <= 'Z' || 'a' <= segment[0] && segment[0] <= 'z')
 }
 

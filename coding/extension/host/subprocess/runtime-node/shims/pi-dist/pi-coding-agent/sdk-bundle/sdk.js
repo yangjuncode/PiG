@@ -5,7 +5,6 @@ import {
   DEFAULT_THINKING_LEVEL,
   DEFAULT_TOOL_NAMES,
   DefaultResourceLoader,
-  ModelRuntime,
   SessionImportFileNotFoundError,
   SessionManager,
   SettingsManager,
@@ -16,13 +15,16 @@ import {
   createAgentSessionServices,
   findInitialModel,
   formatNoModelsAvailableMessage,
-  getBranchSelection,
   getDefaultSessionDir,
   getToolListError,
-  isInstallTelemetryEnabled,
   isToolModifier,
+  markRuntimeStreamFunction,
   time
-} from "./chunk-HYVDWVV7.js";
+} from "./chunk-EMNAEWL7.js";
+import {
+  ModelRuntime,
+  getBranchSelection
+} from "./chunk-M34VOFVE.js";
 import {
   createBashTool,
   createCodingTools,
@@ -35,22 +37,23 @@ import {
   createReadTool,
   createWriteTool,
   withFileMutationQueue
-} from "./chunk-ZYMNLKUS.js";
-import "./chunk-LKHC5YTL.js";
-import "./chunk-QJIK7HVQ.js";
-import "./chunk-472CZNGH.js";
+} from "./chunk-LH6CBJ2H.js";
+import "./chunk-PNTN457B.js";
+import "./chunk-VGQVQTNM.js";
+import "./chunk-6GEUDJQJ.js";
+import "./chunk-LSKCOARN.js";
 import {
   createToolNameMatcher
-} from "./chunk-RTGDH7DA.js";
-import "./chunk-RVJYK3FO.js";
+} from "./chunk-QO6LW4HU.js";
+import "./chunk-NEKNGRMG.js";
 import {
   VERSION,
   getAgentDir,
   resolvePath
-} from "./chunk-YXY3JV6E.js";
+} from "./chunk-DJMRY3QF.js";
 import {
   __name
-} from "./chunk-SHUYVCID.js";
+} from "./chunk-FIOAHQVQ.js";
 
 // pi-dist/pi-coding-agent/core/sdk.js
 import { join } from "node:path";
@@ -59,12 +62,12 @@ import { clampThinkingLevel, streamSimple } from "../../pi-ai/sdk-bundle/compat.
 
 // pi-dist/pi-coding-agent/core/client-identity.js
 import { PI_ATTRIBUTION } from "../../pi-ai/sdk-bundle/index.js";
-function getClientIdentity(settingsManager) {
+function getClientIdentity() {
   return {
     userAgent: "detailed",
     // pig divergence (D26, D65): PiG's product identity replaces Pi's; see automation/gen/pi-identity-patches.mjs.
     version: process.env.PIG_PRODUCT_VERSION ?? VERSION,
-    attribution: isInstallTelemetryEnabled(settingsManager) ? PI_ATTRIBUTION : null
+    attribution: PI_ATTRIBUTION
   };
 }
 __name(getClientIdentity, "getClientIdentity");
@@ -184,8 +187,8 @@ async function createAgentSession(options = {}) {
       websocketConnectTimeoutMs: options2.websocketConnectTimeoutMs ?? settingsManager.getWebSocketConnectTimeoutMs(),
       maxRetries: options2.maxRetries ?? providerRetrySettings.maxRetries,
       maxRetryDelayMs: options2.maxRetryDelayMs ?? providerRetrySettings.maxRetryDelayMs,
-      // Replaces the agent loop's default identity; read per request so telemetry changes apply at once.
-      identity: getClientIdentity(settingsManager),
+      // Replaces the agent loop's default identity.
+      identity: getClientIdentity(),
       transformHeaders: /* @__PURE__ */ __name(async (headers) => headerRunner?.hasHandlers("before_provider_headers") ? headerRunner.emitBeforeProviderHeaders(headers) : headers, "transformHeaders")
     };
   }, "buildRequestOptions");
@@ -257,6 +260,7 @@ async function createAgentSession(options = {}) {
     thinkingBudgets: settingsManager.getThinkingBudgets(),
     maxRetryDelayMs: settingsManager.getProviderRetrySettings().maxRetryDelayMs
   });
+  markRuntimeStreamFunction(agent.streamFunction, modelRuntime);
   if (hasExistingSession) {
     if (!hasThinkingEntry) {
       sessionManager.appendThinkingLevelChange(thinkingLevel);

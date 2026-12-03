@@ -11,9 +11,22 @@ import (
 	"testing"
 
 	"github.com/MichaelKinsy/PiG/internal/codingagent"
+	"github.com/MichaelKinsy/PiG/internal/noderealpath"
 	"github.com/MichaelKinsy/PiG/internal/packagemanager"
 	"github.com/MichaelKinsy/PiG/tui"
 )
+
+// realPathSync is Node's realpathSync, which Pi's package-manager tests wrap around the install root they expect as --prefix (Pi 5f960a0e2): the directory
+// as the kernel names it (macOS /var -> /private/var), and on Windows the spelling it was given in, 8.3 short names (RUNNER~1) included, where
+// filepath.EvalSymlinks would return the long form npm is never given.
+func realPathSync(t *testing.T, path string) string {
+	t.Helper()
+	resolved, err := noderealpath.Sync(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resolved
+}
 
 type packageProcessCall struct {
 	Command string   `json:"command"`
@@ -89,9 +102,9 @@ func TestPackageNpmCommandOriginal(t *testing.T) {
 		want    []string
 	}{
 		// .upstream/v0.87.1/packages/coding-agent/test/package-manager.test.ts:702
-		{"should use npmCommand argv for npm installs", []string{"mise", "exec", "node@20", "--", "npm"}, false, []string{"exec", "node@20", "--", "npm", "install", "@scope/pkg", "--prefix", "ROOT", "--legacy-peer-deps"}},
+		{"should use npmCommand argv for npm installs", []string{"mise", "exec", "node@20", "--", "npm"}, false, []string{"exec", "node@20", "--", "npm", "install", "@scope/pkg", "--prefix", "ROOT", "--legacy-peer-deps", "--no-audit", "--no-fund"}},
 		// .upstream/v0.87.1/packages/coding-agent/test/package-manager.test.ts:733
-		{"should pass legacy peer deps when uninstalling npm packages", nil, true, []string{"uninstall", "@scope/pkg", "--prefix", "ROOT", "--legacy-peer-deps"}},
+		{"should pass legacy peer deps when uninstalling npm packages", nil, true, []string{"uninstall", "@scope/pkg", "--prefix", "ROOT", "--legacy-peer-deps", "--no-audit", "--no-fund"}},
 		// .upstream/v0.87.1/packages/coding-agent/test/package-manager.test.ts:746
 		{"should use bun --cwd for npm package installs", []string{"mise", "exec", "bun@1", "--", "bun"}, false, []string{"exec", "bun@1", "--", "bun", "install", "@scope/pkg", "--cwd", "ROOT", "--omit=peer"}},
 	} {
@@ -104,6 +117,8 @@ func TestPackageNpmCommandOriginal(t *testing.T) {
 			if err := os.MkdirAll(root, 0o755); err != nil {
 				t.Fatal(err)
 			}
+			// Pi's test expects realpathSync(join(agentDir, "npm")) (package-manager.test.ts, Pi 5f960a0e2): the install root exists here, so npm gets its real path.
+			root = realPathSync(t, root)
 			var err error
 			if tc.remove {
 				err = packageManagerFor(f.cwd, f.settings, nil).Remove("npm:@scope/pkg", false)
@@ -172,7 +187,7 @@ func TestPackagePnpmManagedResolutionOriginal(t *testing.T) {
 	}
 	pkg := filepath.Join(f.agent, "npm", "node_modules", "pnpm-pkg")
 	for range 2 {
-		_, missing := packagemanager.EnsureConfiguredPackagesInstalled(f.cwd, f.settings.AgentDir(), f.settings)
+		_, missing := ensureConfiguredPackagesInstalled(f.cwd, f.settings.AgentDir(), f.settings)
 		if len(missing) > 0 {
 			t.Fatal(missing)
 		}
@@ -187,7 +202,7 @@ func TestPackagePnpmManagedResolutionOriginal(t *testing.T) {
 	if len(installs) != 1 {
 		t.Fatalf("installs=%+v", installs)
 	}
-	requirePackageProcessCall(t, installs, "pnpm", []string{"install", "pnpm-pkg", "--prefix", filepath.Join(f.agent, "npm"), "--config.auto-install-peers=false", "--config.strict-peer-dependencies=false", "--config.strict-dep-builds=false"}, "")
+	requirePackageProcessCall(t, installs, "pnpm", []string{"install", "pnpm-pkg", "--prefix", realPathSync(t, filepath.Join(f.agent, "npm")), "--config.auto-install-peers=false", "--config.strict-peer-dependencies=false", "--config.strict-dep-builds=false"}, "")
 	if got := packagemanager.InstalledPathForSource(f.cwd, f.settings.AgentDir(), f.settings, "npm:pnpm-pkg", false); got != pkg {
 		t.Fatalf("installed=%s want=%s", got, pkg)
 	}
@@ -225,7 +240,7 @@ func TestPackagePnpmLegacyResolutionOriginal(t *testing.T) {
 				if err := f.settings.SetPackages([]codingagent.PackageSource{{Source: "npm:pnpm-pkg"}}); err != nil {
 					t.Fatal(err)
 				}
-				_, missing := packagemanager.EnsureConfiguredPackagesInstalled(f.cwd, f.settings.AgentDir(), f.settings)
+				_, missing := ensureConfiguredPackagesInstalled(f.cwd, f.settings.AgentDir(), f.settings)
 				if len(missing) > 0 {
 					t.Fatal(missing)
 				}
@@ -275,7 +290,7 @@ func TestPackageLegacyNpmUpdateMigratesOriginal(t *testing.T) {
 	if installs != 1 {
 		t.Fatalf("installs=%d want1", installs)
 	}
-	requirePackageProcessCall(t, f.calls(t), "npm", []string{"install", "legacy-pkg@latest", "--prefix", filepath.Join(f.agent, "npm"), "--legacy-peer-deps"}, "")
+	requirePackageProcessCall(t, f.calls(t), "npm", []string{"install", "legacy-pkg@latest", "--prefix", realPathSync(t, filepath.Join(f.agent, "npm")), "--legacy-peer-deps", "--no-audit", "--no-fund"}, "")
 	if got := packagemanager.InstalledPathForSource(f.cwd, f.settings.AgentDir(), f.settings, "npm:legacy-pkg", false); got != managed {
 		t.Fatalf("installed=%s want=%s", got, managed)
 	}

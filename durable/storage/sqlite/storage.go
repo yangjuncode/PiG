@@ -75,7 +75,37 @@ type scopeColumns struct {
 
 // encodeJSON serializes a stored value as JSON.stringify does (storage.ts encodeJson): lone UTF-16 surrogates survive, and <, >, & and U+2028/U+2029 stay literal.
 func encodeJSON(value any) (string, error) {
-	encoded, err := jsstring.MarshalJSON(value)
+	buffer := encodeBuffers.Get().(*[]byte)
+	encoded, err := jsstring.AppendMarshalJSON((*buffer)[:0], value)
+	return finishEncoding(buffer, encoded, err)
+}
+
+// encodeEntryJSON is encodeJSON of an entry record without boxing it: the record writes its own text.
+func encodeEntryJSON(entry durable.EntryRecord) (string, error) {
+	buffer := encodeBuffers.Get().(*[]byte)
+	encoded, err := entry.AppendStringify((*buffer)[:0])
+	return finishEncoding(buffer, encoded, err)
+}
+
+// encodeBuffers holds the buffers stored values are encoded into. The text leaves as a string copy, so one buffer serves
+// every row a commit encodes.
+var encodeBuffers = sync.Pool{New: func() any { return new([]byte) }}
+
+// maxPooledEncodeBuffer bounds the buffer kept between calls (golang/go#23199): a larger one is left to the collector.
+const maxPooledEncodeBuffer = 64 << 10
+
+// finishEncoding returns buffer to the pool and the encoded text as a string, or the error encodeJSON reports.
+func finishEncoding(buffer *[]byte, encoded []byte, err error) (string, error) {
+	var text string
+	if err == nil {
+		text = string(encoded)
+	}
+	if cap(encoded) <= maxPooledEncodeBuffer {
+		*buffer = encoded[:0]
+	} else {
+		*buffer = nil
+	}
+	encodeBuffers.Put(buffer)
 	if err != nil {
 		var unsupported *json.UnsupportedValueError
 		if errors.As(err, &unsupported) && strings.Contains(unsupported.Str, "cycle") {
@@ -83,17 +113,24 @@ func encodeJSON(value any) (string, error) {
 		}
 		return "", err
 	}
-	return string(encoded), nil
+	return text, nil
 }
 
 func parseJSON[T any](text string) (T, error) {
 	var value T
-	if err := json.Unmarshal([]byte(text), &value); err != nil {
+	if entry, ok := any(&value).(*durable.EntryRecord); ok {
+		// EntryRecord's decoder validates the text itself, so the generic decoder's extra scan is skipped.
+		if err := entry.UnmarshalJSON(stringBytes(text)); err != nil {
+			return value, err
+		}
+		return value, nil
+	}
+	if err := jsstring.UnmarshalKeepingSurrogates(stringBytes(text), &value); err != nil {
 		return value, err
 	}
 	if ordered.HasDynamic(reflect.TypeFor[T]()) {
 		// A JsonValue member holds the stored text's objects in order, as JSON.parse gives Pi.
-		tree, err := chordjson.DecodeUnquoting([]byte(text), unquoteJS)
+		tree, err := chordjson.DecodeUnquoting(stringBytes(text), unquoteJS)
 		if err != nil {
 			return value, err
 		}
@@ -103,7 +140,7 @@ func parseJSON[T any](text string) (T, error) {
 }
 
 // unquoteJS decodes a JSON string with JavaScript string semantics: a lone surrogate escape becomes its WTF-8 form.
-func unquoteJS(raw []byte, text *string) error { return json.Unmarshal(raw, text) }
+func unquoteJS(raw []byte, text *string) error { return jsstring.UnmarshalKeepingSurrogates(raw, text) }
 
 // parseOps decodes a stored operation batch with its objects in document order.
 func parseOps(text string) ([]durable.Op, error) {
@@ -130,11 +167,8 @@ func parseOps(text string) ([]durable.Op, error) {
 // their JSON escapes survive. The text is JSON.stringify's (storage.ts encodeIndexedString), since a query matches the
 // stored column byte for byte and either implementation may have written it.
 func encodeIndexedString(value string) string {
-	encoded, err := jsstring.MarshalJSON(value)
-	if err != nil {
-		panic(fmt.Sprintf("durable sqlite: string is not JSON encodable: %v", err))
-	}
-	return string(encoded)
+	var scratch [64]byte
+	return string(jsstring.AppendString(scratch[:0], value))
 }
 
 func cursorId(cursor durable.Cursor) (int64, bool, error) {
@@ -271,6 +305,7 @@ type SqliteStorage struct {
 	retained *workingSet
 
 	schema        SqliteSchema
+	statements    *commitStatements
 	mu            sync.Mutex
 	nextId        int64
 	closed        bool
@@ -333,7 +368,7 @@ func open(db SqliteDatabase, prefix *string) (*SqliteStorage, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &SqliteStorage{db: db, schema: schema, nextId: nextId}, nil
+	return &SqliteStorage{db: db, schema: schema, statements: newCommitStatements(schema.Tables), nextId: nextId}, nil
 }
 
 func metadataNextId(metadata SqliteRow) (int64, error) {
@@ -351,90 +386,119 @@ func metadataNextId(metadata SqliteRow) (int64, error) {
 	return int64(value), nil
 }
 
-// Commit atomically persists one batch, adopts it, and returns its sequence.
-func (storage *SqliteStorage) Commit(_ context.Context, batch []durable.StorageWrite, adopt func(durable.Seq)) (durable.Seq, error) {
-	if err := storage.assertOpen(); err != nil {
-		return 0, err
-	}
-	batch = writes.Values(batch)
-	actions, err := prepareDocumentActions(batch)
+// databaseCalls records whether a database call of a batch's checks failed.
+type databaseCalls struct{ failed bool }
+
+// watchedExecutor is an executor that sets calls.failed when one of its calls returns an error: a failing check is
+// then the database's, not one of Durable's own.
+type watchedExecutor struct {
+	executor SqliteExecutor
+	calls    *databaseCalls
+}
+
+func (watched watchedExecutor) watch(err error) error {
 	if err != nil {
-		return 0, err
+		watched.calls.failed = true
 	}
-	candidateNextId := storage.candidateNextId(batch)
-	var committedSeq durable.Seq
-	var committedEntries []committedEntry
-	if hasEntryWrite(batch) {
+	return err
+}
+
+func (watched watchedExecutor) Exec(sql string) error {
+	return watched.watch(watched.executor.Exec(sql))
+}
+
+func (watched watchedExecutor) Run(sql string, params ...SqliteValue) error {
+	return watched.watch(watched.executor.Run(sql, params...))
+}
+
+func (watched watchedExecutor) RunCounted(sql string, params ...SqliteValue) (int64, error) {
+	count, err := watched.executor.RunCounted(sql, params...)
+	return count, watched.watch(err)
+}
+
+func (watched watchedExecutor) Get(sql string, params ...SqliteValue) (SqliteRow, error) {
+	row, err := watched.executor.Get(sql, params...)
+	return row, watched.watch(err)
+}
+
+func (watched watchedExecutor) All(sql string, params ...SqliteValue) ([]SqliteRow, error) {
+	rows, err := watched.executor.All(sql, params...)
+	return rows, watched.watch(err)
+}
+
+// Commit commits batches in one SQL transaction, each with its own seq, in a few statements whatever their number
+// (commit.go). Each batch is checked in memory before it is accepted, against the state the earlier ones left, and the
+// first one refused ends the commit: the transaction commits the ones before it. No savepoints, which Durable Objects do
+// not allow: the checks run before the writes instead.
+func (storage *SqliteStorage) Commit(
+	_ context.Context, batches [][]durable.StorageWrite, receive func(index int, seq durable.Seq),
+) (durable.CommitResult, error) {
+	if err := storage.assertOpen(); err != nil {
+		return durable.CommitResult{}, err
+	}
+	// Pointer-form writes are normalized once, so every check below reads the value forms.
+	values := make([][]durable.StorageWrite, len(batches))
+	for i, batch := range batches {
+		values[i] = writes.Values(batch)
+	}
+	if slices.ContainsFunc(values, hasEntryWrite) {
 		storage.retained.mu.Lock()
 		defer storage.retained.mu.Unlock()
 	}
-	// 原子提交管线（单 DB 事务内）：
-	// 1) 读元数据行取 nextSeq——这批写
-	//    的提交序号；
-	// 2) 校验：全局 ID 唯一性 + 文档动
-	//    作版本乐观锁（前置条件不过→回
-	//    滚整批）；
-	// 3) 逐条表写落盘，记下需要文本保
-	//    留的 entry（committedEntries）；
-	// 4) 应用文档动作；
-	// 5) 推进元数据（next_id 取存储值
-	//    与候选值的较大者——并发 mint
-	//    可能已发更大的号；next_seq+1）。
-	// 事务返回 nil=已落盘后才做三件
-	// 事：更新内存 nextId 水印、保留
-	// entry 原文、adopt 回调把提交序
-	// 号交给上层发版——顺序保证"先发
-	// 的序号一定已持久化"。
-	err = storage.db.Transaction(func(transaction SqliteExecutor) error {
-		metadata, err := transaction.Get("SELECT next_id, next_seq FROM " + storage.schema.Tables.DurableMetadata + " WHERE singleton = 1")
+	// 原子提交管线（单 DB 事务内）：先取存储元数据（next_id/next_seq，
+	// readMetadata），再经 readCommitState 校验（全局 ID 唯一 + 文档动作
+	// 版本乐观锁），逐条表写落盘并记 committedEntries（需保留原文的
+	// entry），应用文档动作，最后推进元数据。事务返回 nil=已落盘后才做
+	// 收尾：更新内存水印、保留 entry 原文、把提交序号交给上层发版。
+	var seqs []durable.Seq
+	var committedEntries []committedEntry
+	var refused error
+	candidateNextId := storage.candidateNextId(nil)
+	err := storage.db.Transaction(func(transaction SqliteExecutor) error {
+		seqs = seqs[:0]
+		committedEntries = nil
+		refused = nil
+		candidateNextId = storage.candidateNextId(nil)
+		storedNextId, nextSeq, err := storage.readMetadata(transaction)
 		if err != nil {
 			return err
 		}
-		if metadata == nil {
-			return errors.New("Durable SQLite metadata is missing")
-		}
-		nextSeq, err := rowInt(metadata, "next_seq")
+		next := nextSeq
+		// A failure of the database fails the call and rolls back the batches before it with the transaction.
+		state, err := storage.readCommitState(transaction, values)
 		if err != nil {
 			return err
 		}
-		storedNextId, err := metadataNextId(metadata)
-		if err != nil {
-			return err
-		}
-		seq := durable.Seq(nextSeq)
-		if err := storage.checkGlobalIds(transaction, batch); err != nil {
-			return err
-		}
-		if err := storage.checkDocumentActions(transaction, actions); err != nil {
-			return err
-		}
-		committedEntries = committedEntries[:0]
-		for _, write := range batch {
-			entryText, err := storage.applyTableWrite(transaction, write, seq)
+		pending := &pendingWrites{}
+		for _, batch := range values {
+			actions, refusal, err := storage.checkBatch(transaction, state, pending, batch)
 			if err != nil {
 				return err
 			}
-			if entryText != "" {
-				committedEntries = append(committedEntries, committedEntry{
-					conversationId: write.(durable.EntryWrite).Value.ConversationId, text: entryText,
-				})
+			if refusal != nil {
+				refused = refusal
+				break
 			}
+			seq := durable.Seq(next)
+			next++
+			state.apply(batch, actions, seq)
+			if err := pending.add(batch, actions, seq, state); err != nil {
+				return err
+			}
+			seqs = append(seqs, seq)
+			candidateNextId = max(candidateNextId, storage.candidateNextId(batch))
 		}
-		if err := storage.applyDocumentActions(transaction, actions, seq); err != nil {
+		if err := pending.flush(transaction, storage.statements); err != nil {
 			return err
 		}
-		if err := transaction.Run(
-			"UPDATE "+storage.schema.Tables.DurableMetadata+" SET next_id = ?, next_seq = ? WHERE singleton = 1",
-			strconv.FormatInt(max(storedNextId, candidateNextId), 10),
-			int64(seq)+1,
-		); err != nil {
-			return err
+		committedEntries = append(committedEntries, pending.stored...)
+		if len(seqs) > 0 {
+			return storage.writeMetadata(transaction, max(storedNextId, candidateNextId), next)
 		}
-		committedSeq = seq
 		return nil
 	})
 	if err != nil {
-		return 0, err
+		return durable.CommitResult{}, err
 	}
 	storage.mu.Lock()
 	storage.nextId = max(storage.nextId, candidateNextId)
@@ -442,9 +506,74 @@ func (storage *SqliteStorage) Commit(_ context.Context, batch []durable.StorageW
 	if len(committedEntries) > 0 {
 		storage.retained.retainCommitted(committedEntries)
 	}
-	// COMMIT returned: the batch is durable.
-	adopt(committedSeq)
-	return committedSeq, nil
+	// COMMIT returned: the stored batches are durable.
+	for index, seq := range seqs {
+		receive(index, seq)
+	}
+	if refused != nil {
+		return durable.RefusedCommit(len(seqs), refused), nil
+	}
+	return durable.StoredCommit(len(seqs)), nil
+}
+
+// readMetadata reads next_id and next_seq.
+func (storage *SqliteStorage) readMetadata(executor SqliteExecutor) (nextId, nextSeq int64, err error) {
+	metadata, err := executor.Get("SELECT next_id, next_seq FROM " + storage.schema.Tables.DurableMetadata + " WHERE singleton = 1")
+	if err != nil {
+		return 0, 0, err
+	}
+	if metadata == nil {
+		return 0, 0, errors.New("Durable SQLite metadata is missing")
+	}
+	if nextSeq, err = rowInt(metadata, "next_seq"); err != nil {
+		return 0, 0, err
+	}
+	if nextId, err = metadataNextId(metadata); err != nil {
+		return 0, 0, err
+	}
+	return nextId, nextSeq, nil
+}
+
+func (storage *SqliteStorage) writeMetadata(executor SqliteExecutor, nextId, nextSeq int64) error {
+	return executor.Run(
+		"UPDATE "+storage.schema.Tables.DurableMetadata+" SET next_id = ?, next_seq = ? WHERE singleton = 1",
+		strconv.FormatInt(nextId, 10), nextSeq,
+	)
+}
+
+// checkBatch is Durable's own checks of one batch, copy resolution included, before it is accepted: the refusal, or the
+// batch's document actions. Only these checks refuse; a failure of a database call is the error. A copy reads its source
+// from the database, so the batches accepted before it are written first: a call of many fork batches costs a few
+// statements per fork, not per write.
+func (storage *SqliteStorage) checkBatch(
+	executor SqliteExecutor, state *commitState, pending *pendingWrites, batch []durable.StorageWrite,
+) (actions *documentActions, refusal error, err error) {
+	actions, refusal = prepareDocumentActions(batch)
+	if refusal == nil {
+		refusal = state.check(batch, actions)
+	}
+	if refusal != nil {
+		return nil, refusal, nil
+	}
+	copies := false
+	for _, id := range actions.order {
+		copies = copies || actions.actions[id].copy != nil
+	}
+	if !copies {
+		return actions, nil, nil
+	}
+	if err := pending.flush(executor, storage.statements); err != nil {
+		return nil, nil, err
+	}
+	// Whether a database call of the copies' resolution failed: then the failure is an unknown outcome, not a refusal.
+	calls := &databaseCalls{}
+	if err := storage.resolveCopies(watchedExecutor{executor: executor, calls: calls}, actions); err != nil {
+		if calls.failed {
+			return nil, nil, err
+		}
+		return nil, err, nil
+	}
+	return actions, nil, nil
 }
 
 // MintId returns a fresh candidate from the Session-global numeric ID namespace.
@@ -472,38 +601,54 @@ func (storage *SqliteStorage) Conversation(
 	return getRecord[durable.ConversationRecord](storage.db, "SELECT record FROM "+storage.schema.Tables.Conversations+" WHERE id = ?", id)
 }
 
-func getRecord[T any](executor SqliteExecutor, sqlText string, params ...SqliteValue) (*T, error) {
-	row, err := executor.Get(sqlText, params...)
-	if err != nil || row == nil {
-		return nil, err
-	}
-	text, err := rowText(row, "record")
-	if err != nil {
-		return nil, err
-	}
-	record, err := parseJSON[T](text)
-	if err != nil {
-		return nil, err
-	}
-	return &record, nil
-}
+// recordColumn names the one column of the record queries, for an executor that builds rows as maps.
+var recordColumn = []string{"record"}
 
-func allRecords[T any](executor SqliteExecutor, sqlText string, params ...SqliteValue) ([]T, error) {
-	rows, err := executor.All(sqlText, params...)
-	if err != nil {
-		return nil, err
-	}
-	records := make([]T, 0, len(rows))
-	for _, row := range rows {
-		text, err := rowText(row, "record")
+// entryColumns and revisionColumns name the columns of the queries that read them by position.
+var (
+	entryColumns    = []string{"record", "commit_seq"}
+	revisionColumns = []string{"seq", "kind", "version", "content"}
+)
+
+// errFirstRow ends a read after the first row it wanted.
+var errFirstRow = errors.New("first row read")
+
+func getRecord[T any](executor SqliteExecutor, sqlText string, params ...SqliteValue) (*T, error) {
+	var found *T
+	err := eachRow(executor, true, sqlText, params, recordColumn, func(values []SqliteValue) error {
+		text, err := valueText(values[0], "record")
 		if err != nil {
-			return nil, err
+			return err
 		}
 		record, err := parseJSON[T](text)
 		if err != nil {
-			return nil, err
+			return err
+		}
+		found = &record
+		return errFirstRow
+	})
+	if err != nil && !errors.Is(err, errFirstRow) {
+		return nil, err
+	}
+	return found, nil
+}
+
+func allRecords[T any](executor SqliteExecutor, sqlText string, params ...SqliteValue) ([]T, error) {
+	records := []T{}
+	err := eachRow(executor, false, sqlText, params, recordColumn, func(values []SqliteValue) error {
+		text, err := valueText(values[0], "record")
+		if err != nil {
+			return err
+		}
+		record, err := parseJSON[T](text)
+		if err != nil {
+			return err
 		}
 		records = append(records, record)
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	return records, nil
 }
@@ -609,21 +754,29 @@ func (storage *SqliteStorage) readEntry(
 			return nil, durable.NewStorageRequestError(fmt.Sprintf("Unknown conversation: %d", *conversationId))
 		}
 	}
-	row, err := storage.db.Get("SELECT record, commit_seq FROM "+storage.schema.Tables.Entries+" WHERE id = ?", int64(id))
-	if err != nil || row == nil {
+	var entry durable.EntryRecord
+	var commitSeq int64
+	found := false
+	err := eachRow(storage.db, true, "SELECT record, commit_seq FROM "+storage.schema.Tables.Entries+" WHERE id = ?", []SqliteValue{int64(id)}, entryColumns,
+		func(values []SqliteValue) (err error) {
+			text, err := valueText(values[0], "record")
+			if err != nil {
+				return err
+			}
+			if entry, err = parseJSON[durable.EntryRecord](text); err != nil {
+				return err
+			}
+			if commitSeq, err = valueInt(values[1], "commit_seq"); err != nil {
+				return err
+			}
+			found = true
+			return errFirstRow
+		})
+	if err != nil && !errors.Is(err, errFirstRow) {
 		return nil, err
 	}
-	text, err := rowText(row, "record")
-	if err != nil {
-		return nil, err
-	}
-	entry, err := parseJSON[durable.EntryRecord](text)
-	if err != nil {
-		return nil, err
-	}
-	commitSeq, err := rowInt(row, "commit_seq")
-	if err != nil {
-		return nil, err
+	if !found {
+		return nil, nil
 	}
 	if conversation != nil {
 		upperEntryId := int64(math.MaxInt64)
@@ -1122,57 +1275,62 @@ func (storage *SqliteStorage) materializeDocument(
 	if !at.Current {
 		upper = int64(at.Seq)
 	}
-	base, err := executor.Get(`SELECT seq, kind, version, content FROM `+storage.schema.Tables.DocumentRevisions+`
-				WHERE document_id = ? AND kind = 'base' AND seq <= ? ORDER BY seq DESC LIMIT 1`, int64(id), upper)
-	if err != nil {
+	var baseSeq, baseVersion int64
+	var value any
+	found := false
+	err = eachRow(executor, true, `SELECT seq, kind, version, content FROM `+storage.schema.Tables.DocumentRevisions+`
+				WHERE document_id = ? AND kind = 'base' AND seq <= ? ORDER BY seq DESC LIMIT 1`, []SqliteValue{int64(id), upper}, revisionColumns,
+		func(values []SqliteValue) (err error) {
+			if baseSeq, err = valueInt(values[0], "seq"); err != nil {
+				return err
+			}
+			if baseVersion, err = valueInt(values[2], "version"); err != nil {
+				return err
+			}
+			content, err := valueText(values[3], "content")
+			if err != nil {
+				return err
+			}
+			if value, err = chordjson.DecodeUnquoting(stringBytes(content), unquoteJS); err != nil {
+				return err
+			}
+			found = true
+			return errFirstRow
+		})
+	if err != nil && !errors.Is(err, errFirstRow) {
 		return nil, err
 	}
-	if base == nil {
+	if !found {
 		return nil, fmt.Errorf("Document %d is missing a required base", id)
 	}
-	baseSeq, err := rowInt(base, "seq")
+	batches := [][]durable.Op{}
+	err = eachRow(executor, false, `SELECT seq, kind, version, content FROM `+storage.schema.Tables.DocumentRevisions+`
+				WHERE document_id = ? AND seq > ? AND seq <= ? ORDER BY seq`, []SqliteValue{int64(id), baseSeq, upper}, revisionColumns,
+		func(values []SqliteValue) error {
+			kind, err := valueText(values[1], "kind")
+			if err != nil {
+				return err
+			}
+			version, err := valueInt(values[2], "version")
+			if err != nil {
+				return err
+			}
+			if kind != string(durable.ContentDelta) || version != baseVersion {
+				return fmt.Errorf("Document %d crosses a stored version boundary without a base", id)
+			}
+			content, err := valueText(values[3], "content")
+			if err != nil {
+				return err
+			}
+			batch, err := parseOps(content)
+			if err != nil {
+				return err
+			}
+			batches = append(batches, batch)
+			return nil
+		})
 	if err != nil {
 		return nil, err
-	}
-	baseVersion, err := rowInt(base, "version")
-	if err != nil {
-		return nil, err
-	}
-	baseContent, err := rowText(base, "content")
-	if err != nil {
-		return nil, err
-	}
-	value, err := chordjson.DecodeUnquoting([]byte(baseContent), unquoteJS)
-	if err != nil {
-		return nil, err
-	}
-	tail, err := executor.All(`SELECT seq, kind, version, content FROM `+storage.schema.Tables.DocumentRevisions+`
-				WHERE document_id = ? AND seq > ? AND seq <= ? ORDER BY seq`, int64(id), baseSeq, upper)
-	if err != nil {
-		return nil, err
-	}
-	batches := make([][]durable.Op, 0, len(tail))
-	for _, revision := range tail {
-		kind, err := rowText(revision, "kind")
-		if err != nil {
-			return nil, err
-		}
-		version, err := rowInt(revision, "version")
-		if err != nil {
-			return nil, err
-		}
-		if kind != string(durable.ContentDelta) || version != baseVersion {
-			return nil, fmt.Errorf("Document %d crosses a stored version boundary without a base", id)
-		}
-		content, err := rowText(revision, "content")
-		if err != nil {
-			return nil, err
-		}
-		batch, err := parseOps(content)
-		if err != nil {
-			return nil, err
-		}
-		batches = append(batches, batch)
 	}
 	if value, err = ops.ApplyBatches(value, batches); err != nil {
 		return nil, err
@@ -1182,7 +1340,7 @@ func (storage *SqliteStorage) materializeDocument(
 		return nil, fmt.Errorf("Document %d does not materialize to an object", id)
 	}
 	return &durable.StoredDocument{
-		Record: *record, Version: int(baseVersion), Value: object, DeltasSinceBase: len(tail),
+		Record: *record, Version: int(baseVersion), Value: object, DeltasSinceBase: len(batches),
 	}, nil
 }
 
@@ -1230,46 +1388,6 @@ func writeTable(write durable.StorageWrite) (int64, tableName, bool) {
 	}
 }
 
-func (storage *SqliteStorage) checkGlobalIds(executor SqliteExecutor, batch []durable.StorageWrite) error {
-	claimed := map[int64]tableName{}
-	for _, write := range batch {
-		id, table, ok := writeTable(write)
-		if !ok {
-			continue
-		}
-		row, err := executor.Get("SELECT record_type FROM "+storage.schema.Tables.RecordIds+" WHERE id = ?", id)
-		if err != nil {
-			return err
-		}
-		var existing tableName
-		if row != nil {
-			text, err := rowText(row, "record_type")
-			if err != nil {
-				return err
-			}
-			existing = tableName(text)
-		}
-		earlier := claimed[id]
-		if table == tableConversation || table == tableEntry || table == tableDocument {
-			if existing != "" {
-				return fmt.Errorf("ID %d already belongs to %s", id, existing)
-			}
-			if earlier != "" {
-				return fmt.Errorf("ID %d is written more than once", id)
-			}
-		} else {
-			if existing != "" && existing != table {
-				return fmt.Errorf("ID %d already belongs to %s", id, existing)
-			}
-			if earlier != "" && earlier != table {
-				return fmt.Errorf("ID %d is written as two record types", id)
-			}
-		}
-		claimed[id] = table
-	}
-	return nil
-}
-
 func prepareDocumentActions(batch []durable.StorageWrite) (*documentActions, error) {
 	actions := &documentActions{actions: map[durable.DocumentId]*documentAction{}}
 	for _, write := range batch {
@@ -1305,175 +1423,6 @@ func prepareDocumentActions(batch []durable.StorageWrite) (*documentActions, err
 	return actions, nil
 }
 
-func (storage *SqliteStorage) checkDocumentActions(executor SqliteExecutor, actions *documentActions) error {
-	liveCounts := map[addressParts]int{}
-	var liveOrder []addressParts
-	for _, id := range actions.order {
-		action := actions.actions[id]
-		if action.copy != nil && actions.has(action.copy.Id) {
-			return fmt.Errorf("Document copy %d source is changed in the copy batch", id)
-		}
-		existing, err := getRecord[durable.DocumentRecord](executor, "SELECT record FROM "+storage.schema.Tables.Documents+" WHERE id = ?", int64(id))
-		if err != nil {
-			return err
-		}
-		if action.create == nil && existing == nil {
-			return fmt.Errorf("Unknown document: %d", id)
-		}
-		if action.create != nil && existing != nil {
-			return fmt.Errorf("Document %d already exists", id)
-		}
-		if existing != nil && existing.RetiredAt != nil {
-			return fmt.Errorf("Document %d is retired", id)
-		}
-		if action.content != nil && action.content.Kind == durable.ContentDelta {
-			previous, err := executor.Get(
-				"SELECT version FROM "+storage.schema.Tables.DocumentRevisions+" WHERE document_id = ? ORDER BY seq DESC LIMIT 1", int64(id),
-			)
-			if err != nil {
-				return err
-			}
-			if previous == nil {
-				return fmt.Errorf("Document %d delta has no base", id)
-			}
-			version, err := rowInt(previous, "version")
-			if err != nil {
-				return err
-			}
-			if version != int64(action.content.Version) {
-				return fmt.Errorf("Document %d version transition requires a base", id)
-			}
-		}
-		var parts addressParts
-		if action.create != nil {
-			parts = addressPartsOf(action.create.Kind, action.create.Scope, action.create.Key)
-		} else {
-			parts = addressPartsOf(existing.Kind, existing.Scope, existing.Key)
-		}
-		live, counted := liveCounts[parts]
-		if !counted {
-			liveOrder = append(liveOrder, parts)
-			current, err := storage.currentDocumentId(executor, parts)
-			if err != nil {
-				return err
-			}
-			if current {
-				live = 1
-			}
-		}
-		if action.retire && existing != nil {
-			live--
-		}
-		if action.create != nil && !action.retire {
-			live++
-		}
-		liveCounts[parts] = live
-	}
-	for _, parts := range liveOrder {
-		if liveCounts[parts] > 1 {
-			return errors.New("Document address already has a current incarnation")
-		}
-	}
-	return nil
-}
-
-// currentDocumentId reports whether an incarnation is current at the address.
-func (storage *SqliteStorage) currentDocumentId(executor SqliteExecutor, parts addressParts) (bool, error) {
-	row, err := executor.Get(`SELECT id FROM `+storage.schema.Tables.Documents+`
-				WHERE kind = ? AND scope_kind = ? AND owner_id = ? AND family = ? AND key_value = ? AND retired_at IS NULL
-				LIMIT 1`, parts.kind, parts.scopeKind, parts.ownerId, parts.family, parts.keyValue)
-	return row != nil, err
-}
-
-// applyTableWrite stores one write. For an entry it also returns the stored JSON text.
-func (storage *SqliteStorage) applyTableWrite(executor SqliteExecutor, write durable.StorageWrite, seq durable.Seq) (entryText string, err error) {
-	switch typed := write.(type) {
-	case durable.ConversationWrite:
-		value := typed.Value
-		record, err := encodeJSON(value)
-		if err != nil {
-			return "", err
-		}
-		if err := storage.claimId(executor, int64(value.Id), tableConversation); err != nil {
-			return "", err
-		}
-		var ownerConversation, ownerTask SqliteValue
-		if value.Owner != nil {
-			ownerConversation = int64(value.Owner.ConversationId)
-			ownerTask = int64(value.Owner.TaskId)
-		}
-		return "", executor.Run(
-			"INSERT INTO "+storage.schema.Tables.Conversations+" (id, owner_conversation_id, owner_task_id, record) VALUES (?, ?, ?, ?)",
-			int64(value.Id), ownerConversation, ownerTask, record,
-		)
-	case durable.EntryWrite:
-		value := typed.Value
-		if err := storage.claimId(executor, int64(value.Id), tableEntry); err != nil {
-			return "", err
-		}
-		var head SqliteValue
-		if value.Head != nil {
-			head = int64(*value.Head)
-		}
-		record, err := encodeJSON(value)
-		if err != nil {
-			return "", err
-		}
-		return record, executor.Run(
-			"INSERT INTO "+storage.schema.Tables.Entries+" (id, conversation_id, head, commit_seq, record) VALUES (?, ?, ?, ?, ?)",
-			int64(value.Id), int64(value.ConversationId), head, int64(seq), record,
-		)
-	case durable.TaskWrite:
-		value := typed.Value
-		if err := storage.claimId(executor, int64(value.Id), tableTask); err != nil {
-			return "", err
-		}
-		record, err := encodeJSON(value)
-		if err != nil {
-			return "", err
-		}
-		return "", executor.Run(
-			`INSERT INTO `+storage.schema.Tables.Tasks+` (id, conversation_id, kind, status, abort_requested, background, record)
-						VALUES (?, ?, ?, ?, ?, ?, ?)
-						ON CONFLICT(id) DO UPDATE SET conversation_id = excluded.conversation_id, kind = excluded.kind,
-						status = excluded.status, abort_requested = excluded.abort_requested,
-						background = excluded.background, record = excluded.record`,
-			int64(value.Id),
-			int64(value.ConversationId),
-			encodeIndexedString(value.Kind),
-			string(value.State.Status),
-			boolInt(value.AbortRequested),
-			boolInt(value.Background),
-			record,
-		)
-	case durable.SubmissionWrite:
-		value := typed.Value
-		if err := storage.claimId(executor, int64(value.Id), tableSubmission); err != nil {
-			return "", err
-		}
-		var requestId SqliteValue
-		if value.RequestId != nil {
-			requestId = encodeIndexedString(*value.RequestId)
-		}
-		record, err := encodeJSON(value)
-		if err != nil {
-			return "", err
-		}
-		return "", executor.Run(
-			`INSERT INTO `+storage.schema.Tables.Submissions+` (id, conversation_id, request_id, status, record) VALUES (?, ?, ?, ?, ?)
-						ON CONFLICT(id) DO UPDATE SET conversation_id = excluded.conversation_id,
-						request_id = excluded.request_id, status = excluded.status, record = excluded.record`,
-			int64(value.Id), int64(value.ConversationId), requestId, string(value.Status), record,
-		)
-	default:
-		return "", nil
-	}
-}
-
-func (storage *SqliteStorage) claimId(executor SqliteExecutor, id int64, table tableName) error {
-	return executor.Run("INSERT OR IGNORE INTO "+storage.schema.Tables.RecordIds+" (id, record_type) VALUES (?, ?)", id, string(table))
-}
-
 func (storage *SqliteStorage) resolveCopy(
 	executor SqliteExecutor, id durable.DocumentId, create durable.DocumentCreate, source durable.DocumentCopySource,
 ) (*durable.DocumentContent, error) {
@@ -1501,107 +1450,18 @@ func copyMatches(source durable.DocumentRecord, create durable.DocumentCreate) b
 		source.Fork == create.Fork
 }
 
-func (storage *SqliteStorage) applyDocumentActions(executor SqliteExecutor, actions *documentActions, seq durable.Seq) error {
+// resolveCopies resolves each copy to a base of its source's state before this batch, which may not change the source.
+func (storage *SqliteStorage) resolveCopies(executor SqliteExecutor, actions *documentActions) error {
 	for _, id := range actions.order {
 		action := actions.actions[id]
-		content := action.content
-		if action.copy != nil {
-			var err error
-			if content, err = storage.resolveCopy(executor, id, *action.create, *action.copy); err != nil {
-				return err
-			}
+		if action.copy == nil {
+			continue
 		}
-		var record durable.DocumentRecord
-		if action.create != nil {
-			record = durable.DocumentRecord{
-				Id:        action.create.Id,
-				Kind:      action.create.Kind,
-				Key:       action.create.Key,
-				CreatedAt: seq,
-				Scope:     action.create.Scope,
-				History:   action.create.History,
-				Fork:      action.create.Fork,
-			}
-			var retiredAt SqliteValue
-			if action.retire {
-				retired := seq
-				record.RetiredAt = &retired
-				retiredAt = int64(seq)
-			}
-			parts := addressPartsOf(record.Kind, record.Scope, record.Key)
-			if err := storage.claimId(executor, int64(id), tableDocument); err != nil {
-				return err
-			}
-			encoded, err := encodeJSON(record)
-			if err != nil {
-				return err
-			}
-			if err := executor.Run(
-				`INSERT INTO `+storage.schema.Tables.Documents+`
-						(id, kind, family, key_value, scope_kind, owner_id, created_at, retired_at, record)
-						VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-				int64(id), parts.kind, parts.family, parts.keyValue, parts.scopeKind, parts.ownerId, int64(seq),
-				retiredAt, encoded,
-			); err != nil {
-				return err
-			}
-		} else {
-			existing, err := getRecord[durable.DocumentRecord](
-				executor, "SELECT record FROM "+storage.schema.Tables.Documents+" WHERE id = ?", int64(id),
-			)
-			if err != nil {
-				return err
-			}
-			if existing == nil {
-				return fmt.Errorf("Unknown document: %d", id)
-			}
-			record = *existing
+		content, err := storage.resolveCopy(executor, id, *action.create, *action.copy)
+		if err != nil {
+			return err
 		}
-
-		if content != nil {
-			if content.Kind == durable.ContentBase && isCurrentOnly(record) {
-				if err := executor.Run("DELETE FROM "+storage.schema.Tables.DocumentRevisions+" WHERE document_id = ?", int64(id)); err != nil {
-					return err
-				}
-			}
-			var encoded string
-			var err error
-			if content.Kind == durable.ContentBase {
-				encoded, err = encodeJSON(content.Value)
-			} else {
-				encoded, err = encodeJSON(content.Ops)
-			}
-			if err != nil {
-				return err
-			}
-			if err := executor.Run(
-				"INSERT INTO "+storage.schema.Tables.DocumentRevisions+" (document_id, seq, kind, version, content) VALUES (?, ?, ?, ?, ?)",
-				int64(id), int64(seq), string(content.Kind), int64(content.Version), encoded,
-			); err != nil {
-				return err
-			}
-		}
-
-		if action.retire {
-			if action.create == nil {
-				retired := seq
-				record.RetiredAt = &retired
-				encoded, err := encodeJSON(record)
-				if err != nil {
-					return err
-				}
-				if err := executor.Run(
-					"UPDATE "+storage.schema.Tables.Documents+" SET retired_at = ?, record = ? WHERE id = ?", int64(seq), encoded, int64(id),
-				); err != nil {
-					return err
-				}
-			}
-			if isCurrentOnly(record) {
-				if err := executor.Run("DELETE FROM "+storage.schema.Tables.DocumentRevisions+" WHERE document_id = ?", int64(id)); err != nil {
-					return err
-				}
-			}
-		}
+		action.content = content
 	}
 	return nil
 }

@@ -1,6 +1,8 @@
 // 中文导读：终端 UI 库（tui 包：渲染器、组件、输入解析）——markdown_cjk。
 package tui
 
+// Ports packages/tui/src/components/markdown.ts (marked-cjk-friendly 0.1.2 emphasis class)
+
 import "sort"
 
 // markedCJKRanges is the character class marked-cjk-friendly 0.1.2 calls CJK (src/index.ts), sorted: the code points its

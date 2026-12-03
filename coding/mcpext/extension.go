@@ -17,11 +17,14 @@ import (
 	"github.com/MichaelKinsy/PiG/internal/handleryield"
 	"github.com/MichaelKinsy/PiG/internal/jsloop"
 	"github.com/MichaelKinsy/PiG/internal/jsstring"
+	"github.com/MichaelKinsy/PiG/internal/jsstring/localecompare"
+	"github.com/MichaelKinsy/PiG/internal/sortx"
 
 	"github.com/MichaelKinsy/PiG/ai"
 	"github.com/MichaelKinsy/PiG/coding/extension"
 	"github.com/MichaelKinsy/PiG/internal/nodepath"
 	"github.com/MichaelKinsy/PiG/mcp"
+	"github.com/MichaelKinsy/PiG/mcp/oauth"
 )
 
 // Ports packages/coding-agent/src/extensions/mcp/index.ts.
@@ -90,6 +93,16 @@ type EventContext struct {
 	Notify func(message, level string)
 }
 
+// yield reports that the handler stops running synchronously, as Pi's handler reaches an await (handleryield), and returns the channel
+// that closes when the handler's context ends: nil for an EventContext without one.
+func (c EventContext) yield() <-chan struct{} {
+	if c.Context == nil {
+		return nil
+	}
+	handleryield.Report(c.Context)
+	return c.Context.Done()
+}
+
 // notify shows a message. A panic in Notify propagates, as a throw from ctx.ui.notify does in upstream.
 func (c EventContext) notify(message, level string) {
 	if c.Notify == nil {
@@ -127,6 +140,8 @@ type Options struct {
 	// become available when they connect. Nil waits 10000 ms; 0 does not wait for a server that is not yet ready
 	// (index.ts:90, 294 `options.startupWaitMs ?? DEFAULT_STARTUP_WAIT_MS`).
 	StartupWaitMs *int
+	// RefuseConfigFiles, when set, is the refusal message of a host that does not accept `mcp.json`.
+	RefuseConfigFiles string
 	// AgentDir and ConfigDirName locate the configuration and the credentials.
 	AgentDir      string
 	ConfigDirName string
@@ -263,17 +278,7 @@ func truncateChars(text string, max int) string {
 	if max <= 1 {
 		return ""
 	}
-	return strings.TrimRightFunc(jsstring.Slice(text, 0, max-1), isJSWhitespace) + "…"
-}
-
-// serverSummary is the first line of the configured description, or of the server instructions once connected.
-func serverSummary(server McpServerListing) string {
-	text := strings.TrimFunc(server.Entry.Config.Description, isJSWhitespace)
-	if text == "" {
-		text = server.Instructions
-	}
-	first, _, _ := strings.Cut(text, "\n")
-	return strings.TrimFunc(first, isJSWhitespace)
+	return strings.TrimRightFunc(jsstring.SliceHead(text, max-1), isJSWhitespace) + "…"
 }
 
 // RenderServersSection is the `mcp_servers` section: every enabled server with codemode or deferred tools, with how its
@@ -293,7 +298,7 @@ func RenderServersSection(servers []McpServerListing) (string, bool) {
 	if len(listed) == 0 {
 		return "", false
 	}
-	slices.SortStableFunc(listed, func(a, b McpServerListing) int { return jsstring.LocaleCompare(a.Entry.Name, b.Entry.Name) })
+	sortx.Stable(listed, func(a, b McpServerListing) int { return localecompare.Compare(a.Entry.Name, b.Entry.Name) })
 	heads := make([]string, len(listed))
 	reaches := map[string]bool{}
 	for i, server := range listed {
@@ -302,7 +307,7 @@ func RenderServersSection(servers []McpServerListing) (string, bool) {
 			reach = "codemode"
 		}
 		reaches[reach] = true
-		heads[i] = fmt.Sprintf("- %s (%s)", extension.McpNamespace(server.Entry.Name), reach)
+		heads[i] = fmt.Sprintf("- %s (%s)", mcp.McpNamespace(server.Entry.Name), reach)
 	}
 	intro := serversSectionIntro(reaches)
 	omitted := func(count int) []string {
@@ -328,7 +333,7 @@ func RenderServersSection(servers []McpServerListing) (string, bool) {
 	for i, server := range listed[:kept] {
 		summary := ""
 		if perServer > 0 {
-			summary = truncateChars(serverSummary(server), perServer)
+			summary = truncateChars(mcp.McpServerSummary(server.Entry.Config.Description, server.Instructions), perServer)
 		}
 		lines[i] = heads[i]
 		if summary != "" {
@@ -472,7 +477,7 @@ func (e *Extension) registeredServers() (registered []*server, overriddenNames [
 	e.mu.Unlock()
 	for _, reg := range e.host.GetMcpServers() {
 		if i := slices.IndexFunc(configured, func(entry McpServerEntry) bool {
-			return extension.McpNamespace(entry.Name) == extension.McpNamespace(reg.Name)
+			return mcp.McpNamespace(entry.Name) == mcp.McpNamespace(reg.Name)
 		}); i >= 0 {
 			overriddenNames = append(overriddenNames, fmt.Sprintf(`"%s" registered by %s is overridden by "%s" in %s`, reg.Name, reg.ExtensionPath, configured[i].Name, configured[i].Source))
 			continue
@@ -549,7 +554,7 @@ func (e *Extension) registerTools(connection *Connection) {
 	name := connection.Entry.Name
 	entry := e.currentEntry(connection)
 	namespace := extension.ToolNamespace{
-		Name: extension.McpNamespace(name),
+		Name: mcp.McpNamespace(name),
 		// `describeNamespace("docs")` finds `mcp__docs` (Pi 1.2.0 extensions/mcp/index.ts:392-394, 24382bed).
 		Aliases:      []string{name},
 		Description:  strings.TrimFunc(entry.Config.Description, isJSWhitespace),
@@ -566,11 +571,11 @@ func (e *Extension) registerTools(connection *Connection) {
 	for _, tool := range connection.Tools() {
 		if !seen[tool.Name] {
 			seen[tool.Name] = true
-			plainCount[CreateMcpToolName(name, tool.Name, nil)]++
+			plainCount[mcp.CreateMcpToolName(name, tool.Name, nil)]++
 		}
 	}
 	assignName := func(tool, owner string) string {
-		toolName := CreateMcpToolName(name, tool, func(candidate string) bool {
+		toolName := mcp.CreateMcpToolName(name, tool, func(candidate string) bool {
 			existing, taken := e.toolOwners[candidate]
 			return (taken && existing != owner) || current.has(candidate) ||
 				plainCount[candidate] > 1
@@ -1231,7 +1236,7 @@ func (e *Extension) SignIn(ctx context.Context, name string, prompt McpSignInPro
 	})
 	exit()
 	if err != nil {
-		if _, cancelled := errors.AsType[*McpSignInCancelledError](err); cancelled {
+		if _, cancelled := errors.AsType[*oauth.McpSignInCancelledError](err); cancelled {
 			return "Sign-in cancelled."
 		}
 		return "Sign-in failed: " + err.Error()
@@ -1510,12 +1515,22 @@ func (e *Extension) loadConfig(ctx EventContext) LoadedMcpConfig {
 	return LoadMcpConfig(LoadOptions{AgentDir: e.options.AgentDir, Cwd: ctx.Cwd, ProjectTrusted: trusted, ConfigDirName: e.options.ConfigDirName})
 }
 
+// acceptedConfig is the configuration the session uses: [Extension.loadConfig]'s, except that a host that refuses `mcp.json` (D202, a closed
+// Piglet Binary) starts none of its servers and reports why when there were any.
+func (e *Extension) acceptedConfig(ctx EventContext) LoadedMcpConfig {
+	loaded := e.loadConfig(ctx)
+	if e.options.RefuseConfigFiles != "" && len(loaded.Servers) > 0 {
+		return LoadedMcpConfig{Errors: []string{e.options.RefuseConfigFiles}}
+	}
+	return loaded
+}
+
 // SessionStart is the `session_start` handler. It loads the configuration and
 // connects the enabled servers on a goroutine the extension owns and drains in
 // [Extension.SessionShutdown]; the first prompt waits for them in
 // [Extension.BeforeAgentStart].
 func (e *Extension) SessionStart(ctx EventContext) {
-	loaded := e.loadConfig(ctx)
+	loaded := e.acceptedConfig(ctx)
 	e.mu.Lock()
 	e.configErrors = loaded.Errors
 	e.projectConfig = loaded.ProjectConfig
@@ -1683,7 +1698,7 @@ func reachesServer(reach extension.ToolReach, server string) bool {
 	if reach.All {
 		return true
 	}
-	namespace := extension.McpNamespace(server)
+	namespace := mcp.McpNamespace(server)
 	return slices.ContainsFunc(reach.Words, func(word string) bool { return strings.Contains(word, namespace) })
 }
 
@@ -1802,6 +1817,9 @@ func (e *Extension) McpServersChange(ctx EventContext) {
 	e.mu.Unlock()
 	e.emitChange()
 	e.ensureDiscoveryActive(ctx)
+	// Pi's handler awaits here for the first time (index.ts:1236): what precedes ran inside the registration that fired the event
+	// (runner.ts:465-468), and the Runner's listener goes on at this report.
+	done := ctx.yield()
 	var closing sync.WaitGroup
 	for _, s := range removed {
 		e.mu.Lock()
@@ -1826,7 +1844,13 @@ func (e *Extension) McpServersChange(ctx EventContext) {
 		readies[i] = e.startConnection(ctx, s, nil)
 	}
 	for _, ready := range readies {
-		<-ready
+		select {
+		case <-ready:
+		case <-done:
+			// The Runner that dispatched the event was invalidated, which makes ctx stale: the connections stay under the session,
+			// which closes them when it ends.
+			return
+		}
 	}
 	if session.Err() != nil {
 		// The session ended meanwhile: close what connected.

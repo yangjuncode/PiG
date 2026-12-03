@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -197,7 +198,7 @@ func TestExtensionDialogsShowAConfirmOpenedFromACustomComponentThenRestoreIt(t *
 	r := newCustomRig(t)
 	var confirmed <-chan dialogCall
 	var done func(any)
-	form := &formProbe{customProbe: customProbe{label: "custom form"}}
+	form := &formProbe{label: "custom form"}
 	form.onInput = func() {
 		result := make(chan dialogCall, 1)
 		confirmed = result
@@ -536,6 +537,48 @@ func TestReloadDisposesEveryExtensionDialog(t *testing.T) {
 	}
 }
 
+// countdownGoroutines counts the goroutines of the dialogs' countdowns (tui.CountdownTimer): the ones tui.NewCountdownTimer started. A stack carries the line of the function that created its goroutine from the go statement until the goroutine ends, whether the scheduler has run the goroutine yet or not; it names the countdown's own run function only once the goroutine has run. So the count holds a countdown as soon as its dialog is open, and a countdown that outlives its dialog whether it has started to run or not.
+func countdownGoroutines() int {
+	buf := make([]byte, 1<<20)
+	buf = buf[:runtime.Stack(buf, true)]
+	count := 0
+	for block := range strings.SplitSeq(string(buf), "\n\n") {
+		if strings.Contains(block, "\ncreated by github.com/MichaelKinsy/PiG/tui.NewCountdownTimer in goroutine ") {
+			count++
+		}
+	}
+	return count
+}
+
+// A selector and an input with a timeout each own a countdown, which the component's dispose stops (extension-selector.ts,
+// extension-input.ts: CountdownTimer). /reload disposes the open dialogs (handleReloadCommand's resetExtensionUI), so the countdown of
+// a dialog the reload removed ends with it: one that ran on would tick, and hold its dialog, until the timeout.
+func TestReloadEndsTheCountdownsOfTheOpenExtensionDialogs(t *testing.T) {
+	r := newCustomRig(t)
+	ctx, abort := context.WithCancel(t.Context())
+	defer abort()
+	before := countdownGoroutines()
+	timed := extension.ExtensionUIDialogOptions{Timeout: new(float64(600000))}
+	r.callDialog(t, func() (string, error) { return r.u.Select(ctx, "Timed select", []string{"one"}, timed) })
+	r.callDialog(t, func() (string, error) { return r.u.Input(ctx, "Timed input", "", timed) })
+	if got := countdownGoroutines(); got != before+2 {
+		t.Fatalf("%d countdown goroutines with a timed select and a timed input open, want %d", got, before+2)
+	}
+
+	if err := r.m.buildSlashContext(t.Context()).Reload(); err != nil {
+		t.Fatal(err)
+	}
+	requireEditorShown(t, r.m, "after /reload")
+	// Dispose closes the countdown's stop channel, and its goroutine ends on its own.
+	deadline := time.Now().Add(5 * time.Second)
+	for countdownGoroutines() != before {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d countdown goroutines after /reload disposed the dialogs, want %d", countdownGoroutines(), before)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 // A subprocess component in the editor slot restores the editor text saved when it opened, as the in-process one does (restoreEditor
 // setText(savedText)).
 func TestRemoteEditorSlotComponentRestoresTheEditorText(t *testing.T) {
@@ -546,5 +589,192 @@ func TestRemoteEditorSlotComponentRestoresTheEditorText(t *testing.T) {
 	slot.close(t, r, "done")
 	if got := r.m.editor.Text(); got != "draft" {
 		t.Fatalf("editor text after the component closed = %q, want the text saved at open", got)
+	}
+}
+
+// factoryEditorFactory is the EditorFactory an extension passes to ctx.ui.setEditorComponent for component.
+func factoryEditorFactory(component *factoryEditor) extension.EditorFactory {
+	return func(tui.TUI, tui.EditorTheme, extension.KeybindingsManager) tui.EditorComponent { return component }
+}
+
+// interactive-mode-extension-dialogs.test.ts "keeps an open dialog visible when the editor component is replaced" (#11431). The new
+// editor is installed behind the open dialog and answers in the editor slot once the dialog is answered.
+func TestExtensionDialogsStayVisibleWhenTheEditorComponentIsReplaced(t *testing.T) {
+	r := newCustomRig(t)
+	confirmed := r.callDialog(t, r.confirmCall(r.m.runCtx, "Title", "Continue?"))
+	component := &factoryEditor{}
+	r.m.setCustomEditorComponent(factoryEditorFactory(component))
+
+	requireVisible(t, r.m, "Title")
+	if err := r.m.dispatchKey(t.Context(), "\r"); err != nil {
+		t.Fatal(err)
+	}
+	if got := requireResult(t, confirmed, "the confirm"); got.value != "true" || got.err != nil {
+		t.Fatalf("the confirm = %q, %v; want it accepted", got.value, got.err)
+	}
+	requireEditorShown(t, r.m, "after the confirm")
+	if rows := r.m.editor.Render(40); len(rows) != 1 || rows[0] != "factory-editor:" {
+		t.Fatalf("the editor renders %q, want the replacement component's row", rows)
+	}
+}
+
+// interactive-mode.ts setCustomEditorComponent leaves the editor slot alone while a dialog is open, so a selector shown over the dialog
+// stays active: replacing the editor component disposes it only when no dialog is open.
+func TestEditorComponentReplacementKeepsTheActiveSelectorWhileADialogIsOpen(t *testing.T) {
+	r := newCustomRig(t)
+	r.callDialog(t, r.confirmCall(r.m.runCtx, "Title", "Continue?"))
+	selector := tui.NewStaticModelSelectorComponent("Select model", nil, []tui.ModelSelectorItem{{Provider: "fixture", ID: "one"}}, "fixture/one")
+	done := r.m.showModelSelector(selector)
+	defer done()
+	requireFocus(t, r.m, selector, "with the selector shown over the dialog")
+
+	r.m.setCustomEditorComponent(factoryEditorFactory(&factoryEditor{}))
+	requireFocus(t, r.m, selector, "after the editor component was replaced")
+	if children := r.m.editorContainer.Children(); len(children) != 1 || children[0] != tui.Component(selector) {
+		t.Fatalf("editor slot = %v, want the selector", children)
+	}
+	if r.m.activeSelectorDispose == nil {
+		t.Fatal("the editor component replacement disposed the active selector while a dialog was open")
+	}
+}
+
+// With no dialog open, replacing the editor component disposes the active selector (interactive-mode.ts setCustomEditorComponent).
+func TestEditorComponentReplacementDisposesTheActiveSelectorWithoutADialog(t *testing.T) {
+	r := newCustomRig(t)
+	selector := tui.NewStaticModelSelectorComponent("Select model", nil, []tui.ModelSelectorItem{{Provider: "fixture", ID: "one"}}, "fixture/one")
+	done := r.m.showModelSelector(selector)
+	defer done()
+	requireFocus(t, r.m, selector, "with the selector shown")
+
+	r.m.setCustomEditorComponent(factoryEditorFactory(&factoryEditor{}))
+	if r.m.activeSelectorDispose != nil {
+		t.Fatal("the editor component replacement left the active selector with no dialog open")
+	}
+}
+
+// interactive-mode-extension-dialogs.test.ts "reports blocked status for an inline custom component that opts in" (Pi c1810bf7, #11428):
+// a component that opts in reports blocked, a plain component stacked on it clears the status, closing the plain one restores it and
+// closing the opted-in one clears it.
+func TestExtensionDialogsReportBlockedStatusForAnInlineCustomComponentThatOptsIn(t *testing.T) {
+	r := newCustomRig(t)
+	terminal := recordProgramStatus(r.m, "")
+	approval := &customProbe{label: "approval"}
+	var doneApproval func(any)
+	first := r.start(t.Context(), func(_ extension.TUI, _ *tui.Theme, _ extension.KeybindingsManager, d func(any)) (extension.DisposableComponent, error) {
+		doneApproval = d
+		return approval, nil
+	}, &extension.CustomOptions{Blocked: &extension.CustomBlocked{Kind: tui.ProgramStatusKindPermission, Message: "Approve?"}})
+	r.pump(t, first, func() bool { return openExtensionDialogs(r.m) == 1 })
+	requireVisible(t, r.m, "approval")
+	requireBlocked(t, terminal, tui.ProgramStatusKindPermission, "Approve?")
+
+	_, doneLoader, loader := r.startCustom(t, "loading")
+	requireVisible(t, r.m, "loading")
+	requireBlocked(t, terminal, "", "")
+
+	go (*doneLoader)("loaded")
+	if got := r.finish(t, loader); got.err != nil || got.value != "loaded" {
+		t.Fatalf("the plain component = %v, %v; want loaded", got.value, got.err)
+	}
+	requireVisible(t, r.m, "approval")
+	requireBlocked(t, terminal, tui.ProgramStatusKindPermission, "Approve?")
+
+	go doneApproval("yes")
+	if got := r.finish(t, first); got.err != nil || got.value != "yes" {
+		t.Fatalf("the opted-in component = %v, %v; want yes", got.value, got.err)
+	}
+	requireEditorShown(t, r.m, "after both custom components")
+	requireBlocked(t, terminal, "", "")
+}
+
+// customOverlayCall is one ui.custom overlay call of a test: its component, done callback and handle, once mounted.
+type customOverlayCall struct {
+	out       <-chan customOutcome
+	component *customProbe
+	done      func(any)
+	handle    *tui.OverlayHandle
+}
+
+func (r *customRig) startOverlay(t *testing.T, label string, blocked *extension.CustomBlocked) *customOverlayCall {
+	t.Helper()
+	call := &customOverlayCall{component: &customProbe{label: label}}
+	opened := len(r.m.extensionOverlays)
+	call.out = r.start(t.Context(), func(_ extension.TUI, _ *tui.Theme, _ extension.KeybindingsManager, d func(any)) (extension.DisposableComponent, error) {
+		call.done = d
+		return call.component, nil
+	}, &extension.CustomOptions{Overlay: true, Blocked: blocked, OnHandle: func(h *tui.OverlayHandle) { call.handle = h }})
+	r.pump(t, call.out, func() bool { return call.handle != nil && len(r.m.extensionOverlays) == opened+1 })
+	return call
+}
+
+func (r *customRig) endOverlay(t *testing.T, call *customOverlayCall, value string) {
+	t.Helper()
+	call.done(value)
+	if got := r.finish(t, call.out); got.err != nil || got.value != value {
+		t.Fatalf("the overlay = %v, %v; want %s", got.value, got.err, value)
+	}
+}
+
+// interactive-mode-extension-dialogs.test.ts "reports blocked status for each opted-in overlay until it is done, also while hidden" (#11816).
+func TestExtensionCustomOverlayReportsBlockedStatusUntilDoneAlsoWhileHidden(t *testing.T) {
+	r := newCustomRig(t)
+	terminal := recordProgramStatus(r.m, "")
+	first := r.startOverlay(t, "first", &extension.CustomBlocked{Kind: tui.ProgramStatusKindQuestion, Message: "First?"})
+	requireBlocked(t, terminal, tui.ProgramStatusKindQuestion, "First?")
+	second := r.startOverlay(t, "second", &extension.CustomBlocked{Kind: tui.ProgramStatusKindQuestion, Message: "Second?"})
+	requireBlocked(t, terminal, tui.ProgramStatusKindQuestion, "Second?")
+
+	// An overlay that did not opt in reports nothing and changes nothing.
+	reports := len(terminal.reports)
+	loader := r.startOverlay(t, "loading", nil)
+	r.endOverlay(t, loader, "loaded")
+	if len(terminal.reports) != reports {
+		t.Fatalf("an overlay without blocked reported %+v", terminal.reports[reports:])
+	}
+
+	first.handle.SetHidden(true)
+	r.endOverlay(t, second, "two")
+	// The first overlay is hidden but still waiting for its answer.
+	requireBlocked(t, terminal, tui.ProgramStatusKindQuestion, "First?")
+	r.endOverlay(t, first, "one")
+	requireBlocked(t, terminal, "", "")
+}
+
+// interactive-mode-extension-dialogs.test.ts "clears overlay blocked status when the extension UI is reset" and interactive-mode-status.test.ts
+// "resetExtensionUI removes every extension overlay but keeps pi's own overlays" (#11816, #11853).
+func TestResetRemovesEveryExtensionOverlayButKeepsPisOwn(t *testing.T) {
+	r := newCustomRig(t)
+	terminal := recordProgramStatus(r.m, "")
+	internal := &customProbe{label: "INTERNAL"}
+	r.m.tuiInst.ShowOverlay(internal, tui.OverlaySpec{}.Options())
+	lower := r.startOverlay(t, "LOWER", nil)
+	hidden := r.startOverlay(t, "HIDDEN", &extension.CustomBlocked{Kind: tui.ProgramStatusKindQuestion, Message: "Question?"})
+	hidden.handle.SetHidden(true)
+	upper := r.startOverlay(t, "UPPER", nil)
+	requireBlocked(t, terminal, tui.ProgramStatusKindQuestion, "Question?")
+
+	r.m.removeExtensionOverlays()
+
+	if len(r.m.extensionOverlays) != 0 {
+		t.Fatalf("%d extension overlays are left open", len(r.m.extensionOverlays))
+	}
+	requireBlocked(t, terminal, "", "")
+	if got := r.m.tuiInst.ActiveOverlay(); got != tui.Component(internal) {
+		t.Fatalf("active overlay = %v, want pi's own overlay", got)
+	}
+	for _, call := range []*customOverlayCall{lower, hidden, upper} {
+		if got := call.component.disposed.Load(); got != 1 {
+			t.Fatalf("%s disposed %d times, want once", call.component.label, got)
+		}
+	}
+	// The calls stay pending, as for inline dialogs; a late done resolves them without hiding or disposing again.
+	for _, call := range []*customOverlayCall{lower, hidden, upper} {
+		r.endOverlay(t, call, "late")
+		if got := call.component.disposed.Load(); got != 1 {
+			t.Fatalf("%s disposed %d times after done, want once", call.component.label, got)
+		}
+	}
+	if got := r.m.tuiInst.ActiveOverlay(); got != tui.Component(internal) {
+		t.Fatalf("active overlay = %v, want pi's own overlay", got)
 	}
 }

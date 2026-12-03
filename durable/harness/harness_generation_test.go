@@ -84,9 +84,9 @@ type livePublications struct {
 func observeLive(t *testing.T, harness Harness) *livePublications {
 	t.Helper()
 	collected := &livePublications{}
-	harness.SubscribeCommits(func(_ context.Context, publication durable.CommitPublication) {
-		for _, change := range documentChanges(publication) {
-			if change.Record.Kind != "pi.live" || change.Value == nil {
+	followCommits(harness, func(_ context.Context, publication session.ObservedCommit) {
+		for _, change := range documentValues(publication.Changes) {
+			if change.Record.Kind != "pi.live" {
 				continue
 			}
 			value, err := durable.FromJsonValue[LiveState](change.Value)
@@ -216,6 +216,8 @@ func TestGeneration(t *testing.T) {
 		// upstream: packages/durable/test/harness-generation.test.ts:119
 		setup := chatSetup(t, ai.FauxConfig{TokensPerSecond: 200, TokenSize: &ai.FauxTokenSize{Min: new(1), Max: new(1)}})
 		setup.Faux.SetResponses([]ai.FauxResponseStep{fauxAnswer(strings.Repeat("w", 200))})
+		// Store deferred partials well within the stream, so some reach Storage before the answer.
+		setup.SetSettings(func(settings *HarnessSettings) { settings.Progress = &ProgressPolicyPatch{PersistWithinMs: new(100.0)} })
 		store := newControlledStorage()
 		harness, root := openChat(t, store, setup)
 		rootId := root.Id()
@@ -253,7 +255,8 @@ func TestGeneration(t *testing.T) {
 		expectEqualJSON(t, must(harness.WaitForTask(testContext, taskId)).State.Outcome, `{"status":"aborted"}`)
 		// The earlier settlement stays; the run's own settlement leaves it unchanged.
 		expectSettled(t, must(submission.Status(testContext)), durable.SubmissionUnanswered, "withdrawn")
-		expectEqualJSON(t, live(t, harness, root), `{}`)
+		// A run ends without an answer even when its inputs were settled already.
+		expectEqualJSON(t, live(t, harness, root), jsonText(t, map[string]any{"runFailure": map[string]any{"taskId": taskId, "inputs": []durable.SubmissionId{submission.Id()}, "reason": "aborted", "first": arFirstUser(t, root)}}))
 		closeHarness(t, harness)
 	})
 
@@ -275,8 +278,10 @@ func TestGeneration(t *testing.T) {
 		}
 		expectKinds(t, allEntries(t, root), "pi.user")
 		expectEqualJSON(t, conversationTasks(t, harness, root)[0].State, `{"status":"terminal","outcome":{"status":"failed","error":{"message":"Model faux/missing is not available","detail":{"reason":"no_model"}}}}`)
-		expectEqualJSON(t, live(t, harness, root), `{}`)
-		expectEqualJSON(t, live(t, harness, plain), `{}`)
+		expectEqualJSON(t, live(t, harness, root), jsonText(t, map[string]any{"runFailure": map[string]any{
+			"taskId": conversationTasks(t, harness, root)[0].Id, "inputs": []durable.SubmissionId{unknown.Id}, "reason": "no_model", "detail": "Model faux/missing is not available", "first": arFirstUser(t, root),
+		}}))
+		expectMatch(t, live(t, harness, plain), `{"runFailure":{"reason":"no_model","detail":"No model is configured"}}`)
 		closeHarness(t, harness)
 	})
 
@@ -416,6 +421,41 @@ func TestGeneration(t *testing.T) {
 		closeHarness(t, harness)
 	})
 
+	t.Run("records the requested thinking level on answers, streamed and polled", func(t *testing.T) {
+		// upstream: packages/durable/test/harness-generation.test.ts:388
+		pollAfter := int64(1)
+		setup := chatSetup(t, ai.FauxConfig{Deferred: &ai.FauxDeferredConfig{PendingFetches: 1, PollAfterMS: &pollAfter}})
+		setup.Faux.SetResponses([]ai.FauxResponseStep{fauxAnswer("streamed"), fauxAnswer("polled")})
+		harness, root := openChat(t, storage.NewMemoryStorage(), setup)
+		harness.Resume()
+		answer := func(content string) ai.AssistantMessage {
+			settled := must(submitInput(t, root, content).Wait(testContext))
+			if settled.Status != durable.SubmissionDone || settled.Type != durable.SubmissionTypeInput {
+				t.Fatalf("Unexpected %s", settled.Status)
+			}
+			entry := commitValue(t, root, func(tx durable.Tx) (*durable.TypedEntry[durable.Never], error) {
+				return durable.TxEntry(tx, durable.AssistantEntry, *settled.Answer)
+			})
+			return entry.Model[0].(ai.AssistantMessage)
+		}
+		if err := root.Configure(testContext, AgentChange{ThinkingLevel: SetTo(ai.ModelThinkingLevel("high"))}); err != nil {
+			t.Fatal(err)
+		}
+		if got := answer("one").ThinkingLevel; got != "high" {
+			t.Fatalf("streamed answer thinkingLevel = %q, want high", got)
+		}
+		setup.SetSettings(func(settings *HarnessSettings) {
+			settings.Stream = &durable.ConversationStreamOptions{Deferred: &ai.DeferredOption{Enabled: true}}
+		})
+		if got := answer("two").ThinkingLevel; got != "high" {
+			t.Fatalf("polled answer thinkingLevel = %q, want high", got)
+		}
+		if fetches := setup.Faux.(interface{ DeferredFetchCount() int }).DeferredFetchCount(); fetches != 2 {
+			t.Fatalf("deferred fetches = %d, want 2", fetches)
+		}
+		closeHarness(t, harness)
+	})
+
 	t.Run("converts the committed partial when aborted during streaming", func(t *testing.T) {
 		// upstream: packages/durable/test/harness-generation.test.ts:291
 		setup := chatSetup(t, ai.FauxConfig{TokensPerSecond: 20, TokenSize: &ai.FauxTokenSize{Min: new(1), Max: new(1)}})
@@ -446,7 +486,7 @@ func TestGeneration(t *testing.T) {
 		if got, _ := textOf(converted); !strings.HasPrefix(got, partial) {
 			t.Fatalf("converted %q does not start with the partial %q", got, partial)
 		}
-		expectEqualJSON(t, live(t, harness, root), `{}`)
+		expectEqualJSON(t, live(t, harness, root), jsonText(t, map[string]any{"runFailure": map[string]any{"taskId": taskId, "inputs": []durable.SubmissionId{submission.Id()}, "reason": "aborted", "first": arFirstUser(t, root)}}))
 		expectEqualJSON(t, must(harness.WaitForTask(testContext, taskId)).State.Outcome, `{"status":"aborted"}`)
 		closeHarness(t, harness)
 	})
@@ -472,7 +512,7 @@ func TestGeneration(t *testing.T) {
 		if cancelled := setup.Faux.(interface{ CancelledDeferred() []ai.DeferredHandle }).CancelledDeferred(); len(cancelled) != 1 {
 			t.Fatalf("cancelled deferred = %v, want one", cancelled)
 		}
-		expectEqualJSON(t, live(t, harness, root), `{}`)
+		expectEqualJSON(t, live(t, harness, root), jsonText(t, map[string]any{"runFailure": map[string]any{"taskId": taskId, "inputs": []durable.SubmissionId{submission.Id()}, "reason": "aborted", "first": arFirstUser(t, root)}}))
 		closeHarness(t, harness)
 	})
 
@@ -502,7 +542,7 @@ func TestGeneration(t *testing.T) {
 		if !slices.ContainsFunc(setup.Reports.all(), func(err error) bool { return err.Error() == "cancel failed" }) {
 			t.Fatalf("reports = %v, want cancel failed", setup.Reports.all())
 		}
-		expectEqualJSON(t, live(t, harness, root), `{}`)
+		expectEqualJSON(t, live(t, harness, root), jsonText(t, map[string]any{"runFailure": map[string]any{"taskId": taskId, "inputs": []durable.SubmissionId{submission.Id()}, "reason": "aborted", "first": arFirstUser(t, root)}}))
 		closeHarness(t, harness)
 	})
 
@@ -521,7 +561,10 @@ func TestGeneration(t *testing.T) {
 		}
 		setup.Faux.SetResponses([]ai.FauxResponseStep{record("a"), record("b")})
 		setup.SetSettings(func(settings *HarnessSettings) {
-			settings.Stream = &durable.ConversationStreamOptions{TimeoutMs: new(1234), Headers: map[string]string{"x-test": "1"}}
+			settings.Stream = &durable.ConversationStreamOptions{
+				TimeoutMs: new(1234), Headers: map[string]string{"x-test": "1"}, WebsocketConnectTimeoutMs: new(5678),
+				ThinkingBudgets: ai.NewThinkingBudgets(new(128), new(512), new(2048), new(8192)),
+			}
 		})
 		harness, root := openChat(t, storage.NewMemoryStorage(), setup)
 		if err := root.Configure(testContext, AgentChange{ThinkingLevel: SetTo(ai.ModelThinkingLevel("high"))}); err != nil {
@@ -547,6 +590,12 @@ func TestGeneration(t *testing.T) {
 		if first.Signal == nil {
 			t.Fatal("first options carry no signal")
 		}
+		if first.WebSocketConnectTimeoutMs == nil || *first.WebSocketConnectTimeoutMs != 5678 {
+			t.Fatalf("first websocketConnectTimeoutMs = %v, want 5678", first.WebSocketConnectTimeoutMs)
+		}
+		if b := first.ThinkingBudgets; b == nil || b.Minimal != 128 || b.Low != 512 || b.Medium != 2048 || b.High != 8192 {
+			t.Fatalf("first thinkingBudgets = %+v, want 128/512/2048/8192", b)
+		}
 		if second.Thinking != "" {
 			t.Fatalf("second reasoning = %q, want undefined", second.Thinking)
 		}
@@ -555,6 +604,9 @@ func TestGeneration(t *testing.T) {
 		}
 		if second.Headers != nil {
 			t.Fatalf("second headers = %v, want undefined", second.Headers)
+		}
+		if second.WebSocketConnectTimeoutMs != nil || second.ThinkingBudgets != nil {
+			t.Fatalf("second websocketConnectTimeoutMs = %v, thinkingBudgets = %+v, want undefined", second.WebSocketConnectTimeoutMs, second.ThinkingBudgets)
 		}
 		closeHarness(t, harness)
 	})
@@ -721,7 +773,7 @@ func TestGeneration(t *testing.T) {
 			Stream:        durable.ConversationStreamOptions{},
 			Retry:         durable.ConversationRetryPolicy{Enabled: true, MaxRetries: 3, BaseDelayMs: 2000, MaxAgentDelayMs: &maxAgentDelayMs},
 			Compaction:    durable.CompactionPolicy{Enabled: true, ReserveTokens: 16384, KeepRecentTokens: 20000, BackgroundTokens: 32768},
-			Progress:      durable.ProgressPolicy{PartialIntervalMs: 100, OutputIntervalMs: 100},
+			Progress:      durable.ProgressPolicy{PartialIntervalMs: 100, OutputIntervalMs: 100, PersistWithinMs: 1000},
 			ToolExecution: durable.ToolExecutionParallel,
 			SteeringMode:  durable.QueueOneAtATime,
 			FollowUpMode:  durable.QueueOneAtATime,
@@ -753,8 +805,18 @@ func TestGeneration(t *testing.T) {
 			t.Fatalf("compaction = %+v", resolved.Compaction)
 		}
 		progress := ResolveSettings(&HarnessSettings{Progress: &ProgressPolicyPatch{OutputIntervalMs: new(500.0)}}).Progress
-		if progress != (durable.ProgressPolicy{PartialIntervalMs: 100, OutputIntervalMs: 500}) {
+		if progress != (durable.ProgressPolicy{PartialIntervalMs: 100, OutputIntervalMs: 500, PersistWithinMs: 1000}) {
 			t.Fatalf("progress = %+v", progress)
+		}
+		// harness-generation.test.ts:530: not a number of milliseconds, 0 or more: the default.
+		if got := ResolveSettings(&HarnessSettings{Progress: &ProgressPolicyPatch{PersistWithinMs: new(-1.0)}}).Progress.PersistWithinMs; got != 1000 {
+			t.Fatalf("persistWithinMs -1 resolved to %v, want 1000", got)
+		}
+		if got := ResolveSettings(&HarnessSettings{Progress: &ProgressPolicyPatch{PersistWithinMs: new(math.NaN())}}).Progress.PersistWithinMs; got != 1000 {
+			t.Fatalf("persistWithinMs NaN resolved to %v, want 1000", got)
+		}
+		if got := ResolveSettings(&HarnessSettings{Progress: &ProgressPolicyPatch{PersistWithinMs: new(0.0)}}).Progress.PersistWithinMs; got != 0 {
+			t.Fatalf("persistWithinMs 0 resolved to %v, want 0", got)
 		}
 	})
 
@@ -797,8 +859,8 @@ func TestGeneration(t *testing.T) {
 			Kind string `json:"kind"`
 		}
 		agentDoc := durable.DefineDoc(durable.DocDefinition[agentState]{
-			CommonDocDefinition: durable.CommonDocDefinition[agentState]{Kind: "test.agent", Version: 1, Initial: func() agentState { return agentState{Cwd: "/", Kind: "main"} }, CheckpointWhen: func(agentState, []durable.Op, durable.CheckpointInfo) bool { return false }},
-			DocumentSemantics:   durable.DocumentSemantics{Scope: durable.ScopeConversation, History: durable.HistoryLatest, Fork: durable.ForkCurrent},
+			Kind: "test.agent", Version: 1, Initial: func() agentState { return agentState{Cwd: "/", Kind: "main"} }, CheckpointWhen: func(agentState, []durable.Op, durable.CheckpointInfo) bool { return false },
+			Scope: durable.ScopeConversation, History: durable.HistoryLatest, Fork: durable.ForkCurrent,
 		})
 		read := func(ctx context.Context, input durable.PromptInput) (*agentState, error) {
 			return durable.Snapshot(ctx, input.Read, agentDoc, input.ConversationId)
@@ -899,9 +961,10 @@ func TestGeneration(t *testing.T) {
 		withProvider(setup, func(provider *ai.ModelsProvider) {
 			provider.StreamSimple = func(context.Context, *ai.Model, ai.TranscriptContext, ai.StreamOptions) (*ai.AssistantMessageEventStream, error) {
 				// The final message is not strict JSON, so the classification commit fails and the scheduler faults the
-				// task. A Go message cannot hold a function, so a non-finite number stands for upstream's function.
+				// task. Upstream's final message carries a function member (`invalid: () => {}`); a Go message holds one
+				// in a diagnostic's Details, the only free-form member.
 				final := fauxMessage("final", ai.StopReasonStop)
-				final.Usage.Cost.Total = math.NaN()
+				final.Diagnostics = []ai.AssistantMessageDiagnostic{{Type: "probe", Details: map[string]any{"invalid": func() {}}}}
 				return streamOf(fauxMessage("partial", ai.StopReasonPending), 300*time.Millisecond, final), nil
 			}
 		})
@@ -911,8 +974,8 @@ func TestGeneration(t *testing.T) {
 		submission := submitInput(t, root, "hi")
 		settled := must(submission.Wait(testContext))
 		expectSettled(t, settled, durable.SubmissionUnanswered, "faulted")
-		if detail, _ := settled.Detail.(string); !strings.Contains(detail, "is not strict JSON") {
-			t.Fatalf("detail = %v, want the strict JSON failure", settled.Detail)
+		if detail, _ := settled.Detail.(string); !strings.Contains(detail, "non-JSON function") {
+			t.Fatalf("detail = %v, want the non-JSON function failure", settled.Detail)
 		}
 		if !values.some(func(value LiveState) bool {
 			if value.Generation == nil {
@@ -932,7 +995,17 @@ func TestGeneration(t *testing.T) {
 		if got, _ := textOf(converted); got != "partial" {
 			t.Fatalf("converted text = %q, want partial", got)
 		}
-		expectEqualJSON(t, live(t, harness, root), `{}`)
+		failure := live(t, harness, root).RunFailure
+		if failure == nil || failure.Reason != RunFaulted || !slices.Equal(failure.Inputs, []durable.SubmissionId{submission.Id()}) || failure.Detail == nil || !strings.Contains(*failure.Detail, "non-JSON function") || failure.First == nil {
+			t.Fatalf("runFailure = %+v, want faulted with the non-JSON function failure", failure)
+		}
+		// Pi's toEqual: the live document holds the runFailure and nothing else, with a task ID.
+		if failure.TaskId == 0 {
+			t.Fatal("runFailure has no task ID")
+		}
+		onlyFailure := *live(t, harness, root)
+		onlyFailure.RunFailure = nil
+		expectEqualJSON(t, onlyFailure, `{}`)
 		state := conversationTasks(t, harness, root)[0].State
 		if state.Status != durable.TaskTerminal || state.Outcome.Status != durable.OutcomeFaulted {
 			t.Fatalf("state = %s", jsonText(t, state))
@@ -947,7 +1020,7 @@ func TestGeneration(t *testing.T) {
 		rootId := root.Id()
 		// A run whose task was stored by a newer generation definition this process cannot run.
 		newer := *GenerationTask.Definition
-		newer.Version = 2
+		newer.Version = GenerationTask.Definition.Version + 1
 		newerTask := durable.DefineTask(newer)
 		type created struct {
 			taskId       durable.TaskId
@@ -983,7 +1056,7 @@ func TestGeneration(t *testing.T) {
 		}
 		expectEqualJSON(t, must(harness.WaitForTask(testContext, ids.taskId)).State.Outcome, `{"status":"orphaned","reason":"task_too_old"}`)
 		expectSettled(t, must(must(harness.Submission(testContext, ids.submissionId)).Status(testContext)), durable.SubmissionUnanswered, "task_too_old")
-		expectEqualJSON(t, live(t, harness, root), `{}`)
+		expectEqualJSON(t, live(t, harness, root), jsonText(t, map[string]any{"runFailure": map[string]any{"taskId": ids.taskId, "inputs": []durable.SubmissionId{ids.submissionId}, "reason": "orphaned", "detail": "task_too_old"}}))
 		closeHarness(t, harness)
 	})
 

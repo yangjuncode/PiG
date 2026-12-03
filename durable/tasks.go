@@ -77,6 +77,16 @@ func CreateTask[I, S, R, H any](tx Tx, task Task[I, S, R, H], input I, options T
 	return tx.CreateTaskErased(task.Erased(), encoded, options)
 }
 
+// ToolCreateTask is ToolExecutionApi.createTask (harness/types.ts:289): it creates the typed task in one commit in the calling
+// conversation through CreateTaskErased, which a Go interface method uses because a method cannot take type parameters.
+func ToolCreateTask[I, S, R, H any](ctx context.Context, api ToolExecutionApi, task Task[I, S, R, H], input I, options ToolTaskOptions) (TaskId, error) {
+	encoded, err := ToJsonValue(input)
+	if err != nil {
+		return 0, err
+	}
+	return api.CreateTaskErased(ctx, task.Erased(), encoded, options)
+}
+
 func eraseTaskDefinition[I, S, R, H any](definition *TaskDefinition[I, S, R, H]) *AnyTaskDefinition {
 	erased := &AnyTaskDefinition{
 		Name:    definition.Name,
@@ -143,7 +153,7 @@ type typedTaskRuntime[I, S, R, H any] struct {
 	ErasedTaskRuntime
 }
 
-func (runtime typedTaskRuntime[I, S, R, H]) Commit(ctx context.Context, change func(tx Tx, current RunningTask[I, S, R]) (*NextTaskState[S, R], error)) error {
+func (runtime typedTaskRuntime[I, S, R, H]) Commit(ctx context.Context, change func(tx Tx, current RunningTask[I, S, R]) (*NextTaskState[S, R], error), options ...CommitOptions) error {
 	return runtime.ErasedTaskRuntime.Commit(ctx, func(tx Tx, current ErasedRunningTask) (*NextTaskState[JsonValue, JsonValue], error) {
 		typed, err := DecodeTaskRecord[I, S, R](current)
 		if err != nil {
@@ -158,7 +168,7 @@ func (runtime typedTaskRuntime[I, S, R, H]) Commit(ctx context.Context, change f
 			return nil, err
 		}
 		return &erased, nil
-	})
+	}, options...)
 }
 
 func (runtime typedTaskRuntime[I, S, R, H]) SleepUntil(ctx context.Context, until float64, checkpoint S) error {

@@ -1,5 +1,7 @@
 package ai
 
+// pi: packages/ai/src/providers/anthropic.ts
+
 // Ports .upstream/current/packages/ai/test/anthropic-auth-token.test.ts and
 // anthropic-tool-name-normalization.test.ts as serialized-request tests. The
 // upstream tool-name suite runs against the live API; here a local server
@@ -151,6 +153,24 @@ func systemTexts(body map[string]any) []string {
 	return texts
 }
 
+// anthropic-auth-token.test.ts "Anthropic auth token env": the provider's API-key resolver reads
+// ANTHROPIC_AUTH_TOKEN as a bearer Authorization header and keeps ANTHROPIC_OAUTH_TOKEN as OAuth-shaped API auth.
+func TestAnthropicAuthTokenEnvResolution(t *testing.T) {
+	t.Run("resolves ANTHROPIC_AUTH_TOKEN as a bearer Authorization header", func(t *testing.T) {
+		result := resolveAnthropicWithEnv(t, map[string]string{"ANTHROPIC_AUTH_TOKEN": "auth-token", "ANTHROPIC_OAUTH_TOKEN": "oauth-token", "ANTHROPIC_API_KEY": "api-key"})
+		if result == nil || result.Source != AnthropicAuthTokenEnv || result.Auth.APIKey != "" || len(result.Env) != 0 ||
+			len(result.Auth.Headers) != 1 || result.Auth.Headers["Authorization"] == nil || *result.Auth.Headers["Authorization"] != "Bearer auth-token" {
+			t.Fatalf("result = %+v", result)
+		}
+	})
+	t.Run("preserves ANTHROPIC_OAUTH_TOKEN as OAuth-shaped API auth", func(t *testing.T) {
+		result := resolveAnthropicWithEnv(t, map[string]string{"ANTHROPIC_OAUTH_TOKEN": "oauth-token", "ANTHROPIC_API_KEY": "api-key"})
+		if result == nil || result.Source != AnthropicOAuthTokenEnv || result.Auth.APIKey != "oauth-token" || len(result.Auth.Headers) != 0 || len(result.Env) != 0 {
+			t.Fatalf("result = %+v", result)
+		}
+	})
+}
+
 // TestAnthropicRequestAuthShapes serializes one request per auth source and
 // checks the auth headers, Claude Code identity headers, betas, system blocks,
 // and tool names upstream createClient and buildParams produce.
@@ -178,7 +198,7 @@ func TestAnthropicRequestAuthShapes(t *testing.T) {
 		{
 			name:          "oauth token",
 			cfg:           AnthropicConfig{APIKey: "sk-ant-oat01-test"},
-			authorization: "Bearer sk-ant-oat01-test", userAgent: "claude-cli/2.1.280", xApp: "cli", beta: oauthBetas,
+			authorization: "Bearer sk-ant-oat01-test", userAgent: "claude-cli/2.1.322", xApp: "cli", beta: oauthBetas,
 			system: []string{claudeCodeSystemPrompt, "System prompt."}, tools: []string{"Read", "TodoWrite"},
 		},
 		{
@@ -186,7 +206,7 @@ func TestAnthropicRequestAuthShapes(t *testing.T) {
 			name:          "oauth token wins over ANTHROPIC_AUTH_TOKEN once resolved as the key",
 			cfg:           AnthropicConfig{APIKey: "sk-ant-oat-test"},
 			env:           map[string]string{"ANTHROPIC_AUTH_TOKEN": "auth-token"},
-			authorization: "Bearer sk-ant-oat-test", userAgent: "claude-cli/2.1.280", xApp: "cli", beta: oauthBetas,
+			authorization: "Bearer sk-ant-oat-test", userAgent: "claude-cli/2.1.322", xApp: "cli", beta: oauthBetas,
 			system: []string{claudeCodeSystemPrompt, "System prompt."}, tools: []string{"Read", "TodoWrite"},
 		},
 		{
@@ -442,7 +462,7 @@ func TestAnthropicOnPayloadReplacesBetas(t *testing.T) {
 // TestAnthropicClientUserAgent covers createClient's header merge: an API-key
 // request seeds User-Agent from the client identity (D65) below the model and
 // request headers, and an OAuth request sends the Claude Code identity
-// (claude-cli/2.1.280, Q3) instead of the client identity. The identity's
+// (claude-cli/2.1.322, Q3) instead of the client identity. The identity's
 // user-agent key is the lowest source, so a configured header of any case
 // replaces it, as under Pi 1.3.0 adc5fa9f.
 func TestAnthropicClientUserAgent(t *testing.T) {
@@ -453,7 +473,7 @@ func TestAnthropicClientUserAgent(t *testing.T) {
 		want    string
 	}{
 		{name: "api key defaults to the identity User-Agent", apiKey: "kimi-key", want: FormatUserAgent(nil)},
-		{name: "oauth identity defaults to the Claude Code identity", apiKey: "sk-ant-oat-test", want: "claude-cli/2.1.280"},
+		{name: "oauth identity defaults to the Claude Code identity", apiKey: "sk-ant-oat-test", want: "claude-cli/2.1.322"},
 		// anthropic-auth-token.test.ts: lets explicit headers override the default Anthropic Messages User-Agent.
 		{name: "api key keeps a request User-Agent", apiKey: "kimi-key", headers: ProviderHeaders{"User-Agent": new("custom-client")}, want: "custom-client"},
 		{name: "an exact-case User-Agent replaces the oauth identity", apiKey: "sk-ant-oat-test", headers: ProviderHeaders{"User-Agent": new("custom-client")}, want: "custom-client"},

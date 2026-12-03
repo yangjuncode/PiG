@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"fmt"
 	"math"
 	"slices"
@@ -16,6 +17,7 @@ import (
 	chordctx "github.com/MichaelKinsy/PiG/chord/context"
 	"github.com/MichaelKinsy/PiG/chord/delta"
 	"github.com/MichaelKinsy/PiG/durable"
+	"github.com/MichaelKinsy/PiG/internal/jsonopts"
 	"github.com/MichaelKinsy/PiG/internal/jsstring"
 )
 
@@ -144,6 +146,9 @@ func init() {
 }
 
 func compactionSelectHandler(ctx context.Context, task compactionTask, runtime compactionRuntime) error {
+	if CutOffTooOften(task.Restarts, runtime) {
+		return failCompactionCutOff(ctx, runtime, task)
+	}
 	conversationId := runtime.ConversationId()
 	agent, err := runtime.Agent(ctx)
 	if err != nil {
@@ -158,7 +163,7 @@ func compactionSelectHandler(ctx context.Context, task compactionTask, runtime c
 	if ref == nil || model == nil {
 		return failCompactionNoModel(ctx, runtime, ref)
 	}
-	policy := settings.Compaction.PolicyFor(*ref)
+	policy := settings.Compaction.PolicyFor(*ref, agent.Compaction)
 	view, err := runtime.Context(ctx, conversationId, nil)
 	if err != nil {
 		return err
@@ -189,11 +194,11 @@ func compactionSelectHandler(ctx context.Context, task compactionTask, runtime c
 	}); err != nil {
 		return err
 	}
-	if decision != nil && decision.Decline {
+	if decision != nil && decision.Kind == CompactionDecline {
 		return completeCompaction(ctx, runtime)
 	}
-	if decision != nil && decision.Summary != nil {
-		return placeHookSummary(ctx, runtime, firstKept, *decision.Summary)
+	if decision != nil && decision.Kind == CompactionSummary {
+		return placeHookSummary(ctx, runtime, firstKept, decision.Summary)
 	}
 	maxTokens := math.Floor(0.8 * float64(policy.ReserveTokens))
 	if model.Capabilities.MaxOutputTokens > 0 {
@@ -220,6 +225,9 @@ func compactionSelectHandler(ctx context.Context, task compactionTask, runtime c
 }
 
 func compactionSummarizeHandler(ctx context.Context, task compactionTask, runtime compactionRuntime) error {
+	if CutOffTooOften(task.Restarts, runtime) {
+		return failCompactionCutOff(ctx, runtime, task)
+	}
 	request := *task.State.Checkpoint.SummaryRequest
 	ref := request.Model
 	model := runtime.Models().GetModel(ref.Provider, ref.ModelId)
@@ -299,6 +307,9 @@ func compactionSummarizeHandler(ctx context.Context, task compactionTask, runtim
 
 func compactionRetryHandler(ctx context.Context, task compactionTask, runtime compactionRuntime) error {
 	checkpoint := *task.State.Checkpoint
+	if CutOffTooOften(task.Restarts, runtime) {
+		return failCompactionCutOff(ctx, runtime, task)
+	}
 	// After the backoff's sleep; a run before Until (an early wake, or a record of an earlier version) sleeps again.
 	if *checkpoint.Until > runtime.Now() {
 		return runtime.SleepUntil(ctx, *checkpoint.Until, checkpoint)
@@ -338,7 +349,7 @@ func CreateCompaction(tx durable.Tx, conversationId durable.ConversationId, inpu
 	if err != nil {
 		return 0, err
 	}
-	status := CompactionStatus{TaskId: taskId, Reason: input.Reason, Blocking: owner != nil, Attempt: 1}
+	status := CompactionStatus{TaskId: taskId, Trigger: input.Reason, Blocking: owner != nil, Attempt: 1}
 	return taskId, AddCompactionStatus(live, status)
 }
 
@@ -610,21 +621,22 @@ func callArguments(call ai.ToolCall) string {
 	if err != nil {
 		return ""
 	}
-	decoder := json.NewDecoder(bytes.NewReader(encoded))
-	if token, err := decoder.Token(); err != nil || token != json.Delim('{') {
+	decoder := jsontext.NewDecoder(bytes.NewReader(encoded), jsonopts.Parse)
+	if token, err := decoder.ReadToken(); err != nil || token.Kind() != '{' {
 		return ""
 	}
 	var pairs []string
-	for decoder.More() {
-		key, err := decoder.Token()
+	for decoder.PeekKind() != '}' {
+		keyToken, err := decoder.ReadToken()
 		if err != nil {
 			return strings.Join(pairs, ", ")
 		}
-		var value json.RawMessage
-		if err := decoder.Decode(&value); err != nil {
+		key := keyToken.String() // a Token and the bytes ReadValue returns are void after the next call on the decoder
+		value, err := decoder.ReadValue()
+		if err != nil {
 			return strings.Join(pairs, ", ")
 		}
-		pairs = append(pairs, fmt.Sprint(key)+"="+jsStringEscapes(value))
+		pairs = append(pairs, key+"="+jsStringEscapes(value))
 	}
 	return strings.Join(pairs, ", ")
 }
@@ -739,6 +751,22 @@ func completeCompaction(ctx context.Context, runtime compactionRuntime) error {
 			return nil, err
 		}
 		return completedState[CompactionCheckpoint, CompactionResult](CompactionResult{}), nil
+	})
+}
+
+// failCompactionCutOff fails a compaction cut off settings.restartLimit times in a row (spec section 5.4) instead of
+// running it again.
+func failCompactionCutOff(ctx context.Context, runtime compactionRuntime, task compactionTask) error {
+	message := fmt.Sprintf("Compaction was interrupted %s", CutOffCount(task.Restarts))
+	return runtime.Commit(ctx, func(tx durable.Tx, _ compactionTask) (*compactionNext, error) {
+		live, err := docDraft(tx, LiveDoc, runtime.ConversationId())
+		if err != nil {
+			return nil, err
+		}
+		if err := FailCompactionStatus(live, runtime.TaskId(), message); err != nil {
+			return nil, err
+		}
+		return failedState[CompactionCheckpoint, CompactionResult](message, durable.ReasonRestartLimit), nil
 	})
 }
 

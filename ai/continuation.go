@@ -10,7 +10,6 @@ package ai
 
 import (
 	"context"
-	"iter"
 	"slices"
 	"sync"
 
@@ -433,10 +432,10 @@ func (executor *continuationExecutor) run(body func(*continuationTurn)) {
 // run runs body as a coroutine turn and returns when it has returned, or at once when the turn was abandoned before it ran. Any serving goroutine resumes the body at its grants; the calling goroutine serves the executor meanwhile and runs the body's detached segments. A panic in body is rethrown here.
 func (turn *continuationTurn) run(body func(*continuationTurn)) {
 	executor := turn.executor
-	// iter.Pull 把 body 变成协程：body 跑在 pull 的 goroutine 上，
+	// pull 把 body 变成协程：body 跑在 pull 的 goroutine 上，
 	// yield 交出 turnStep（suspend/detach）给驱动方。panic 通过
 	// panicked 字段带回调用方 goroutine 重抛——保持错误的调用点。
-	next, stop := iter.Pull(func(yield func(turnStep) bool) {
+	next, stop := pull(func(yield func(turnStep) bool) {
 		turn.yield = yield
 		stackprime.Prime()
 		defer func() {

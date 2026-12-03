@@ -1,11 +1,11 @@
-import { appendFileSync, readFile as readFileCallback } from "node:fs";
+import { appendFileSync, existsSync, readFile as readFileCallback } from "node:fs";
 import { readFile } from "node:fs/promises";
 
 // Records every lifecycle event the extension receives. echo_bridge reports a
-// tool update and stays in flight until its run is aborted. session_shutdown
+// tool update and stays in flight until its run is aborted (RPC_SHUTDOWN_TOOL_DEAF: for ever). session_shutdown
 // reports that it started through a notification. Then RPC_SHUTDOWN_BLOCK
 // makes it wait on a promise that never settles, RPC_SHUTDOWN_SLOW makes it wait that many milliseconds, RPC_SHUTDOWN_HOLD also keeps
-// the event loop alive, and RPC_SHUTDOWN_DIALOG makes it wait on a select.
+// the event loop alive, and RPC_SHUTDOWN_DIALOG makes it wait on a select, and RPC_SHUTDOWN_SEND_AFTER makes it send a user message.
 // The ask command waits on a select; the quit command calls ctx.shutdown().
 export default function (pi) {
   if (process.env.RPC_SHUTDOWN_BAD_RESOURCE) {
@@ -42,6 +42,20 @@ export default function (pi) {
       record("settled_wait:done");
     });
   }
+  // RPC_SHUTDOWN_AT_START requests shutdown synchronously from session_start. RPC_SHUTDOWN_IDLE_GATE=path requests it from a timer callback once the file exists, which a test creates after the session answered get_state, so the request comes while the session is idle and input is attached, never during startup. RPC_SHUTDOWN_START_TAIL=ms keeps that session_start handler pending for that long, a startup tail that a slow runner shows on its own.
+  if (process.env.RPC_SHUTDOWN_AT_START) {
+    pi.on("session_start", (_event, ctx) => ctx.shutdown());
+  }
+  if (process.env.RPC_SHUTDOWN_IDLE_GATE) {
+    pi.on("session_start", async (_event, ctx) => {
+      const poll = () => {
+        if (existsSync(process.env.RPC_SHUTDOWN_IDLE_GATE)) ctx.shutdown();
+        else setTimeout(poll, 10);
+      };
+      setTimeout(poll, 10);
+      if (process.env.RPC_SHUTDOWN_START_TAIL) await new Promise((resolve) => setTimeout(resolve, Number(process.env.RPC_SHUTDOWN_START_TAIL)));
+    });
+  }
   if (process.env.RPC_SHUTDOWN_ON_SETTLED) {
     pi.on("agent_settled", (_event, ctx) => ctx.shutdown());
   }
@@ -55,6 +69,10 @@ export default function (pi) {
     // RPC_SHUTDOWN_HOLD_QUIT keeps the event loop alive while a quit shutdown never settles, so the process cannot exit before a command that started earlier answers.
     if (process.env.RPC_SHUTDOWN_HOLD_QUIT && event.reason === "quit") {
       await new Promise(() => { setInterval(() => {}, 60_000); });
+    }
+    // RPC_SHUTDOWN_NOTIFY_AFTER delays the notification, which is the first record the dispose writes to stdout, by that many milliseconds.
+    if (process.env.RPC_SHUTDOWN_NOTIFY_AFTER) {
+      await new Promise(resolve => setTimeout(resolve, Number(process.env.RPC_SHUTDOWN_NOTIFY_AFTER)));
     }
     ctx.ui.notify("session_shutdown started", "info");
     if (process.env.RPC_SHUTDOWN_SLOW) {
@@ -71,6 +89,14 @@ export default function (pi) {
     if (process.env.RPC_SHUTDOWN_DIALOG) {
       record("dialog:" + (await ctx.ui.select("Shutdown dialog", ["keep"])));
     }
+    // RPC_SHUTDOWN_SEND_AFTER starts a run from the handler, as an extension that sends a message while it shuts down does, and waits that many milliseconds for the run to go on.
+    if (process.env.RPC_SHUTDOWN_SEND_AFTER) {
+      record("send");
+      pi.sendUserMessage("sent during shutdown");
+      await new Promise(resolve => setTimeout(resolve, Number(process.env.RPC_SHUTDOWN_SEND_AFTER)));
+    }
+    // RPC_SHUTDOWN_RECORD_DONE reports that the handler ran to its end.
+    if (process.env.RPC_SHUTDOWN_RECORD_DONE) record("session_shutdown:done");
   });
   pi.registerCommand("ask", {
     description: "Wait on a select",
@@ -150,6 +176,24 @@ export default function (pi) {
       ctx.shutdown();
     },
   });
+  // quitslow requests shutdown and keeps running; slow only keeps running.
+  pi.registerCommand("quitslow", {
+    description: "Request shutdown, then wait",
+    handler: async (_args, ctx) => {
+      record("quitslow");
+      ctx.shutdown();
+      await new Promise(resolve => setTimeout(resolve, 100));
+      record("quitslow:done");
+    },
+  });
+  pi.registerCommand("slow", {
+    description: "Wait",
+    handler: async () => {
+      record("slow");
+      await new Promise(resolve => setTimeout(resolve, 100));
+      record("slow:done");
+    },
+  });
   pi.registerTool({
     name: "echo_bridge",
     label: "Blocking tool",
@@ -158,6 +202,8 @@ export default function (pi) {
     async execute(_id, _args, signal, onUpdate) {
       record("tool_running");
       onUpdate?.({ content: [{ type: "text", text: "running" }], details: {} });
+      // RPC_SHUTDOWN_TOOL_DEAF makes the tool ignore its abort signal: it settles nothing and holds no handle, so only a drained event loop ends the process.
+      if (process.env.RPC_SHUTDOWN_TOOL_DEAF) await new Promise(() => {});
       await new Promise((resolve) => {
         if (signal?.aborted) return resolve();
         signal?.addEventListener("abort", () => resolve(), { once: true });

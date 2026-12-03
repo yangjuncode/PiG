@@ -112,7 +112,7 @@ func truncateForSummary(text string, maxChars int) string {
 	if length <= maxChars {
 		return text
 	}
-	return jsstring.Slice(text, 0, maxChars) + "\n\n[... " + itoa(length-maxChars) + " more characters truncated]"
+	return jsstring.SliceHead(text, maxChars) + "\n\n[... " + itoa(length-maxChars) + " more characters truncated]"
 }
 
 // itoa converts a non-negative integer to its decimal string representation

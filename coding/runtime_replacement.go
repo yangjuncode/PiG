@@ -61,15 +61,22 @@ func (instance *runtimeInstance) retireResources(reason string) {
 }
 
 type runtimeReplacement struct {
-	current       atomic.Pointer[runtimeInstance]
-	closed        atomic.Bool
-	quitEmitted   atomic.Bool
-	createRuntime CreateAgentSessionRuntimeFactory
-	rebindSession func(context.Context, *Session) error
+	current     atomic.Pointer[runtimeInstance]
+	closed      atomic.Bool
+	quitEmitted atomic.Bool
+	// quitInvalidated is set once the quit's dispose ran the mode's beforeSessionInvalidate hook, which then does not run again at Close.
+	quitInvalidated atomic.Bool
+	createRuntime   CreateAgentSessionRuntimeFactory
+	rebindSession   func(context.Context, *Session) error
 	// reload is the mode's session.reload() for the current Session (agent-session.ts:3575-3625); nil until the mode installs it.
 	reload func(context.Context, *Session) error
 	// drain settles mode-owned work of the outgoing Session after cancellable before hooks approved the replacement and before the Session aborts and shuts down.
 	drain func(context.Context) error
+	// quitSettle is the mode's settle of its active run for the dispose of a quit whose input ended (SetBeforeQuitDispose).
+	quitSettle func()
+	// reportedDiagnosticKeys holds `type\x00message` of every diagnostic TakeUnreportedDiagnostics returned so far (agent-session-runtime.ts reportedDiagnosticKeys). It belongs to the Runtime, not to one construction, so a replacement's diagnostic that an earlier construction reported is not reported again.
+	reportedMu             sync.Mutex
+	reportedDiagnosticKeys map[string]struct{}
 }
 
 // NewAgentSessionRuntime is upstream's `new AgentSessionRuntime(session, services, createRuntime, diagnostics, modelFallbackMessage)` (agent-session-runtime.ts:81-93):
@@ -189,7 +196,20 @@ func (rt *Runtime) EmitQuitShutdown() {
 		return
 	}
 	if session := rt.Session(); session != nil {
+		// dispose awaits the interrupted run's settlement before session_shutdown (Pi main 7a53c310a, #9126).
+		//portlint:allow ctxbackground Pi's dispose awaits session.abort() with no signal and no timeout (agent-session-runtime.ts dispose); the mode's quit has no caller context
+		_ = session.Abort(context.Background())
 		session.EmitSessionShutdown("quit")
+	}
+	// Pi's dispose() runs beforeSessionInvalidate right after session_shutdown (agent-session-runtime.ts:415-424), where the mode's quit calls it: the
+	// session title the hook writes comes before the resume hint of a quit and before the terminal restore of a signal's exit.
+	rt.runQuitInvalidate()
+}
+
+// runQuitInvalidate runs the mode's beforeSessionInvalidate hook for the quit, once: at the quit's dispose, or at Close for a mode that emits the event through EmitQuitShutdownContext.
+func (rt *Runtime) runQuitInvalidate() {
+	if hook := rt.beforeSessionInvalidate; hook != nil && rt.replacement.quitInvalidated.CompareAndSwap(false, true) {
+		hook()
 	}
 }
 
@@ -378,7 +398,8 @@ func (rt *Runtime) NewSession(ctx context.Context, options *extension.NewSession
 }
 
 func (rt *Runtime) freshSessionManager(parent string) (*SessionManager, error) {
-	if !rt.Session().inner.IsPersisted() {
+	in := rt.Session().inner.Load()
+	if !in.IsPersisted() {
 		manager, err := NewInMemorySessionManager(rt.CWD())
 		if err == nil && parent != "" {
 			_, err = manager.NewSession(&icodingagent.NewSessionOptions{ParentSession: parent})
@@ -389,7 +410,7 @@ func (rt *Runtime) freshSessionManager(parent string) (*SessionManager, error) {
 	if err != nil {
 		return nil, err
 	}
-	return newSessionManagerForDir(rt.Services(), rt.Session().inner.GetSessionDir()).Create(id, parent)
+	return newSessionManagerForDir(rt.Services(), in.GetSessionDir()).Create(id, parent)
 }
 
 // SwitchSessionOptions is the options object of AgentSessionRuntime.switchSession (agent-session-runtime.ts:196-201).
@@ -513,7 +534,7 @@ func forkSessionOf(ctx context.Context) *Session {
 // position 为 "before" 时还必须是 user 消息——分叉点落在其父条目，
 // 消息文本作为 selectedText 返回。
 func (s *Session) forkTarget(entryID, position string) (leaf, selected *string, err error) {
-	entry, ok := s.inner.GetEntry(entryID)
+	entry, ok := s.inner.Load().GetEntry(entryID)
 	if !ok {
 		return nil, nil, errors.New("Invalid entry ID for forking")
 	}
@@ -542,8 +563,8 @@ func (s *Session) ValidateFork(entryID, position string) error {
 	if _, _, err := s.forkTarget(entryID, position); err != nil {
 		return err
 	}
-	if s.inner.IsPersisted() {
-		if _, err := os.Stat(s.inner.Path()); errors.Is(err, os.ErrNotExist) {
+	if in := s.inner.Load(); in.IsPersisted() {
+		if _, err := os.Stat(in.Path()); errors.Is(err, os.ErrNotExist) {
 			return errors.New("This session has not been saved yet. Send a message before cloning or forking it.")
 		}
 	}
@@ -586,8 +607,9 @@ func (rt *Runtime) Fork(ctx context.Context, entryID string, options *extension.
 	// 分叉执行两路：无持久化会话在原地换底（teardown 后把 inner
 	// 重建成到 leaf 的内存分支，同一 *Session 壳）；有文件则用
 	// Clone 出独立 JSONL 再替换。两条路殊途同归到
-	// createReplacement+finishSessionReplacement。
-	if source := forkFrom.inner; !source.IsPersisted() {
+	// createReplacement+finishSessionReplacement。inner 是 atomic
+	// 指针——读快照用 Load()。
+	if source := forkFrom.inner.Load(); !source.IsPersisted() {
 		outgoing := rt.Session()
 		previous := source.Path()
 		if err := rt.teardownCurrent(ctx, "fork", previous); err != nil {
@@ -611,7 +633,7 @@ func (rt *Runtime) Fork(ctx context.Context, entryID string, options *extension.
 	if leaf == nil {
 		manager, err = rt.freshSessionManager(forkFrom.Path())
 	} else {
-		source := forkFrom.inner
+		source := forkFrom.inner.Load()
 		storage := newSessionManagerForDir(rt.Services(), source.GetSessionDir())
 		if source.IsPersisted() {
 			if _, err := os.Stat(source.Path()); errors.Is(err, os.ErrNotExist) {
@@ -646,7 +668,7 @@ func (rt *Runtime) ImportFromJsonl(ctx context.Context, input string, cwdOverrid
 	if _, err := os.Stat(path); err != nil {
 		return extension.CancelledResult{}, &SessionImportFileNotFoundError{FilePath: path}
 	}
-	dir := rt.Session().inner.GetSessionDir()
+	dir := rt.Session().inner.Load().GetSessionDir()
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return extension.CancelledResult{}, err
 	}
@@ -678,6 +700,10 @@ func (rt *Runtime) ImportFromJsonl(ctx context.Context, input string, cwdOverrid
 		return extension.CancelledResult{}, err
 	}
 	if err := icodingagent.AssertSessionCwdExists(manager, rt.CWD()); err != nil {
+		// The import did not happen; drop the copy so a retry with a cwd override or a fork leaves no stray file (Pi #11060).
+		if !alreadyStored {
+			_ = os.Remove(destination)
+		}
 		return extension.CancelledResult{}, err
 	}
 	if err := rt.replaceRuntime(ctx, manager, "resume", nil); err != nil {

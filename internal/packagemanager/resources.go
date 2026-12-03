@@ -157,6 +157,7 @@ func PackageResourceItemsFromInventory(root string, pkg ConfiguredPackage, resou
 		}
 		// A missing member is no path Pi's filter sees, so a pattern it alone reaches never throws there.
 		enabled, _ := packagecontent.MemberEnabled(root, member.Pattern, filters[member.Kind])
+		// pig divergence (D230): the missing member is listed (Health "missing") so `pig config` can disable it; Pi's config list holds only files that exist.
 		out = append(out, tui.ResourceItem{
 			Path: memberPath, Pattern: member.Pattern, Enabled: enabled,
 			ResourceType: resourceType, Scope: pkg.Scope, Origin: "package",
@@ -171,6 +172,7 @@ func PackageResourceItemsFromInventory(root string, pkg ConfiguredPackage, resou
 }
 
 // packageFilterEnabled is applyPackageFilter's choice among a kind's files: no filter enables every file, an empty one none, and patterns those applyPatterns keeps (package-manager.ts:2280-2306).
+// Ports packages/coding-agent/src/core/package-manager.ts (applyPackageFilter).
 func packageFilterEnabled(files, patterns []string, root string, kind packagecontent.Kind) (map[string]bool, error) {
 	enabled := make(map[string]bool, len(files))
 	if patterns == nil {

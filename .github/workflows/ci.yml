@@ -13,14 +13,36 @@ name: CI
 #   queue  a merge queue is required: a push runs the light subset and CI result
 #          can pass, and the queue's merge_group run is the full verification.
 # automation/ci/ci-tiers.txt assigns every job to a tier and .github/AGENTS.md
-# renders the table. A weekly run keeps main's health and the CI badge current.
+# renders the table. The light run is one runner (Linux). A pull request that changes a path of
+# automation/ci/os-specific-paths.txt runs the full set, as does the ci:full label.
+# Pre-flight first: a pull request's heavy jobs wait for the Pre-flight verdict job, which follows the pre-flight workflow run
+# for the head (.github/workflows/preflight.yml, automation/ci/wait-preflight.py) until that run records the "preflight" commit
+# status (automation/ci/preflight, about two minutes once it has a runner).
+# The full run is also the nightly run on main (the only run that saves caches, with a manual dispatch), a push to a
+# release/** branch, and a dispatch; .github/workflows/nightly-bisect.yml bisects a red nightly.
 on:
   pull_request:
     # labeled starts the run that the ci:full label asks for; ready_for_review starts the one a draft's owner asks for.
     types: [opened, synchronize, reopened, ready_for_review, labeled]
   merge_group:
+  # A long-lived integration branch gets GitHub CI on every push that touches platform-sensitive code; the nightly
+  # integration-ci workflow runs the whole of ci.yml and security.yml on it (it cannot be a schedule here: schedules run on main only).
+  push:
+    branches: ['release/**', 'integration/**', 'fix/follow-pi-next', 'fix/071-next']
+    paths:
+      - 'internal/**/*path*/**'
+      - '**/*path*.go'
+      - '**/*terminal*/**'
+      - '**/*terminal*.go'
+      - '**/*process*/**'
+      - '**/*process*.go'
+      - '**/*fs*/**'
+      - '**/*_windows.go'
+      - '**/*_darwin.go'
+      - '**/*_unix.go'
+      - '.github/workflows/**'
   schedule:
-    - cron: '41 6 * * 1'
+    - cron: '41 6 * * *'
   workflow_dispatch:
 
 permissions:
@@ -34,7 +56,11 @@ concurrency:
 # .upstream/pin (a release tag or a pinned commit). make compliance checks every other copy
 # of these pins.
 env:
-  NPM_VERSION: 12.1.0
+  # The big caches (Go modules and build output, Cargo, npm, the Durable Cloudflare host's TinyGo) are saved only from main (the weekly run and a dispatch there, and cache-warm.yml)
+  # and from a dispatch on a release branch. A pull request restores main's and saves none: its own copies are visible to that pull request alone, a handful of them filled
+  # the repository's cache limit and evicted main's. Every save step tests this.
+  CACHE_SAVE: ${{ (github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')) || (github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/release/')) }}
+  NPM_VERSION: 12.2.1
   RUST_VERSION: 1.97.1
   # Wall-clock and speed-ratio gates only warn on shared runners (internal/testenv.TimingGate); count, size and allocation gates still block. make test-timing runs them blocking on quiet hardware before a release.
   PIG_PERF_TIMING_REPORT_ONLY: '1'
@@ -43,23 +69,49 @@ jobs:
   changes:
     name: Changed paths
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
     outputs:
       product: ${{ steps.classify.outputs.product }}
+      os-specific: ${{ steps.classify.outputs.os-specific }}
+      portmap: ${{ steps.classify.outputs.portmap }}
       full: ${{ steps.plan.outputs.full }}
       full-required: ${{ steps.plan.outputs.full-required }}
       linux: ${{ steps.plan.outputs.linux }}
       windows: ${{ steps.plan.outputs.windows }}
       macos: ${{ steps.plan.outputs.macos }}
       run-node-runtime: ${{ steps.plan.outputs.run-node-runtime }}
+      run-chord: ${{ steps.plan.outputs.run-chord }}
       run-durable-cf-host: ${{ steps.plan.outputs.run-durable-cf-host }}
+      run-durable-contract: ${{ steps.plan.outputs.run-durable-contract }}
       run-android: ${{ steps.plan.outputs.run-android }}
       run-node-loader: ${{ steps.plan.outputs.run-node-loader }}
+      os-parallel: ${{ steps.branch.outputs.os-parallel }}
+      skip-unchanged: ${{ steps.unchanged.outputs.skip-unchanged }}
+      skip-reason: ${{ steps.unchanged.outputs.skip-reason }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
+      # On release/* and the integration branches (automation/ci/integration-branches.txt; the pull request's base, or the pushed or dispatched
+      # ref) the compile gate, the Linux shards, the Node, Durable and Android jobs, and the Windows and macOS shards still wait for Bookkeeping
+      # or the compile gate to finish, but they are not skipped when it fails, so one run shows every failure. main keeps the cheap-first order.
+      # The push filter above lists the same names; TestIntegrationBranchesHaveOneSource keeps them equal.
+      - name: Choose the job order for this branch
+        id: branch
+        env:
+          BRANCH: ${{ github.base_ref || github.ref_name }}
+        shell: bash
+        run: |
+          parallel=false
+          case "$BRANCH" in
+            release/*|integration/*) parallel=true ;;
+            *) grep -vE '^[[:space:]]*(#|$)' automation/ci/integration-branches.txt | grep -qxF -- "$BRANCH" && parallel=true ;;
+          esac
+          echo "os-parallel=$parallel" | tee -a "$GITHUB_OUTPUT"
       - name: Classify the change
         id: classify
         env:
@@ -72,6 +124,23 @@ jobs:
           # prose and repository metadata skips the product suites; the docs job
           # below still checks those files.
           automation/ci/classify-changes.sh "$EVENT" "$BASE_SHA" "$HEAD_SHA" | tee -a "$GITHUB_OUTPUT"
+      # Set up Go and restore the Go module cache when the DAG selector is active (shadow or on) on a pull_request
+      # or merge_group so cidag can load the 3-GOOS go list graph offline without touching proxy.golang.org.
+      # Disabled when PIG_CI_DAG=off or on non-PR/merge_group events so scheduled/main/docs checks pay zero setup cost.
+      - name: Set up Go for CI DAG selector
+        if: ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && steps.classify.outputs.product == 'true' && (vars.PIG_CI_DAG || 'shadow') != 'off' }}
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: .go-version
+          cache: false
+      - name: Restore Go module cache for CI DAG selector
+        if: ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && steps.classify.outputs.product == 'true' && (vars.PIG_CI_DAG || 'shadow') != 'off' }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/go/pkg/mod
+          key: gomod-${{ runner.os }}-${{ hashFiles('**/go.sum') }}
+          restore-keys: |
+            gomod-${{ runner.os }}-
       - name: Plan the jobs this event runs
         id: plan
         env:
@@ -79,13 +148,51 @@ jobs:
           MODE: ${{ vars.PIG_PR_CI_LIGHT }}
           # The label is read from the event's payload, so it is the pull request's labels at the push, label or review
           # event that started this run.
-          FULL_REQUESTED: ${{ contains(github.event.pull_request.labels.*.name, 'ci:full') || github.event.action == 'ready_for_review' }}
+          FULL_REQUESTED: ${{ contains(github.event.pull_request.labels.*.name, 'ci:full') || github.event.action == 'ready_for_review' || steps.classify.outputs.os-specific == 'true' }}
+          PORTMAP_REQUESTED: ${{ steps.classify.outputs.portmap }}
+          # DAG selector defaults to shadow on product pull_request/merge_group runs (override via vars.PIG_CI_DAG: off, shadow, or on).
+          # Shadow mode records the affected-package plan summary and artifact with zero gating changes.
+          PIG_CI_DAG: ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && steps.classify.outputs.product == 'true' && (vars.PIG_CI_DAG || 'shadow') || 'off' }}
+          PIG_CI_DAG_BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          PIG_CI_DAG_HEAD: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
+          PIG_CI_DAG_PLAN_OUT: build/ci-dag-plan.json
         shell: bash
         # Every event but a pull request in a PIG_PR_CI_LIGHT mode runs every
         # job in automation/ci/ci-tiers.txt; the light pull-request run is the
         # table's pr rows, so a queue-only job's check name appears only where
         # it runs.
         run: automation/ci/ci-plan.sh "$EVENT" "$MODE" "$FULL_REQUESTED" | tee -a "$GITHUB_OUTPUT"
+      - name: Upload CI DAG plan artifact
+        if: ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && steps.classify.outputs.product == 'true' && (vars.PIG_CI_DAG || 'shadow') != 'off' && hashFiles('build/ci-dag-plan.json') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ci-dag-plan
+          path: build/ci-dag-plan.json
+          retention-days: 14
+          if-no-files-found: ignore
+      # On a scheduled run ONLY (never workflow_dispatch, pull_request, push, or merge_group), skip
+      # the redundant full CI suite when the newest completed full CI run for main's HEAD (either on
+      # the same SHA or on a commit with the exact same git tree SHA, e.g. a squash-merged PR head)
+      # succeeded AND a full main CI run saved caches within the last 5 days (staying safely inside
+      # GitHub Actions' 7-day LRU cache TTL). What skipping gives up between 5-day refreshes:
+      # time-dependent external regressions (runner image updates, upstream download URL rot), and
+      # when accepting a tree-equal PR full run, any path-gated jobs that did not run on that PR
+      # (chord, android, durable hosts, node runtime, and port-map) are deferred for up to 5 days
+      # until the next cache-refresh scheduled run (which runs them unconditionally; nightly.yml
+      # also runs portmap-1..12 on main).
+      - name: Check whether scheduled main run is unchanged
+        id: unchanged
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.sha }}
+          RUN_ID: ${{ github.run_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tree_sha="$(git rev-parse 'HEAD^{tree}')"
+          python3 automation/ci/check-unchanged-main.py ci             --event "$EVENT"             --repo "$REPO"             --head-sha "$HEAD_SHA"             --head-tree-sha "$tree_sha"             --current-run-id "$RUN_ID"             --cache-refresh-days 5
 
   docs:
     name: Project documents
@@ -102,44 +209,266 @@ jobs:
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version-file: .go-version
-          cache: true
+          cache: false
+      - name: Restore the Go module cache
+        id: cache-gomod
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/go/pkg/mod
+          key: gomod-${{ runner.os }}-${{ hashFiles('**/go.sum') }}
+          restore-keys: |
+            gomod-${{ runner.os }}-
+      # A pull request restores the newest build cache of main (cache-warm.yml and the weekly run save it) and saves none.
+      - name: Restore the Go build cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/go-build
+          key: gocache-${{ runner.os }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
+          restore-keys: |
+            gocache-${{ runner.os }}-${{ hashFiles('go.sum') }}-
       - name: Check the README, changelog and repository settings
         run: |
           go test ./test/ci-images/ ./test/docs-drift/
           python3 automation/ci/check-public-claims.py
+      - name: Save the Go module cache
+        if: ${{ env.CACHE_SAVE == 'true' && steps.cache-gomod.outcome == 'success' && steps.cache-gomod.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/go/pkg/mod
+          key: gomod-${{ runner.os }}-${{ hashFiles('**/go.sum') }}
 
-  dco:
-    name: DCO
-    # Dependabot commits carry no Signed-off-by trailer; the maintainer's
-    # signed-off squash merge records the DCO for them.
-    if: github.event_name == 'pull_request' && github.event.pull_request.user.login != 'dependabot[bot]'
+  verdict:
+    name: Pre-flight verdict
+    # The pre-flight (.github/workflows/preflight.yml) judges the pull request from its API data and a sparse checkout, and
+    # records the "preflight" commit status on the head when its run ends. This job runs no code of the pull request: it
+    # follows the STATE of the pre-flight run for this head through the API (automation/ci/wait-preflight.py) and fails when
+    # the pre-flight rejected the head, or when its runs ended without a verdict, so Bookkeeping and everything after it do
+    # not start. A pre-flight run that is merely queued or running is waited for, however long the runner pool takes to start
+    # it: both use ubuntu-24.04 and queue behind the same jobs. A push to the pull request cancels this wait through the
+    # workflow's concurrency group. The bound below is the only clock; each minute waited holds one ubuntu-24.04 slot that the
+    # pre-flight itself needs, so it is the pre-flight's worst observed run (39 minutes) with margin, not a hope.
+    # The job runs on every event and only its steps are for a pull request: every heavy job needs it through Bookkeeping,
+    # and a skipped job skips every job that needs it, directly or not, so a job-level condition here skipped the whole
+    # nightly, release and dispatch run. Outside a pull request it waits for nothing and succeeds.
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      # The run list of the pre-flight workflow (read only; no write scope, and the job runs no pull request code).
+      actions: read
+      statuses: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'pull_request'
+        with:
+          sparse-checkout: automation/ci/wait-preflight.py
+          persist-credentials: false
+      - name: Wait for the pre-flight verdict of this head
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          # pull_request_target runs preflight.yml from the default branch, whatever the PR's base.
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: python3 automation/ci/wait-preflight.py "$REPO" "$HEAD_SHA" "$DEFAULT_BRANCH"
+
+  bookkeeping:
+    name: Bookkeeping
+    needs: [verdict, changes]
+    # A failed verdict skips this job, every job after it, and fails CI result.
+    # The fail-fast gate: every job that spends real minutes waits for it, so a stale generated file, a stale ledger, a missing
+    # sign-off or a broken policy gate stops the run in minutes. It runs only what needs Go, Python and the Pi source mirror
+    # (make ci-bookkeeping): no oracle build, no npm install, no test binaries. Gates that need those stay in their shards.
+    # A failure whose only cause is a committed file that make generate rewrites feeds the autofix workflow (item below).
+    # The shards wait on the output, not on this job's result: known-gaps-drift alone keeps this job (and the CI result) red without stopping
+    # them (automation/ci/bookkeeping_shards.py; any other failed gate still blocks). Empty when the gates never ran, which blocks.
+    outputs:
+      shards-blocked: ${{ steps.shards.outputs.blocked }}
+    runs-on: ubuntu-24.04
+    # Three dispatched runs (45131680807, 45123318918, 45061942294): 9:51, 15:16 (cancelled at limit), 9:02 (worst 15:16; 3x = 45:48 -> 50).
+    timeout-minutes: 50
+    permissions:
+      contents: read
+    # The job installs the Pi oracle (make upstream-mirror): a test that cannot find its Pi source fails here instead of skipping (internal/pioracle.Missing).
+    env:
+      PIG_REQUIRE_PI_ORACLE: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # The bug ledger and the DCO check read the history.
           fetch-depth: 0
           persist-credentials: false
+      # Bookkeeping stays unconditional (no job-level if:), and reuses needs.changes.outputs.skip-unchanged
+      # so Changes and Bookkeeping always agree on one unchanged-main decision.
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        if: needs.changes.outputs.skip-unchanged != 'true'
+        with:
+          go-version-file: .go-version
+          # The job restores its own Go build cache below; setup-go's copy would download a second, older one.
+          cache: false
+      - name: Restore the Go module cache
+        id: cache-the-go-module-cache
+        if: needs.changes.outputs.skip-unchanged != 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/go/pkg/mod
+          key: gomod-${{ runner.os }}-${{ hashFiles('**/go.sum') }}
+          restore-keys: |
+            gomod-${{ runner.os }}-
+      # The regeneration of stale frames (the changelog, the SDK bundles, the docs pages) needs the zstd the committed frames were written with; see the linux job.
+      - name: Restore the pinned zstd
+        id: cache-pinned-zstd
+        if: needs.changes.outputs.skip-unchanged != 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/pig-zstd
+          key: zstd-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('automation/dev/toolchains.lock', 'automation/ci/install-zstd.sh') }}
+      - name: Install the pinned zstd
+        if: needs.changes.outputs.skip-unchanged != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "PIG_ZSTD=$(automation/ci/install-zstd.sh)" >> "$GITHUB_ENV"
+          echo "PIG_REQUIRE_ZSTD=1" >> "$GITHUB_ENV"
+      - name: Save the pinned zstd
+        if: ${{ needs.changes.outputs.skip-unchanged != 'true' && env.CACHE_SAVE == 'true' && steps.cache-pinned-zstd.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/pig-zstd
+          key: zstd-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('automation/dev/toolchains.lock', 'automation/ci/install-zstd.sh') }}
+      - name: Restore the Go build cache
+        if: needs.changes.outputs.skip-unchanged != 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/go-build
+          key: gocache-${{ runner.os }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
+          restore-keys: |
+            gocache-${{ runner.os }}-${{ hashFiles('go.sum') }}-
+      # Dependabot commits carry no Signed-off-by trailer; the maintainer's signed-off squash merge records the DCO for them.
+      - name: Test the sign-off check
+        if: needs.changes.outputs.skip-unchanged != 'true'
+        run: python3 -B -m unittest automation/ci/test_check_dco.py
+      - name: Test the shard verdict
+        if: needs.changes.outputs.skip-unchanged != 'true'
+        run: python3 -B -m unittest automation/ci/test_bookkeeping_shards.py
       - name: Check commit sign-offs
+        if: github.event_name == 'pull_request' && github.event.pull_request.user.login != 'dependabot[bot]'
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: ./automation/ci/check-dco.sh "$BASE_SHA" "$HEAD_SHA"
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with:
-          go-version-file: .go-version
-          cache: true
       - name: Check test expectations edited with their code
+        if: github.event_name == 'pull_request' && github.event.pull_request.user.login != 'dependabot[bot]'
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: go run ./test/parity/cmd/testprune lint -base "$BASE_SHA" -head "$HEAD_SHA"
+      # port-map-drift, coverage-drift and divergence-guard read Pi's source mirror, and a commit pin's mirror takes its generated
+      # provider data from the oracle build, so this prepares the oracle as the Linux shards do (the build is cached by pin).
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        if: needs.changes.outputs.skip-unchanged != 'true'
+        with:
+          node-version-file: .node-version
+      - name: Restore the npm cache
+        id: cache-npm
+        if: needs.changes.outputs.skip-unchanged != 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.npm
+          key: node-cache-${{ runner.os }}-${{ runner.arch }}-npm-${{ hashFiles('extensions/sdk-ts/package-lock.json', 'test/parity/interface-extractor/package-lock.json', 'automation/images/ci-parity/package-lock.json', 'automation/images/npm-runtime/package-lock.json') }}
+          restore-keys: |
+            node-cache-${{ runner.os }}-${{ runner.arch }}-npm-
+      - name: Install pinned npm
+        if: needs.changes.outputs.skip-unchanged != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          automation/ci/install-npm-toolchain.sh
+          bin="$PWD/automation/ci/npm-toolchain/node_modules/.bin"
+          echo "$bin" >> "$GITHUB_PATH"
+          export PATH="$bin:$PATH"
+          test "$(npm --version)" = "$NPM_VERSION"
+      - name: Restore the Pi oracle build
+        id: cache-pi-oracle-build
+        if: needs.changes.outputs.skip-unchanged != 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/pig-dev/pi-builds
+          key: pi-oracle-${{ runner.os }}-${{ hashFiles('.upstream/pin', 'automation/pin/frozen/**', 'automation/pin/*.py', '.node-version', 'automation/ci/npm-toolchain/package-lock.json') }}
+      - name: Prepare pinned Pi oracle
+        if: needs.changes.outputs.skip-unchanged != 'true'
+        run: make upstream-mirror
+      - name: Run the bookkeeping gates
+        id: gates
+        if: needs.changes.outputs.skip-unchanged != 'true'
+        # The step's failure is reported by the last step, after the autofix step has looked at the log.
+        continue-on-error: true
+        env:
+          CI: '1'
+        shell: bash
+        run: |
+          set -o pipefail
+          make -k -j4 -O ci-bookkeeping 2>&1 | tee "$RUNNER_TEMP/bookkeeping.log"
+      - name: Decide whether the shards wait for these gates
+        id: shards
+        if: steps.gates.outcome == 'success' || steps.gates.outcome == 'failure'
+        env:
+          OUTCOME: ${{ steps.gates.outcome }}
+          LOG: ${{ runner.temp }}/bookkeeping.log
+        run: python3 automation/ci/bookkeeping_shards.py --outcome "$OUTCOME" --log "$LOG"
+      # When every failed gate is one whose remedy is regenerating committed files (automation/ci/autofix-gates.txt), regenerate
+      # them here, check the failed gates pass on the result, and keep the changed files as an artifact. This job holds a read-only
+      # token and runs the pull request's own code; the autofix workflow, which holds the write token, runs none of it. It reads
+      # the artifact, checks every path against the default branch's allowlist, and creates the commit.
+      - name: Regenerate stale derived files
+        id: autofix
+        if: steps.gates.outcome == 'failure' && (github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && github.ref_name != github.event.repository.default_branch))
+        env:
+          LOG: ${{ runner.temp }}/bookkeeping.log
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          ARTIFACT: ${{ runner.temp }}/autofix
+        run: python3 automation/ci/autofix.py prepare --log "$LOG" --out "$ARTIFACT" --head-sha "$HEAD_SHA"
+      - name: Keep the regenerated files for the autofix workflow
+        if: steps.autofix.outputs.eligible == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: autofix
+          path: ${{ runner.temp }}/autofix/
+          if-no-files-found: error
+          retention-days: 3
+      - name: Fail the job when a gate failed
+        if: steps.gates.outcome == 'failure'
+        run: |
+          echo "::error::bookkeeping gates failed; see the Run the bookkeeping gates step"
+          exit 1
+      - name: Save the Go module cache
+        if: ${{ needs.changes.outputs.skip-unchanged != 'true' && env.CACHE_SAVE == 'true' && steps.cache-the-go-module-cache.outcome == 'success' && steps.cache-the-go-module-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/go/pkg/mod
+          key: gomod-${{ runner.os }}-${{ hashFiles('**/go.sum') }}
+      - name: Save the npm cache
+        if: ${{ needs.changes.outputs.skip-unchanged != 'true' && env.CACHE_SAVE == 'true' && steps.cache-npm.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.npm
+          key: node-cache-${{ runner.os }}-${{ runner.arch }}-npm-${{ hashFiles('extensions/sdk-ts/package-lock.json', 'test/parity/interface-extractor/package-lock.json', 'automation/images/ci-parity/package-lock.json', 'automation/images/npm-runtime/package-lock.json') }}
+      - name: Save the Pi oracle build
+        if: ${{ needs.changes.outputs.skip-unchanged != 'true' && env.CACHE_SAVE == 'true' && steps.cache-pi-oracle-build.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/pig-dev/pi-builds
+          key: pi-oracle-${{ runner.os }}-${{ hashFiles('.upstream/pin', 'automation/pin/frozen/**', 'automation/pin/*.py', '.node-version', 'automation/ci/npm-toolchain/package-lock.json') }}
 
   preflight:
     name: Linux / preflight
     # The compile gate: every package builds, vets for each shipped platform, and needs no go fix. Windows, macOS and the Node
     # loader wait for it, so a change that cannot pass them does not spend their minutes; the Linux shards start at once.
-    needs: [changes]
-    if: needs.changes.outputs.product == 'true'
+    # On release and integration branches (os-parallel) a failed Bookkeeping or preflight no longer skips them. !cancelled(), not
+    # always(): a run that concurrency cancels must stop these jobs too.
+    needs: [changes, bookkeeping]
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.product == 'true' && needs.changes.outputs.skip-unchanged != 'true' && (needs.bookkeeping.outputs.shards-blocked == 'false' || (needs.changes.outputs.os-parallel == 'true' && needs.bookkeeping.result != 'skipped')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -152,10 +481,13 @@ jobs:
           # The job restores its own Go build cache below; setup-go's copy would download a second, older one.
           cache: false
       - name: Restore the Go module cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: cache-the-go-module-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/go/pkg/mod
           key: gomod-${{ runner.os }}-${{ hashFiles('**/go.sum') }}
+          restore-keys: |
+            gomod-${{ runner.os }}-
       - name: Restore the Go build cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -171,13 +503,64 @@ jobs:
           CI: '1'
           MAKEFLAGS: -k
         run: make ci-preflight
+      - name: Save the Go module cache
+        if: ${{ env.CACHE_SAVE == 'true' && steps.cache-the-go-module-cache.outcome == 'success' && steps.cache-the-go-module-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/go/pkg/mod
+          key: gomod-${{ runner.os }}-${{ hashFiles('**/go.sum') }}
+
+  preflight-platforms:
+    name: Linux / preflight-platforms
+    # Cross-platform vet half of the compile gate: vets every platform declared in automation/ci/vet-tags.txt
+    # (windows/amd64, windows/arm64, android/arm64). Starts as soon as Pre-flight verdict and Changed paths succeed,
+    # running in parallel with Bookkeeping instead of behind it so Windows, macOS and Node loader wait only for
+    # Linux / preflight after Bookkeeping finishes (saving ~10-15 min of critical-path latency without dropping any gate).
+    needs: [changes, verdict]
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.verdict.result == 'success' && needs.changes.outputs.product == 'true' && needs.changes.outputs.skip-unchanged != 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: .go-version
+          cache: false
+      - name: Restore the Go module cache
+        id: cache-the-go-module-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/go/pkg/mod
+          key: gomod-${{ runner.os }}-${{ hashFiles('**/go.sum') }}
+          restore-keys: |
+            gomod-${{ runner.os }}-
+      - name: Restore the Go build cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/go-build
+          key: gocache-${{ runner.os }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
+          restore-keys: |
+            gocache-${{ runner.os }}-${{ hashFiles('go.sum') }}-
+      - name: Cross-platform vet every shipped target
+        env:
+          CI: '1'
+          MAKEFLAGS: -k
+        run: make ci-preflight-platforms
 
   linux:
     name: Linux / ${{ matrix.shard }}
-    needs: [changes]
-    if: needs.changes.outputs.product == 'true'
+    needs: [changes, bookkeeping]
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.product == 'true' && needs.changes.outputs.skip-unchanged != 'true' && (needs.bookkeeping.outputs.shards-blocked == 'false' || (needs.changes.outputs.os-parallel == 'true' && needs.bookkeeping.result != 'skipped')) }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    # Applies to every shard of the Linux matrix (conformance, portmap, test-fast and the rest);
+    # slowest leg is Linux / test-fast across three dispatched runs (45131680807, 45061942294, 45034549861):
+    # 41:27, 34:07, 28:54 (worst 41:27, 69% of 60; 3x = 124:21 -> 125).
+    timeout-minutes: 125
+    # The job installs the Pi oracle (make upstream-mirror): a test that cannot find its Pi source fails here instead of skipping (internal/pioracle.Missing).
+    env:
+      PIG_REQUIRE_PI_ORACLE: "1"
     strategy:
       fail-fast: false
       matrix:
@@ -187,9 +570,10 @@ jobs:
         # changed files without the repository-wide lint and module-size).
         include: ${{ fromJSON(needs.changes.outputs.linux) }}
     steps:
+      # Only build (lint-changed), test-fast (ci-test-changed), alloc-ratchet (alloc-baseline-changed), and contracts (test-porting-release) read git history; every other Linux shard uses a shallow checkout.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
+          fetch-depth: ${{ (matrix.shard == 'build' || matrix.shard == 'test-fast' || matrix.shard == 'alloc-ratchet' || matrix.shard == 'contracts') && '0' || '1' }}
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
@@ -198,10 +582,34 @@ jobs:
           cache: false
       # Modules are immutable for a go.sum, so one entry serves every job until a dependency changes.
       - name: Restore the Go module cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: cache-the-go-module-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/go/pkg/mod
           key: gomod-${{ runner.os }}-${{ hashFiles('**/go.sum') }}
+          restore-keys: |
+            gomod-${{ runner.os }}-
+      # Every embedded zstd frame is written with one zstd (internal/zstdblob.PinnedCLIVersion, pinned in automation/dev/toolchains.lock); the runner's own zstd is
+      # another version and compresses the same input to different bytes. install-zstd.sh builds the checksummed release source into ~/.cache/pig-zstd, which the cache keeps for the pin.
+      # The frame tests fail, not skip, here (PIG_REQUIRE_ZSTD=1) so a job that loses the command stops checking the frames.
+      - name: Restore the pinned zstd
+        id: cache-pinned-zstd
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/pig-zstd
+          key: zstd-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('automation/dev/toolchains.lock', 'automation/ci/install-zstd.sh') }}
+      - name: Install the pinned zstd
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "PIG_ZSTD=$(automation/ci/install-zstd.sh)" >> "$GITHUB_ENV"
+          echo "PIG_REQUIRE_ZSTD=1" >> "$GITHUB_ENV"
+      - name: Save the pinned zstd
+        if: ${{ env.CACHE_SAVE == 'true' && steps.cache-pinned-zstd.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/pig-zstd
+          key: zstd-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('automation/dev/toolchains.lock', 'automation/ci/install-zstd.sh') }}
       # This restores the newest cache a previous run saved, so a job recompiles only what changed.
       - name: Restore the Go build cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -219,27 +627,26 @@ jobs:
         shell: bash
         run: automation/ci/gocache-trim.sh age
       # portmap-check runs each proven PORT_MAP row's evidence tests under coverage and keeps the green results in
-      # build/portmap-coverage, keyed by the digest of the cited files and tests, so a later run reruns only changed rows. A shard
-      # prefers its own previous cache and otherwise takes the newest of any shard: a record is valid for whichever shard holds its row.
+      # build/portmap-coverage. Keyed by shard and commit SHA alone (no restore-keys), the cache serves only a re-run of the same
+      # commit; every new commit runs its shard's rows cold because the per-row digest does not cover imported packages or fixtures.
       - name: Restore the PORT_MAP coverage cache
         if: startsWith(matrix.shard, 'portmap-')
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: build/portmap-coverage
           key: portmap-coverage-${{ matrix.shard }}-${{ github.sha }}
-          restore-keys: |
-            portmap-coverage-${{ matrix.shard }}-
-            portmap-coverage-
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version-file: .node-version
-          cache: npm
-          cache-dependency-path: |
-            extensions/sdk-ts/package-lock.json
-            test/parity/interface-extractor/package-lock.json
-            automation/images/ci-parity/package-lock.json
-            automation/images/npm-runtime/package-lock.json
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - name: Restore the npm cache
+        id: cache-npm
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.npm
+          key: node-cache-${{ runner.os }}-${{ runner.arch }}-npm-${{ hashFiles('extensions/sdk-ts/package-lock.json', 'test/parity/interface-extractor/package-lock.json', 'automation/images/ci-parity/package-lock.json', 'automation/images/npm-runtime/package-lock.json') }}
+          restore-keys: |
+            node-cache-${{ runner.os }}-${{ runner.arch }}-npm-
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         id: python
         with:
           python-version: '3.12'
@@ -247,10 +654,41 @@ jobs:
       # the lock and interpreter, so this key changes exactly when the script would build a new venv.
       - name: Restore the Python SDK venv
         if: matrix.shard == 'toolchains'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: cache-python-sdk-venv
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/pig-sdk-py
           key: sdk-py-${{ runner.os }}-${{ steps.python.outputs.python-version }}-${{ hashFiles('extensions/sdk-py/requirements-dev.txt') }}
+      # make test-sdk-py-311 runs the same suite under CPython 3.11, the oldest interpreter the SDK supports. update-environment: false leaves python3 on 3.12; the interpreter's path goes to the make target.
+      - name: Install Python 3.11 for the Python SDK
+        if: matrix.shard == 'toolchains'
+        id: python311
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+          update-environment: false
+      - name: Name the Python 3.11 interpreter
+        if: matrix.shard == 'toolchains'
+        shell: bash
+        run: echo "PIG_SDK_PY_311=${{ steps.python311.outputs.python-path }}" >> "$GITHUB_ENV"
+      # make lint-sdk-py (ci-sdk in the toolchains shard, and sdk-vectors-changed in the light run's test-fast shard)
+      # runs ruff, which is hash-pinned in automation/ci/security-tools.txt (the same requirement file security.yml uses).
+      - name: Install Python SDK lint tools
+        if: matrix.shard == 'toolchains' || matrix.target == 'ci-test-changed'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check --require-hashes \
+            -r automation/ci/security-tools.txt
+      # make test-term-engines builds libvterm, the Rust engine runners and the pyte venv under $PIG_CACHE_HOME/pig-term-engines (~/.cache here), each
+      # in a directory named for the lock or pin that produced it, so this key changes exactly when something there would be rebuilt.
+      - name: Restore the terminal-engine builds
+        if: matrix.shard == 'toolchains'
+        id: cache-terminal-engine-builds
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/pig-term-engines
+          key: term-engines-${{ runner.os }}-${{ runner.arch }}-${{ steps.python.outputs.python-version }}-${{ env.RUST_VERSION }}-${{ hashFiles('test/term-engines/alacritty/Cargo.lock', 'test/term-engines/alacritty/Cargo.toml', 'test/term-engines/alacritty/src/**', 'test/term-engines/wezterm/Cargo.lock', 'test/term-engines/wezterm/Cargo.toml', 'test/term-engines/wezterm/src/**', 'test/term-engines/libvterm/run.c', 'test/term-engines/pyte/requirements.txt', 'automation/dev/toolchains.lock', 'automation/ci/test-term-engines.sh') }}
       # An unresponsive package mirror fails this step within its timeout instead of holding the job.
       - name: Install native test packages
         shell: bash
@@ -258,13 +696,32 @@ jobs:
         run: |
           set -euo pipefail
           # The native clipboard fixtures compile C11 code and exercise a real X11 selection server.
-          automation/ci/install-apt-packages.sh tmux fd-find ripgrep build-essential xvfb xclip pkg-config libxcb1-dev
+          automation/ci/install-native-test-packages.sh
       - name: Install parity toolchains
         shell: bash
         run: |
           set -euo pipefail
-          rustup toolchain install "$RUST_VERSION" --profile minimal
+          # rustfmt and clippy: make lint-rust (ci-sdk) checks every Rust crate with them.
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt --component clippy
           rustup default "$RUST_VERSION"
+      # The pinned SBCL (automation/dev/toolchains.lock) builds and runs Lisp extension images; the conformance rows, make test-sdk-lisp, the portmap shards (portmap-check requires it through test-prereqs) and the parity shards (the Lisp robust-notes scenario, 75-robust-notes-lisp, which either parity shard can run)
+      # fail without it. install-sbcl.sh installs the checksummed official binary, and the cache keeps the prefix for the pin.
+      - name: Restore the pinned SBCL
+        if: startsWith(matrix.shard, 'test-') || startsWith(matrix.shard, 'portmap-') || startsWith(matrix.shard, 'parity-') || matrix.shard == 'toolchains'
+        id: cache-pinned-sbcl
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/pig-sbcl
+          key: sbcl-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('automation/dev/toolchains.lock', 'automation/ci/install-sbcl.sh') }}
+      - name: Install the pinned SBCL
+        if: startsWith(matrix.shard, 'test-') || startsWith(matrix.shard, 'portmap-') || startsWith(matrix.shard, 'parity-') || matrix.shard == 'toolchains'
+        shell: bash
+        run: |
+          set -euo pipefail
+          prefix="$(automation/ci/install-sbcl.sh)"
+          echo "PIG_SBCL=$prefix/bin/sbcl" >> "$GITHUB_ENV"
+          echo "SBCL_HOME=$prefix/lib/sbcl" >> "$GITHUB_ENV"
+          echo "$prefix/bin" >> "$GITHUB_PATH"
       - name: Install pinned npm
         shell: bash
         run: |
@@ -277,7 +734,8 @@ jobs:
           test "$(npm --version)" = "$NPM_VERSION"
       # The oracle build is the same for every job of a pin; oracle.py reuses a restored build whose stamp matches.
       - name: Restore the Pi oracle build
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: cache-pi-oracle-build
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/pig-dev/pi-builds
           key: pi-oracle-${{ runner.os }}-${{ hashFiles('.upstream/pin', 'automation/pin/frozen/**', 'automation/pin/*.py', '.node-version', 'automation/ci/npm-toolchain/package-lock.json') }}
@@ -291,17 +749,19 @@ jobs:
           test "$(node --version)" = "v$(cat .node-version)"
           test "$(npm --version)" = "$NPM_VERSION"
           test "$(rustc --version | cut -d' ' -f2)" = "$RUST_VERSION"
+          if [ -n "${PIG_SBCL:-}" ]; then test "$("$PIG_SBCL" --version)" = "SBCL $(awk -F'\t' '!/^#/ && $1=="sbcl-source" {print $2}' automation/dev/toolchains.lock)"; fi
           python3 automation/pin/pin.py check-oracle
-      # Rust SDK dependencies and Pi's env daemon build into persistent targets (internal/testenv.SharedCargoTargetDir) named for a hash of their lockfiles, so a lock change selects a new directory and a hit skips the compile.
+      # Rust SDK dependencies and Pi's env daemon build into persistent targets (internal/testenv.SharedCargoTargetDir) named for a hash of their lockfiles, so a lock change selects a new directory and a hit skips the compile. The key also hashes automation/ci/test-warm.sh, the list of targets: actions/cache saves only on a key miss, so a target the script gains needs a new key to reach the cache.
       - name: Restore the Cargo registry and test targets
+        id: cache-the-cargo-registry-and-test-targets
         if: startsWith(matrix.shard, 'test-') || matrix.shard == 'toolchains'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             ~/.cache/pig-dev/cargo-target
-          key: cargo-${{ runner.os }}-${{ env.RUST_VERSION }}-${{ hashFiles('extensions/sdk-rs/Cargo.lock', 'extensions/sdk-rs/Cargo.toml') }}
+          key: cargo-${{ runner.os }}-${{ env.RUST_VERSION }}-${{ hashFiles('extensions/sdk-rs/Cargo.lock', 'extensions/sdk-rs/Cargo.toml', 'automation/ci/test-warm.sh') }}
           restore-keys: |
             cargo-${{ runner.os }}-${{ env.RUST_VERSION }}-
       # The PORT_MAP evidence tests of the extension, CLI and env packages build the Rust SDK cells and Pi's env daemon into the same
@@ -315,14 +775,51 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             ~/.cache/pig-dev/cargo-target
-          key: cargo-${{ runner.os }}-${{ env.RUST_VERSION }}-${{ hashFiles('extensions/sdk-rs/Cargo.lock', 'extensions/sdk-rs/Cargo.toml') }}
+          key: cargo-${{ runner.os }}-${{ env.RUST_VERSION }}-${{ hashFiles('extensions/sdk-rs/Cargo.lock', 'extensions/sdk-rs/Cargo.toml', 'automation/ci/test-warm.sh') }}
           restore-keys: |
             cargo-${{ runner.os }}-${{ env.RUST_VERSION }}-
+      # Restore prebuilt test-fixtures Rust target (tmp/test-fixtures/rust-target) so test-fixtures.sh reuses compiled crates instead of cold-building rust-sdk-fixture in every test shard.
+      - name: Restore the test-fixtures Rust target
+        id: cache-test-fixtures-rust
+        if: startsWith(matrix.shard, 'test-')
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: tmp/test-fixtures/rust-target
+          key: test-fixtures-rust-${{ runner.os }}-${{ env.RUST_VERSION }}-${{ hashFiles('test/extension-conformance/testdata/rust-sdk-fixture/Cargo.lock', 'test/extension-conformance/testdata/rust-sdk-fixture/Cargo.toml', 'extensions/sdk-rs/Cargo.lock', 'extensions/sdk-rs/Cargo.toml') }}
+          restore-keys: |
+            test-fixtures-rust-${{ runner.os }}-${{ env.RUST_VERSION }}-
+      # Warm the Go build cache flag sets and only the Rust targets this shard actually exercises; test-fast owns warming all Rust targets when saving the shared Cargo cache.
+      # Export PIG_GO_WARMED=1 once Go flag sets are warmed so test-grouped.sh does not repeat the same four `go list -export` passes immediately afterwards.
       - name: Warm the fixture caches
         if: startsWith(matrix.shard, 'test-')
+        shell: bash
         env:
           CI: '1'
-        run: make test-warm
+          SHARD: ${{ matrix.shard }}
+          CARGO_HIT: ${{ steps.cache-the-cargo-registry-and-test-targets.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          if [ "$SHARD" = test-fast ] && [ "$CACHE_SAVE" = true ] && [ "$CARGO_HIT" != true ]; then
+            make test-warm
+          else
+            go list -export -f '' ./... >/dev/null
+            go list -trimpath -export -f '' ./... >/dev/null
+            CGO_ENABLED=0 go list -trimpath -export -f '' ./... >/dev/null
+            (cd piglets/porter/extensions/pig-porter && GOWORK=off CGO_ENABLED=0 go list -trimpath -export -f '' ./... >/dev/null)
+            if [ "$CARGO_HIT" != true ]; then
+              targets=()
+              case "$SHARD" in
+                test-fast) targets=(runtimecell env-oracle) ;;
+                test-cli-*) targets=(cli) ;;
+                test-subprocess) targets=(subprocess) ;;
+                test-conformance-*) targets=(conformance) ;;
+              esac
+              if [ "${#targets[@]}" -gt 0 ]; then
+                ./automation/ci/test-warm.sh --rust-only "${targets[@]}"
+              fi
+            fi
+          fi
+          echo "PIG_GO_WARMED=1" >> "$GITHUB_ENV"
       # golangci-lint keys its analysis cache on file content, so a restored cache serves only unchanged packages. The key rolls weekly.
       - name: Name the lint cache week
         id: lintweek
@@ -345,39 +842,104 @@ jobs:
           TARGET: ${{ matrix.target }}
           # ci-build-pr lints the changed files against the base branch (a pull request run has the base as a remote ref only).
           LINT_BASE: origin/main
+          # ci-test-changed (the light run's test-fast) selects the packages the pull request changed against its base branch.
+          TEST_BASE: origin/${{ github.base_ref || 'main' }}
           # A shard that groups several gates runs every one of them and fails if any failed.
           MAKEFLAGS: -k
+          # The fast group's package pool (automation/ci/test-grouped.sh, default 12) is 1.5 packages per CPU of a 4-CPU runner.
+          # go test's 10-minute limit bounds a package's wall time, not its CPU time, and at 12 the slowest packages (imageprocessing,
+          # codingagent/tools, photonimage, pigletbuild) reach 555-600 s; at 6 the pool takes the same total time and they finish in 333-387 s.
+          TEST_FAST_PARALLEL: 6
+          # The screen writer's rule for writing a row in place rests on the lines tmux keeps (D624). internal/screenwriter/gridterm asks
+          # the tmux this job installed for them; with this set that test fails where it would be skipped (no tmux, or no tmux server).
+          PIG_GRIDTERM_TMUX_REQUIRED: '1'
+          # Opt-in hermetic pure-Go test-cache partition on pull_request test-fast runs (default enabled via vars.PIG_GO_HERMETIC_TEST_CACHE || '1'; set to '0' to disable).
+          # test-grouped.sh strictly restricts this to pull_request (never main, release/*, schedule, merge_group, stress, or -race) and fails closed to -count=1 for all non-hermetic packages or on any classifier error.
+          PIG_GO_HERMETIC_TEST_CACHE: ${{ matrix.shard == 'test-fast' && (vars.PIG_GO_HERMETIC_TEST_CACHE || '1') || '0' }}
         run: make "$TARGET"
       - name: Save the golangci-lint cache
-        if: ${{ !cancelled() && matrix.shard == 'build' && steps.lintcache.outputs.cache-hit != 'true' }}
+        if: ${{ !cancelled() && matrix.shard == 'build' && steps.lintcache.outputs.cache-hit != 'true' && env.CACHE_SAVE == 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/golangci-lint
           key: golangci-lint-${{ runner.os }}-${{ hashFiles('.go-version', '.golangci.yml', 'go.mod') }}-${{ steps.lintweek.outputs.week }}
       - name: Save the PORT_MAP coverage cache
-        if: always() && startsWith(matrix.shard, 'portmap-')
+        if: ${{ always() && startsWith(matrix.shard, 'portmap-') && env.CACHE_SAVE == 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: build/portmap-coverage
           key: portmap-coverage-${{ matrix.shard }}-${{ github.sha }}
       # Go's build cache is content-addressed, so a failed run's compile output is as valid as a passing run's.
       - name: Keep only the Go build cache entries this job used
-        if: ${{ !cancelled() && steps.age.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.age.outcome == 'success' && env.CACHE_SAVE == 'true' }}
         shell: bash
         run: automation/ci/gocache-trim.sh trim
       - name: Save the Go build cache
-        if: ${{ !cancelled() && steps.age.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.age.outcome == 'success' && env.CACHE_SAVE == 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/go-build
           key: gocache-${{ runner.os }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
-
+      - name: Save the Go module cache
+        if: ${{ env.CACHE_SAVE == 'true' && steps.cache-the-go-module-cache.outcome == 'success' && steps.cache-the-go-module-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/go/pkg/mod
+          key: gomod-${{ runner.os }}-${{ hashFiles('**/go.sum') }}
+      - name: Save the npm cache
+        if: ${{ env.CACHE_SAVE == 'true' && steps.cache-npm.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.npm
+          key: node-cache-${{ runner.os }}-${{ runner.arch }}-npm-${{ hashFiles('extensions/sdk-ts/package-lock.json', 'test/parity/interface-extractor/package-lock.json', 'automation/images/ci-parity/package-lock.json', 'automation/images/npm-runtime/package-lock.json') }}
+      - name: Save the Cargo registry and test targets
+        if: ${{ matrix.shard == 'test-fast' && env.CACHE_SAVE == 'true' && steps.cache-the-cargo-registry-and-test-targets.outcome == 'success' && steps.cache-the-cargo-registry-and-test-targets.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.cache/pig-dev/cargo-target
+          key: cargo-${{ runner.os }}-${{ env.RUST_VERSION }}-${{ hashFiles('extensions/sdk-rs/Cargo.lock', 'extensions/sdk-rs/Cargo.toml', 'automation/ci/test-warm.sh') }}
+      - name: Save the test-fixtures Rust target
+        if: ${{ startsWith(matrix.shard, 'test-') && env.CACHE_SAVE == 'true' && steps.cache-test-fixtures-rust.outcome == 'success' && steps.cache-test-fixtures-rust.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: tmp/test-fixtures/rust-target
+          key: test-fixtures-rust-${{ runner.os }}-${{ env.RUST_VERSION }}-${{ hashFiles('test/extension-conformance/testdata/rust-sdk-fixture/Cargo.lock', 'test/extension-conformance/testdata/rust-sdk-fixture/Cargo.toml', 'extensions/sdk-rs/Cargo.lock', 'extensions/sdk-rs/Cargo.toml') }}
+      - name: Save the Python SDK venv
+        if: ${{ (matrix.shard == 'toolchains') && env.CACHE_SAVE == 'true' && steps.cache-python-sdk-venv.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/pig-sdk-py
+          key: sdk-py-${{ runner.os }}-${{ steps.python.outputs.python-version }}-${{ hashFiles('extensions/sdk-py/requirements-dev.txt') }}
+      - name: Save the terminal-engine builds
+        if: ${{ (matrix.shard == 'toolchains') && env.CACHE_SAVE == 'true' && steps.cache-terminal-engine-builds.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/pig-term-engines
+          key: term-engines-${{ runner.os }}-${{ runner.arch }}-${{ steps.python.outputs.python-version }}-${{ env.RUST_VERSION }}-${{ hashFiles('test/term-engines/alacritty/Cargo.lock', 'test/term-engines/alacritty/Cargo.toml', 'test/term-engines/alacritty/src/**', 'test/term-engines/wezterm/Cargo.lock', 'test/term-engines/wezterm/Cargo.toml', 'test/term-engines/wezterm/src/**', 'test/term-engines/libvterm/run.c', 'test/term-engines/pyte/requirements.txt', 'automation/dev/toolchains.lock', 'automation/ci/test-term-engines.sh') }}
+      - name: Save the pinned SBCL
+        if: ${{ (startsWith(matrix.shard, 'test-') || startsWith(matrix.shard, 'portmap-') || startsWith(matrix.shard, 'parity-') || matrix.shard == 'toolchains') && env.CACHE_SAVE == 'true' && steps.cache-pinned-sbcl.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/pig-sbcl
+          key: sbcl-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('automation/dev/toolchains.lock', 'automation/ci/install-sbcl.sh') }}
+      - name: Save the Pi oracle build
+        if: ${{ env.CACHE_SAVE == 'true' && steps.cache-pi-oracle-build.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/pig-dev/pi-builds
+          key: pi-oracle-${{ runner.os }}-${{ hashFiles('.upstream/pin', 'automation/pin/frozen/**', 'automation/pin/*.py', '.node-version', 'automation/ci/npm-toolchain/package-lock.json') }}
   node-runtime:
     name: Node extensions
-    needs: [changes]
-    if: needs.changes.outputs.product == 'true' && needs.changes.outputs.run-node-runtime == 'true'
+    needs: [changes, bookkeeping]
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.product == 'true' && needs.changes.outputs.skip-unchanged != 'true' && needs.changes.outputs.run-node-runtime == 'true' && (needs.bookkeeping.outputs.shards-blocked == 'false' || (needs.changes.outputs.os-parallel == 'true' && needs.bookkeeping.result != 'skipped')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 40
+    # The job installs the Pi oracle (make upstream-mirror): a test that cannot find its Pi source fails here instead of skipping (internal/pioracle.Missing).
+    env:
+      PIG_REQUIRE_PI_ORACLE: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -385,21 +947,43 @@ jobs:
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version-file: .go-version
-          cache: true
+          cache: false
+      - name: Restore the Go module cache
+        id: cache-gomod
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/go/pkg/mod
+          key: gomod-${{ runner.os }}-${{ hashFiles('**/go.sum') }}
+          restore-keys: |
+            gomod-${{ runner.os }}-
+      # A pull request restores the newest build cache of main (cache-warm.yml and the weekly run save it) and saves none.
+      - name: Restore the Go build cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/go-build
+          key: gocache-${{ runner.os }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
+          restore-keys: |
+            gocache-${{ runner.os }}-${{ hashFiles('go.sum') }}-
       # Install the oracle with the qualified npm runtime before selecting the
       # test runtime: pinned npm itself requires a newer Node than Pi's floor.
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version-file: .node-version
-          cache: npm
-          cache-dependency-path: extensions/sdk-ts/package-lock.json
+      - name: Restore the npm cache
+        id: cache-npm
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.npm
+          key: node-cache-${{ runner.os }}-${{ runner.arch }}-npm-${{ hashFiles('extensions/sdk-ts/package-lock.json') }}
+          restore-keys: |
+            node-cache-${{ runner.os }}-${{ runner.arch }}-npm-
       # An unresponsive package mirror fails this step within its timeout instead of holding the job.
       - name: Install native test packages
         timeout-minutes: 10
         run: |
           set -euo pipefail
           # ci-node-runtime runs the native clipboard upstream tests on each Node version.
-          automation/ci/install-apt-packages.sh tmux fd-find ripgrep build-essential xvfb xclip pkg-config libxcb1-dev
+          automation/ci/install-native-test-packages.sh
       - name: Prepare the Pi oracle
         id: oracle
         run: |
@@ -445,10 +1029,83 @@ jobs:
           set -euo pipefail
           node --version
           automation/ci/with-isolated-pig-home.sh make ci-node-runtime
+      - name: Save the Go module cache
+        if: ${{ env.CACHE_SAVE == 'true' && steps.cache-gomod.outcome == 'success' && steps.cache-gomod.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/go/pkg/mod
+          key: gomod-${{ runner.os }}-${{ hashFiles('**/go.sum') }}
+      - name: Save the npm cache
+        if: ${{ env.CACHE_SAVE == 'true' && steps.cache-npm.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.npm
+          key: node-cache-${{ runner.os }}-${{ runner.arch }}-npm-${{ hashFiles('extensions/sdk-ts/package-lock.json') }}
+
+  # The chord surfaces' tests that need more than the general suites provide: the terminal surface under a Node that has its
+  # sandbox (26.5.1 or later) and the web surface in a real Chromium (the runner image's Google Chrome). Both make targets set the
+  # variable that turns a missing Node or browser into a failure (CHORD_REQUIRE_TUI_NODE, CHORD_REQUIRE_CHROMIUM), so neither
+  # can skip its tests and report success. The tests run Pi's chord client from the vendored tree (chord/nextnode/**/pi), so the
+  # job builds no Pi mirror and installs no npm or apt package. They were the last two steps of Node extensions; as Pi did
+  # (aca89cfe14) they have a job of their own, which starts with the other jobs instead of after three runs of
+  # ci-node-runtime. test/ci-images/chord_job_test.go keeps each target in exactly one job that CI result requires.
+  chord:
+    name: Chord surfaces
+    needs: [changes, bookkeeping]
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.product == 'true' && needs.changes.outputs.skip-unchanged != 'true' && needs.changes.outputs.run-chord == 'true' && (needs.bookkeeping.outputs.shards-blocked == 'false' || (needs.changes.outputs.os-parallel == 'true' && needs.bookkeeping.result != 'skipped')) }}
+    runs-on: ubuntu-24.04
+    # Not yet measured on GitHub. In a container on the lane host (8 CPUs, warm Go build cache; job ChordCiSplit/j2, 2026-11-13)
+    # make ci-chord-tui took 21 s and make ci-chord-web 99 s. The limit leaves the runner's setup, its fewer cores and a cold
+    # build cache room and ends a browser that hangs; lower it once GitHub runs are recorded in .github/AGENTS.md.
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: .go-version
+          cache: false
+      - name: Restore the Go module cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/go/pkg/mod
+          key: gomod-${{ runner.os }}-${{ hashFiles('**/go.sum') }}
+          restore-keys: |
+            gomod-${{ runner.os }}-
+      # A pull request restores the newest build cache of main (cache-warm.yml and the weekly run save it) and saves none; the
+      # jobs that fill these two caches save them, this one only reads them.
+      - name: Restore the Go build cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/go-build
+          key: gocache-${{ runner.os }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
+          restore-keys: |
+            gocache-${{ runner.os }}-${{ hashFiles('go.sum') }}-
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: automation/ci/node-current.version
+      - name: Test the terminal surface on current Node (its sandbox needs 26.5.1 or later)
+        env:
+          CI: '1'
+        run: |
+          set -euo pipefail
+          node --version
+          automation/ci/with-isolated-pig-home.sh make ci-chord-tui
+      # Runs when the terminal surface's tests failed too, so one run reports both surfaces.
+      - name: Test the web surface in a real Chromium on current Node
+        if: ${{ !cancelled() }}
+        env:
+          CI: '1'
+        run: |
+          set -euo pipefail
+          node --version
+          automation/ci/with-isolated-pig-home.sh make ci-chord-web
+
   node-loader:
     name: Node loader / ${{ matrix.os }}
-    needs: [changes, preflight]
-    if: needs.changes.outputs.product == 'true' && needs.changes.outputs.run-node-loader == 'true'
+    needs: [changes, preflight, preflight-platforms]
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.product == 'true' && needs.changes.outputs.skip-unchanged != 'true' && needs.changes.outputs.run-node-loader == 'true' && ((needs.preflight.result == 'success' && needs.preflight-platforms.result == 'success') || (needs.changes.outputs.os-parallel == 'true' && needs.preflight.result != 'skipped' && needs.preflight-platforms.result != 'skipped')) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     strategy:
@@ -463,7 +1120,23 @@ jobs:
         id: go
         with:
           go-version-file: .go-version
-          cache: true
+          cache: false
+      - name: Restore the Go module cache
+        id: cache-gomod
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/go/pkg/mod
+          key: gomod-${{ runner.os }}-${{ hashFiles('**/go.sum') }}
+          restore-keys: |
+            gomod-${{ runner.os }}-
+      # A pull request restores the newest build cache of main (cache-warm.yml and the weekly run save it) and saves none.
+      - name: Restore the Go build cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/go-build
+          key: gocache-${{ runner.os }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
+          restore-keys: |
+            gocache-${{ runner.os }}-${{ hashFiles('go.sum') }}-
       # Exercise PiG's minimum and the current Node major, independently of the qualified default toolchain used by the full
       # suites. One job runs both in turn; the second starts even when the first failed.
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -480,13 +1153,20 @@ jobs:
         if: ${{ !cancelled() && steps.go.outcome == 'success' }}
         shell: bash
         run: automation/ci/node-loader-check.sh
+      - name: Save the Go module cache
+        if: ${{ env.CACHE_SAVE == 'true' && steps.cache-gomod.outcome == 'success' && steps.cache-gomod.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/go/pkg/mod
+          key: gomod-${{ runner.os }}-${{ hashFiles('**/go.sum') }}
 
   durable-cf-host:
     name: Durable Cloudflare host
-    needs: [changes]
-    if: needs.changes.outputs.product == 'true' && needs.changes.outputs.run-durable-cf-host == 'true'
+    needs: [changes, bookkeeping]
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.product == 'true' && needs.changes.outputs.skip-unchanged != 'true' && needs.changes.outputs.run-durable-cf-host == 'true' && (needs.bookkeeping.outputs.shards-blocked == 'false' || (needs.changes.outputs.os-parallel == 'true' && needs.bookkeeping.result != 'skipped')) }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    # Four dispatched runs (45131680807, 45061942294, 45034549861, 45005979260): 29:23, 27:58, 28:15, 31:08 (worst 31:08, 69% of 45; 3x = 93:24 -> 95).
+    timeout-minutes: 95
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -494,7 +1174,23 @@ jobs:
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version-file: .go-version
-          cache: true
+          cache: false
+      - name: Restore the Go module cache
+        id: cache-gomod
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/go/pkg/mod
+          key: gomod-${{ runner.os }}-${{ hashFiles('**/go.sum') }}
+          restore-keys: |
+            gomod-${{ runner.os }}-
+      # A pull request restores the newest build cache of main (cache-warm.yml and the weekly run save it) and saves none.
+      - name: Restore the Go build cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/go-build
+          key: gocache-${{ runner.os }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
+          restore-keys: |
+            gocache-${{ runner.os }}-${{ hashFiles('go.sum') }}-
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version-file: .node-version
@@ -511,24 +1207,28 @@ jobs:
       # published release), as every other parity check does; make durable-core-host-deps links them. The oracle build is the same
       # for every job of a pin; oracle.py reuses a restored build whose stamp matches.
       - name: Restore the Pi oracle build
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: cache-pi-oracle-build
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/pig-dev/pi-builds
           key: pi-oracle-${{ runner.os }}-${{ hashFiles('.upstream/pin', 'automation/pin/frozen/**', 'automation/pin/*.py', '.node-version', 'automation/ci/npm-toolchain/package-lock.json') }}
-      # TinyGo 0.42.0 (the tinygo row of automation/dev/toolchains.lock, digest-checked) builds the codemode module and the
+      # TinyGo (the tinygo row of automation/dev/toolchains.lock, digest-checked) builds the codemode module and the
       # TinyGo pass's core; the Pi reference the conformance tests read is the checkout durable/contract/PIN names.
       - name: Restore TinyGo and the Pi reference
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: cache-tinygo-and-the-pi-reference
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cache/pig-dev/tinygo
             durable/contract/.cache
           key: durable-cf-host-${{ runner.os }}-${{ hashFiles('automation/dev/toolchains.lock', 'durable/contract/PIN') }}
+      # The assignment is its own command so a failed install fails this step: inside echo "TINYGO=$(...)" its status is lost, TINYGO is empty, and
+      # the next step reports "tinygo not found" (Error 127) for what was a download failure.
       - name: Install the pinned TinyGo
         shell: bash
-        run: echo "TINYGO=$(sh durable/core/budget/tinygo-install.sh)" >> "$GITHUB_ENV"
-      # durable-core-host-check: durable-contract-setup, durable-core-host-deps (the pinned Pi build, then the locked npm tree), then check.sh: tsc and the
-      # whole suite against the core built with Go and with TinyGo.
+        run: tinygo=$(sh durable/core/budget/tinygo-install.sh) && echo "TINYGO=$tinygo" >> "$GITHUB_ENV"
+      # durable-core-host-check: durable-contract-setup, durable-core-host-deps (the pinned Pi build, then the locked npm tree), upstream-mirror (the pin's source
+      # mirror the examples type-check reads), then check.sh: tsc and the whole suite against the core built with Go and with TinyGo.
       - name: Typecheck and test the Cloudflare host
         shell: bash
         run: automation/ci/with-isolated-pig-home.sh make durable-core-host-check
@@ -537,6 +1237,131 @@ jobs:
       - name: Check the Durable core budget
         shell: bash
         run: automation/ci/with-isolated-pig-home.sh make durable-core-budget
+      - name: Save the Go module cache
+        if: ${{ env.CACHE_SAVE == 'true' && steps.cache-gomod.outcome == 'success' && steps.cache-gomod.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/go/pkg/mod
+          key: gomod-${{ runner.os }}-${{ hashFiles('**/go.sum') }}
+      - name: Save TinyGo and the Pi reference
+        if: ${{ env.CACHE_SAVE == 'true' && steps.cache-tinygo-and-the-pi-reference.outcome == 'success' && steps.cache-tinygo-and-the-pi-reference.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/pig-dev/tinygo
+            durable/contract/.cache
+          key: durable-cf-host-${{ runner.os }}-${{ hashFiles('automation/dev/toolchains.lock', 'durable/contract/PIN') }}
+      - name: Save the Pi oracle build
+        if: ${{ env.CACHE_SAVE == 'true' && steps.cache-pi-oracle-build.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/pig-dev/pi-builds
+          key: pi-oracle-${{ runner.os }}-${{ hashFiles('.upstream/pin', 'automation/pin/frozen/**', 'automation/pin/*.py', '.node-version', 'automation/ci/npm-toolchain/package-lock.json') }}
+
+  durable-contract:
+    name: Durable contract / ${{ matrix.impl }}
+    needs: [changes, bookkeeping]
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.product == 'true' && needs.changes.outputs.skip-unchanged != 'true' && needs.changes.outputs.run-durable-contract == 'true' && (needs.bookkeeping.outputs.shards-blocked == 'false' || (needs.changes.outputs.os-parallel == 'true' && needs.bookkeeping.result != 'skipped')) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        # make durable-contract runs every corpus row against Pi and one build of the core: pi is the control (the reference
+        # against itself), wasm-tinygo the shipped Wasm build, native the same source natively; tooling runs make durable-contract-test
+        # (the conformance tooling's own Go and Node test suite) once. Four jobs keep each inside its 60-minute limit; each build leg
+        # recomputes the reference captures it compares with.
+        impl: [pi, wasm-tinygo, native, tooling]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: .go-version
+          cache: false
+      - name: Restore the Go module cache
+        id: cache-gomod
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/go/pkg/mod
+          key: gomod-${{ runner.os }}-${{ hashFiles('**/go.sum') }}
+          restore-keys: |
+            gomod-${{ runner.os }}-
+      # A pull request restores the newest build cache of main (cache-warm.yml and the weekly run save it) and saves none.
+      - name: Restore the Go build cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/go-build
+          key: gocache-${{ runner.os }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
+          restore-keys: |
+            gocache-${{ runner.os }}-${{ hashFiles('go.sum') }}-
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+      - name: Install pinned npm
+        shell: bash
+        run: |
+          set -euo pipefail
+          automation/ci/install-npm-toolchain.sh
+          bin="$PWD/automation/ci/npm-toolchain/node_modules/.bin"
+          echo "$bin" >> "$GITHUB_PATH"
+          export PATH="$bin:$PATH"
+          test "$(npm --version)" = "$NPM_VERSION"
+      # The same Pi oracle build, TinyGo and reference checkout as the Cloudflare host job; the cache keys are shared with it, so
+      # whichever job runs first warms the other.
+      - name: Restore the Pi oracle build
+        id: cache-pi-oracle-build
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/pig-dev/pi-builds
+          key: pi-oracle-${{ runner.os }}-${{ hashFiles('.upstream/pin', 'automation/pin/frozen/**', 'automation/pin/*.py', '.node-version', 'automation/ci/npm-toolchain/package-lock.json') }}
+      - name: Restore TinyGo and the Pi reference
+        id: cache-tinygo-and-the-pi-reference
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/pig-dev/tinygo
+            durable/contract/.cache
+          key: durable-cf-host-${{ runner.os }}-${{ hashFiles('automation/dev/toolchains.lock', 'durable/contract/PIN') }}
+      # The assignment is its own command so a failed install fails this step: inside echo "TINYGO=$(...)" its status is lost, TINYGO is empty, and
+      # the next step reports "tinygo not found" (Error 127) for what was a download failure.
+      - name: Install the pinned TinyGo
+        shell: bash
+        run: tinygo=$(sh durable/core/budget/tinygo-install.sh) && echo "TINYGO=$tinygo" >> "$GITHUB_ENV"
+      # durable-contract: durable-contract-setup (the Pi reference and its npm tree), durable-core-host-deps for the host, then
+      # cd durable/contract && node cli/contract.mjs all --impls <impl>: every row, per-lane table, exit 1 on a row that differs.
+      - name: Run the Durable core conformance gate
+        if: ${{ matrix.impl != 'tooling' }}
+        shell: bash
+        env:
+          DURABLE_CONTRACT_ARGS: --impls ${{ matrix.impl }} -j 4
+        run: automation/ci/with-isolated-pig-home.sh make ci-durable-contract
+      # tooling: build the TinyGo and native cores (~1 min at 4 CPUs) and run the conformance tooling's own Go and Node tests once (~19 min at 8 CPUs, ~30 min estimated on a 4-CPU runner).
+      - name: Run the Durable conformance tooling tests
+        if: ${{ matrix.impl == 'tooling' }}
+        shell: bash
+        run: automation/ci/with-isolated-pig-home.sh make ci-durable-contract-test
+      - name: Save the Go module cache
+        if: ${{ env.CACHE_SAVE == 'true' && steps.cache-gomod.outcome == 'success' && steps.cache-gomod.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/go/pkg/mod
+          key: gomod-${{ runner.os }}-${{ hashFiles('**/go.sum') }}
+      - name: Save TinyGo and the Pi reference
+        if: ${{ env.CACHE_SAVE == 'true' && steps.cache-tinygo-and-the-pi-reference.outcome == 'success' && steps.cache-tinygo-and-the-pi-reference.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/pig-dev/tinygo
+            durable/contract/.cache
+          key: durable-cf-host-${{ runner.os }}-${{ hashFiles('automation/dev/toolchains.lock', 'durable/contract/PIN') }}
+      - name: Save the Pi oracle build
+        if: ${{ env.CACHE_SAVE == 'true' && steps.cache-pi-oracle-build.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/pig-dev/pi-builds
+          key: pi-oracle-${{ runner.os }}-${{ hashFiles('.upstream/pin', 'automation/pin/frozen/**', 'automation/pin/*.py', '.node-version', 'automation/ci/npm-toolchain/package-lock.json') }}
 
   verify:
     name: Linux verification
@@ -547,17 +1372,19 @@ jobs:
     steps:
       - name: Require every Linux shard
         env:
+          EVENT: ${{ github.event_name }}
           CHANGES: ${{ needs.changes.result }}
           PRODUCT: ${{ needs.changes.outputs.product }}
+          SKIP_UNCHANGED: ${{ needs.changes.outputs.skip-unchanged }}
           RESULT: ${{ needs.linux.result }}
-        # Shards are skipped only when the change classifier succeeded and
-        # found no product change.
-        run: test "$RESULT" = success || { test "$CHANGES" = success && test "$PRODUCT" = false && test "$RESULT" = skipped; }
+        # Shards are skipped only when the change classifier succeeded and either found no product
+        # change or skipped an unchanged scheduled main run.
+        run: test "$RESULT" = success || { test "$CHANGES" = success && test "$RESULT" = skipped && { test "$PRODUCT" = false || { test "$EVENT" = schedule && test "$SKIP_UNCHANGED" = true; }; }; }
 
   windows:
     name: Windows ${{ matrix.shard }}
-    needs: [changes, preflight]
-    if: needs.changes.outputs.product == 'true'
+    needs: [changes, preflight, preflight-platforms]
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.product == 'true' && needs.changes.outputs.skip-unchanged != 'true' && needs.changes.outputs.windows != '[]' && ((needs.preflight.result == 'success' && needs.preflight-platforms.result == 'success') || (needs.changes.outputs.os-parallel == 'true' && needs.preflight.result != 'skipped' && needs.preflight-platforms.result != 'skipped')) }}
     runs-on: windows-latest
     timeout-minutes: 60
     strategy:
@@ -579,13 +1406,17 @@ jobs:
         with:
           persist-credentials: false
       # GitHub's hosted Windows images put RUNNER_TEMP on the D: drive, which handles many small files faster than C:; the
-      # step prints the drives to show it. The Go build cache and the Pi oracle store live there. Go's temporary directories
-      # stay on the system drive: tests run their binaries and temporary trees there, as a user's would.
+      # step prints the drives to show it. The Go build cache, the Pi oracle store, and the shared extension cell cache
+      # (testenv.SharedCellCacheDir, which otherwise lands under C:\Users\...\AppData\Local\pig-dev\cell-cache and slows
+      # every Node runtime materialization on Windows) live there. Go's temporary directories stay on the system drive:
+      # tests run their binaries and temporary trees there, as a user's would.
       - name: Keep Go and oracle scratch under RUNNER_TEMP
         shell: pwsh
         run: |
           "GOCACHE=$(Join-Path $env:RUNNER_TEMP 'go-build')" >> $env:GITHUB_ENV
           "PIG_PI_BUILD_STORE=$(Join-Path $env:RUNNER_TEMP 'pi-builds')" >> $env:GITHUB_ENV
+          "PIG_TEST_CELL_CACHE=$(Join-Path $env:RUNNER_TEMP 'cell-cache')" >> $env:GITHUB_ENV
+          "PIG_TEST_CARGO_CACHE=$(Join-Path $env:RUNNER_TEMP 'cargo-target')" >> $env:GITHUB_ENV
           Write-Output "RUNNER_TEMP=$env:RUNNER_TEMP"
           Get-PSDrive -PSProvider FileSystem | Format-Table Name, Used, Free
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
@@ -594,10 +1425,13 @@ jobs:
           # The job restores its own Go build cache below; setup-go's copy would download a second, older one.
           cache: false
       - name: Restore the Go module cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: cache-the-go-module-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/go/pkg/mod
           key: gomod-${{ runner.os }}-${{ hashFiles('**/go.sum') }}
+          restore-keys: |
+            gomod-${{ runner.os }}-
       # This restores the newest cache a previous run saved, so a job recompiles only what changed.
       - name: Restore the Go build cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -614,11 +1448,15 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version-file: .node-version
-          cache: npm
-          cache-dependency-path: |
-            extensions/sdk-ts/package-lock.json
-            test/parity/interface-extractor/package-lock.json
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - name: Restore the npm cache
+        id: cache-npm
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~\AppData\Local\npm-cache
+          key: node-cache-${{ runner.os }}-${{ runner.arch }}-npm-${{ hashFiles('extensions/sdk-ts/package-lock.json', 'test/parity/interface-extractor/package-lock.json') }}
+          restore-keys: |
+            node-cache-${{ runner.os }}-${{ runner.arch }}-npm-
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
       - name: Select the qualified Rust toolchain
@@ -632,7 +1470,8 @@ jobs:
       # automation/ci/windows-tools.txt, not from a package feed whose outages
       # (504, missing lib paths) failed every Windows shard.
       - name: Restore the native test tool archives
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: cache-native-test-tool-archives
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}\native-tool-archives
           key: native-tools-${{ runner.os }}-${{ hashFiles('automation/ci/windows-tools.txt', 'automation/ci/install-windows-tools.ps1') }}
@@ -649,7 +1488,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "ripgrep is not available" }
       # Without this every Windows job builds the oracle from source (5-12 minutes); oracle.py reuses a restored build whose stamp matches.
       - name: Restore the Pi oracle build
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: cache-pi-oracle-build
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}\pi-builds
           key: pi-oracle-${{ runner.os }}-${{ hashFiles('.upstream/pin', 'automation/pin/frozen/**', 'automation/pin/*.py', '.node-version', 'automation/ci/npm-toolchain/package-lock.json') }}
@@ -699,6 +1539,46 @@ jobs:
           '{"id":"state","type":"get_state"}' | & .\bin\pig.exe --mode rpc --model test-faux/faux-1 --no-session --no-extensions | Out-File -Encoding utf8 (Join-Path $acceptanceRoot 'rpc.jsonl')
           if ($LASTEXITCODE -ne 0) { throw "Windows RPC smoke failed" }
           if ((Get-Content -Raw (Join-Path $acceptanceRoot 'rpc.jsonl')) -notmatch '"type":"response"') { throw "Windows RPC response missing" }
+      - name: Restore the pinned SBCL installer
+        id: cache-pinned-sbcl
+        if: startsWith(matrix.shard, 'extension-') || startsWith(matrix.shard, 'cli-')
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}\sbcl-installer
+          key: sbcl-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('automation/dev/toolchains.lock', 'automation/ci/install-sbcl.ps1') }}
+      - name: Install the pinned SBCL
+        # The Lisp SDK rows run in the extension jobs and in cmd/pig's TestReplacedSession2860AcrossSDKs, which starts every SDK's realization and fails without sbcl; SBCL's official Windows installer is checked against the lock's SHA-256.
+        if: startsWith(matrix.shard, 'extension-') || startsWith(matrix.shard, 'cli-')
+        shell: pwsh
+        run: ./automation/ci/install-sbcl.ps1 -Cache (Join-Path $env:RUNNER_TEMP 'sbcl-installer') -GithubEnv
+      - name: Restore the Cargo registry and test targets
+        id: cache-cargo
+        if: startsWith(matrix.shard, 'cli-') || startsWith(matrix.shard, 'extension-')
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ${{ runner.temp }}\cargo-target
+          key: cargo-${{ runner.os }}-${{ env.RUST_VERSION }}-${{ hashFiles('extensions/sdk-rs/Cargo.lock', 'extensions/sdk-rs/Cargo.toml', 'automation/ci/test-warm.sh') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-${{ env.RUST_VERSION }}-
+      - name: Warm the Rust SDK Cargo target
+        # Builds pig-sdk and its dependencies into the job's SharedCargoTargetDir before go test starts, so no test compiles the Rust SDK cold inside its 120 s wait budget.
+        if: startsWith(matrix.shard, 'cli-') || startsWith(matrix.shard, 'extension-')
+        shell: bash
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          set -euo pipefail
+          case "$SHARD" in
+            cli-*) targets=(cli) ;;
+            extension-host-1) targets=(runtimecell subprocess) ;;
+            extension-host-*) targets=(subprocess) ;;
+            extension-conformance-*) targets=(conformance) ;;
+            *) echo "unexpected shard $SHARD" >&2; exit 1 ;;
+          esac
+          ./automation/ci/test-warm.sh --rust-only "${targets[@]}"
       - name: Test every package with Windows tests
         # The extension-host shard runs the extension host packages, and the
         # cli-N shards run cmd/pig in shards. The package
@@ -739,8 +1619,8 @@ jobs:
         run: |
           set -euo pipefail
           case "$EXTENSION_SHARD" in
-            extension-host-*) package=./coding/extension/host/subprocess shards=3 ;;
-            extension-conformance-*) package=./test/extension-conformance shards=2 ;;
+            extension-host-*) package=./coding/extension/host/subprocess shards=5 ;;
+            extension-conformance-*) package=./test/extension-conformance shards=10 ;;
             *) echo "unexpected shard $EXTENSION_SHARD" >&2; exit 1 ;;
           esac
           run=$(automation/ci/test-shard-pattern.sh "${EXTENSION_SHARD##*-}" "$shards" "$package")
@@ -759,7 +1639,7 @@ jobs:
           $env:TMP = $acceptanceRoot
           $env:TMPDIR = $acceptanceRoot
           $env:PIG_HOME = Join-Path $acceptanceRoot 'config with spaces'
-          # runtimecell runs whole, in extension-host-1; the subprocess tests are split in three.
+          # runtimecell runs whole, in extension-host-1; the subprocess tests are split in the five shards of make test-subprocess.
           if ($env:MATRIX_SHARD -eq 'extension-host-1') {
             go test -v -timeout 30m ./coding/extension/host/runtimecell
             if ($LASTEXITCODE -ne 0) { throw "Windows runtimecell tests failed" }
@@ -782,22 +1662,61 @@ jobs:
           go test -v -timeout 30m -run $env:SHARD_RUN ./test/extension-conformance
           if ($LASTEXITCODE -ne 0) { throw "Windows Go, Node, Rust, Python, or fused-Go extension conformance failed" }
       - name: Keep only the Go build cache entries this job used
-        if: ${{ !cancelled() && steps.age.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.age.outcome == 'success' && env.CACHE_SAVE == 'true' }}
         shell: bash
         run: automation/ci/gocache-trim.sh trim
       - name: Save the Go build cache
-        if: ${{ !cancelled() && steps.age.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.age.outcome == 'success' && env.CACHE_SAVE == 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}\go-build
           key: gocache-${{ runner.os }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
+      - name: Save the Go module cache
+        if: ${{ env.CACHE_SAVE == 'true' && steps.cache-the-go-module-cache.outcome == 'success' && steps.cache-the-go-module-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/go/pkg/mod
+          key: gomod-${{ runner.os }}-${{ hashFiles('**/go.sum') }}
+      - name: Save the npm cache
+        if: ${{ env.CACHE_SAVE == 'true' && steps.cache-npm.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~\AppData\Local\npm-cache
+          key: node-cache-${{ runner.os }}-${{ runner.arch }}-npm-${{ hashFiles('extensions/sdk-ts/package-lock.json', 'test/parity/interface-extractor/package-lock.json') }}
+      - name: Save the native test tool archives
+        if: ${{ env.CACHE_SAVE == 'true' && steps.cache-native-test-tool-archives.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}\native-tool-archives
+          key: native-tools-${{ runner.os }}-${{ hashFiles('automation/ci/windows-tools.txt', 'automation/ci/install-windows-tools.ps1') }}
+      - name: Save the Pi oracle build
+        if: ${{ env.CACHE_SAVE == 'true' && steps.cache-pi-oracle-build.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}\pi-builds
+          key: pi-oracle-${{ runner.os }}-${{ hashFiles('.upstream/pin', 'automation/pin/frozen/**', 'automation/pin/*.py', '.node-version', 'automation/ci/npm-toolchain/package-lock.json') }}
+      - name: Save the pinned SBCL installer
+        if: ${{ (startsWith(matrix.shard, 'extension-') || startsWith(matrix.shard, 'cli-')) && env.CACHE_SAVE == 'true' && steps.cache-pinned-sbcl.outcome == 'success' && steps.cache-pinned-sbcl.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}\sbcl-installer
+          key: sbcl-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('automation/dev/toolchains.lock', 'automation/ci/install-sbcl.ps1') }}
+      - name: Save the Cargo registry and test targets
+        if: ${{ (startsWith(matrix.shard, 'cli-') || startsWith(matrix.shard, 'extension-')) && env.CACHE_SAVE == 'true' && steps.cache-cargo.outcome == 'success' && steps.cache-cargo.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ${{ runner.temp }}\cargo-target
+          key: cargo-${{ runner.os }}-${{ env.RUST_VERSION }}-${{ hashFiles('extensions/sdk-rs/Cargo.lock', 'extensions/sdk-rs/Cargo.toml', 'automation/ci/test-warm.sh') }}
 
   macos:
     name: macOS ${{ matrix.shard }}
-    needs: [changes, preflight]
-    if: needs.changes.outputs.product == 'true'
+    needs: [changes, preflight, preflight-platforms]
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.product == 'true' && needs.changes.outputs.skip-unchanged != 'true' && needs.changes.outputs.macos != '[]' && ((needs.preflight.result == 'success' && needs.preflight-platforms.result == 'success') || (needs.changes.outputs.os-parallel == 'true' && needs.preflight.result != 'skipped' && needs.preflight-platforms.result != 'skipped')) }}
     runs-on: macos-15
-    timeout-minutes: 60
+    timeout-minutes: 40
     env:
       # brew install would otherwise update every tap first and clean up afterwards.
       HOMEBREW_NO_AUTO_UPDATE: '1'
@@ -806,11 +1725,21 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # GitHub runs at most five macOS jobs at a time, so the units are packed into five jobs (longest first, from
-        # measured run times) and run in one wave. Each unit still runs in its own go test process and timeout.
+        # GitHub runs at most five macOS jobs at a time, so the units are packed into seven jobs (native plus six
+        # grouped jobs, running in two short waves) so every grouped job stays within 60% of the 40-minute limit on warm
+        # caches and keeps over 30% margin even on cold caches. Each unit still runs in its own go test process and timeout.
+        # Measured in run 44985297151 (2026-11-22 on macos-15): cli-1 483, cli-2 367, cli-3 355, cli-4 379, cli-5 436,
+        # cli-6 245, cli-7 341, cli-8 234, extension-host-1 346, extension-host-2 272, extension-host-3 344,
+        # extension-host-4 320, extension-host-5 361, packages 148 s (go test package ok seconds, rounded up).
+        # Warm the Rust SDK Cargo targets builds each needed target before go test starts (budgeted at 80 s per target,
+        # the maximum measured across cli, subprocess, and env-oracle in run 44985297151). The six grouped jobs hold
+        # 575 to 1025 s of tests plus 303 s warm setup and 80 to 160 s Rust warm-up (16.0 to 23.5 minutes warm;
+        # cold: about 200 to 255 s more for sbcl and pi-oracle misses, measured in the earlier runs 44690207820 and of
+        # 2026-11-14, not measured in run 44985297151, putting the highest planned job at 1663 s = 69.3% of 40 minutes).
+        # test/ci-images holds these times and fails when a job's units, warm setup, and Rust warm-up pass 60% of the limit.
         # native: the smoke run of the packages with macOS-specific code.
         # cli-1 to cli-8: the eight cmd/pig shards that make test-cli runs on Linux (automation/ci/test-shard-pattern.sh).
-        # extension-host-1 to extension-host-3: the subprocess extension host tests, split in three.
+        # extension-host-1 to extension-host-5: the subprocess extension host tests, in the five shards of make test-subprocess.
         # packages: the remaining packages whose tests bind Unix sockets, watch paths or resolve symlinked temporary
         # directories, which macOS spells differently from Linux (104-byte socket paths, /var -> /private/var).
         # The shards come from automation/ci/ci-tiers.txt through the changes job: the light pull-request run keeps native,
@@ -823,15 +1752,39 @@ jobs:
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version-file: .go-version
-          cache: true
+          cache: false
+      - name: Restore the Go module cache
+        id: cache-gomod
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/go/pkg/mod
+          key: gomod-${{ runner.os }}-${{ hashFiles('**/go.sum') }}
+          restore-keys: |
+            gomod-${{ runner.os }}-
+      - name: Restore the Go build cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/Library/Caches/go-build
+          key: gocache-${{ runner.os }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
+          restore-keys: |
+            gocache-${{ runner.os }}-${{ hashFiles('go.sum') }}-
+      - name: Age the restored Go build cache
+        id: age
+        if: matrix.shard == 'native'
+        shell: bash
+        run: automation/ci/gocache-trim.sh age
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version-file: .node-version
-          cache: npm
-          cache-dependency-path: |
-            extensions/sdk-ts/package-lock.json
-            test/parity/interface-extractor/package-lock.json
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - name: Restore the npm cache
+        id: cache-npm
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.npm
+          key: node-cache-${{ runner.os }}-${{ runner.arch }}-npm-${{ hashFiles('extensions/sdk-ts/package-lock.json', 'test/parity/interface-extractor/package-lock.json') }}
+          restore-keys: |
+            node-cache-${{ runner.os }}-${{ runner.arch }}-npm-
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
       - name: Select the qualified Rust toolchain
@@ -842,8 +1795,37 @@ jobs:
           rustup toolchain install "$RUST_VERSION" --profile minimal
           rustup default "$RUST_VERSION"
           test "$(rustc --version | cut -d' ' -f2)" = "$RUST_VERSION"
+      - name: Restore the pinned SBCL
+        id: cache-pinned-sbcl
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/pig-sbcl
+          key: sbcl-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('automation/dev/toolchains.lock', 'automation/ci/install-sbcl.sh') }}
+      - name: Install the pinned SBCL
+        # SBCL publishes no binary of the pinned release for arm64 macOS: the script builds the checksummed release source with the arm64 macOS binary row of automation/dev/toolchains.lock.
+        shell: bash
+        run: |
+          set -euo pipefail
+          prefix="$(automation/ci/install-sbcl.sh)"
+          echo "PIG_SBCL=$prefix/bin/sbcl" >> "$GITHUB_ENV"
+          echo "SBCL_HOME=$prefix/lib/sbcl" >> "$GITHUB_ENV"
+          echo "$prefix/bin" >> "$GITHUB_PATH"
+      - name: Restore the pinned zstd
+        id: cache-pinned-zstd
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/pig-zstd
+          key: zstd-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('automation/dev/toolchains.lock', 'automation/ci/install-zstd.sh') }}
+      - name: Install the pinned zstd
+        shell: bash
+        run: |
+          set -euo pipefail
+          zstd="$(automation/ci/install-zstd.sh)"
+          echo "PIG_ZSTD=$zstd" >> "$GITHUB_ENV"
+          echo "PIG_REQUIRE_ZSTD=1" >> "$GITHUB_ENV"
       - name: Restore the Pi oracle build
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: cache-pi-oracle-build
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/pig-dev/pi-builds
           key: pi-oracle-${{ runner.os }}-${{ hashFiles('.upstream/pin', 'automation/pin/frozen/**', 'automation/pin/*.py', '.node-version', 'automation/ci/npm-toolchain/package-lock.json') }}
@@ -887,6 +1869,39 @@ jobs:
           test "$(node --version)" = "v$(cat .node-version)"
           test "$(npm --version)" = "$NPM_VERSION"
           python3 automation/pin/pin.py check-oracle
+      - name: Restore the Cargo registry and test targets
+        id: cache-cargo
+        if: matrix.shard != 'native'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/Library/Caches/pig-dev/cargo-target
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_VERSION }}-${{ hashFiles('extensions/sdk-rs/Cargo.lock', 'extensions/sdk-rs/Cargo.toml', 'automation/ci/test-warm.sh') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_VERSION }}-
+      - name: Warm the Rust SDK Cargo targets
+        # Builds pig-sdk and its dependencies into each unit's SharedCargoTargetDir before go test starts, so no test compiles the Rust SDK cold inside its 120 s wait budget.
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' && matrix.shard != 'native' }}
+        shell: bash
+        env:
+          UNITS: ${{ matrix.shard }}
+        run: |
+          set -euo pipefail
+          targets=()
+          case " $UNITS " in
+            *" cli-"*) targets+=(cli) ;;
+          esac
+          case " $UNITS " in
+            *" extension-host-"*) targets+=(subprocess) ;;
+          esac
+          case " $UNITS " in
+            *" packages "*) targets+=(env-oracle) ;;
+          esac
+          if [ "${#targets[@]}" -gt 0 ]; then
+            ./automation/ci/test-warm.sh --rust-only "${targets[@]}"
+          fi
       - name: Build and test native macOS paths
         if: matrix.shard == 'native'
         run: |
@@ -895,6 +1910,27 @@ jobs:
           ./bin/pig --version
           # The ai package has about 2700 top-level tests and needs more than go test's default 10 minutes here: Linux splits it in two processes (automation/ci/test-grouped.sh) and Windows runs it alone under this timeout.
           go test -timeout 30m ./ai ./internal/codingagent/tools ./internal/nativeplatform ./tui
+      - name: Test stop and continue on macOS
+        # A stopped and continued process gets EINTR from the termios ioctl on macOS only (#397), so the real-pty tests of the foreground check and raw mode, the suspend and dead-terminal
+        # tests of the interactive mode, and scenario 61 (Ctrl+Z, bg, fg against the pinned Pi in tmux) run here as well.
+        if: matrix.shard == 'native'
+        env:
+          # The PiG binary under test is the one built above; the pinned Pi is the source-built oracle that install-oracle linked into extensions/sdk-ts.
+          PIG_PARITY_PIG_BIN: ${{ github.workspace }}/bin/pig
+          PIG_PARITY_PI_BIN: ${{ github.workspace }}/extensions/sdk-ts/node_modules/.bin/pi
+        run: |
+          set -euo pipefail
+          # The scenario's job-control shell must be a current bash: macOS ships 3.2, whose interactive script shell leaves the job in a background process group, so the program stops at its first terminal call.
+          # Only the bash keg goes on PATH (the Homebrew bin directory also holds the image's default node and npm).
+          brew install tmux bash
+          export PATH="$(brew --prefix bash)/bin:$PATH"
+          go test -count=1 -v -timeout 20m -run 'TestStdinInForeground|TestRawModeEntryFromABackgroundGroupSurvivesTheStopAndFg|TestEnterRawModeRetriesAnInterruptedTermiosIoctl|TestRestoreTerminalFromSignalRetriesAnInterruptedIoctl' ./tui
+          go test -count=1 -v -timeout 20m -run 'TestSuspend|TestWriteToAHungUpTerminalExits129|TestRemoteEditorTerminalWrite|TestForegroundCheckFailingWithEIOTakesTheDeadTerminalExit' ./internal/codingagent
+          # A failed scenario leaves the pane and the streams of both programs in its artifacts directory: print them, they are the only evidence of a macOS-only failure.
+          go test -tags=parity -count=1 -v -timeout 20m -run '^TestParity$/^61-suspend-background-resume$' ./test/parity/runner -args -pig-parity.results="$RUNNER_TEMP/parity-61.json" || {
+            find test/parity/artifacts -type f | while read -r f; do echo "::group::$f"; head -c 6000 "$f"; echo; echo "::endgroup::"; done
+            exit 1
+          }
       # A unit that fails does not stop the job: every unit of the job runs, and the step fails if any unit failed.
       - name: Test cmd/pig shards ${{ matrix.shard }}
         # Each cli-N unit runs shard N of automation/ci/test-shard-pattern.sh, as make test-cli runs the shards on Linux: each in its own go test process and timeout.
@@ -903,7 +1939,7 @@ jobs:
           UNITS: ${{ matrix.shard }}
         run: automation/ci/macos-units.sh cli
       - name: Test the extension host units of ${{ matrix.shard }}
-        # Each extension-host-N unit runs its third of the package's tests, split by automation/ci/test-shard-pattern.sh so every test runs in exactly one unit.
+        # Each extension-host-N unit runs shard N of the package's tests, split by automation/ci/test-shard-pattern.sh so every test runs in exactly one unit.
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' && contains(matrix.shard, 'extension-host-') }}
         env:
           UNITS: ${{ matrix.shard }}
@@ -913,11 +1949,60 @@ jobs:
         env:
           UNITS: ${{ matrix.shard }}
         run: automation/ci/macos-units.sh packages
+      - name: Save the npm cache
+        if: ${{ env.CACHE_SAVE == 'true' && steps.cache-npm.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.npm
+          key: node-cache-${{ runner.os }}-${{ runner.arch }}-npm-${{ hashFiles('extensions/sdk-ts/package-lock.json', 'test/parity/interface-extractor/package-lock.json') }}
+      - name: Save the pinned SBCL
+        if: ${{ env.CACHE_SAVE == 'true' && steps.cache-pinned-sbcl.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/pig-sbcl
+          key: sbcl-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('automation/dev/toolchains.lock', 'automation/ci/install-sbcl.sh') }}
+      - name: Save the Pi oracle build
+        if: ${{ env.CACHE_SAVE == 'true' && steps.cache-pi-oracle-build.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/pig-dev/pi-builds
+          key: pi-oracle-${{ runner.os }}-${{ hashFiles('.upstream/pin', 'automation/pin/frozen/**', 'automation/pin/*.py', '.node-version', 'automation/ci/npm-toolchain/package-lock.json') }}
+      - name: Save the Go module cache
+        if: ${{ env.CACHE_SAVE == 'true' && steps.cache-gomod.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/go/pkg/mod
+          key: gomod-${{ runner.os }}-${{ hashFiles('**/go.sum') }}
+      - name: Save the pinned zstd
+        if: ${{ env.CACHE_SAVE == 'true' && steps.cache-pinned-zstd.outcome == 'success' && steps.cache-pinned-zstd.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/pig-zstd
+          key: zstd-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('automation/dev/toolchains.lock', 'automation/ci/install-zstd.sh') }}
+      - name: Save the Cargo registry and test targets
+        if: ${{ matrix.shard != 'native' && env.CACHE_SAVE == 'true' && steps.cache-cargo.outcome == 'success' && steps.cache-cargo.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/Library/Caches/pig-dev/cargo-target
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_VERSION }}-${{ hashFiles('extensions/sdk-rs/Cargo.lock', 'extensions/sdk-rs/Cargo.toml', 'automation/ci/test-warm.sh') }}
+      - name: Keep only the Go build cache entries this job used
+        if: ${{ !cancelled() && steps.age.outcome == 'success' && env.CACHE_SAVE == 'true' }}
+        shell: bash
+        run: automation/ci/gocache-trim.sh trim
+      - name: Save the Go build cache
+        if: ${{ !cancelled() && steps.age.outcome == 'success' && env.CACHE_SAVE == 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/Library/Caches/go-build
+          key: gocache-${{ runner.os }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
 
   android:
     name: Android build
-    needs: [changes]
-    if: needs.changes.outputs.product == 'true' && needs.changes.outputs.run-android == 'true'
+    needs: [changes, bookkeeping]
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.product == 'true' && needs.changes.outputs.skip-unchanged != 'true' && needs.changes.outputs.run-android == 'true' && (needs.bookkeeping.outputs.shards-blocked == 'false' || (needs.changes.outputs.os-parallel == 'true' && needs.bookkeeping.result != 'skipped')) }}
     # Termux runs this binary. The runner image provides the NDK; no hosted
     # runner executes the result, so this builds it with cgo and checks its ELF
     # headers (PIE, /system/bin/linker64, bionic libc) as the release does.
@@ -930,7 +2015,15 @@ jobs:
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version-file: .go-version
-          cache: true
+          cache: false
+      - name: Restore the Go module cache
+        id: cache-gomod
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/go/pkg/mod
+          key: gomod-${{ runner.os }}-${{ hashFiles('**/go.sum') }}
+          restore-keys: |
+            gomod-${{ runner.os }}-
       - name: Build and check the Android binary
         shell: bash
         run: |
@@ -938,7 +2031,13 @@ jobs:
           automation/release/android-binary.sh build -trimpath -o "$RUNNER_TEMP/pig-android" ./cmd/pig
           automation/release/android-binary.sh check "$RUNNER_TEMP/pig-android"
       - name: Vet the Android packages
-        run: CGO_ENABLED=0 GOOS=android GOARCH=arm64 go vet ./...
+        run: CGO_ENABLED=0 GOOS=android GOARCH=arm64 automation/ci/go-vet.sh
+      - name: Save the Go module cache
+        if: ${{ env.CACHE_SAVE == 'true' && steps.cache-gomod.outcome == 'success' && steps.cache-gomod.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/go/pkg/mod
+          key: gomod-${{ runner.os }}-${{ hashFiles('**/go.sum') }}
 
   cache-prune:
     name: Prune superseded caches
@@ -946,9 +2045,10 @@ jobs:
     # evicts by age once it is full. Keeping only the newest entry of each per-commit prefix leaves room for every OS's cache.
     # Caches are scoped to the ref that saved them (a pull request's merge ref, a branch), and a run falls back to its base
     # and default branch, so the newest entry is kept per ref: a newer pull request entry never removes the default branch's.
-    needs: [linux, windows, macos]
+    needs: [changes, linux, windows, macos]
     # A fork's pull request gets a read-only token, so only same-repository events prune.
-    if: ${{ always() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+    # Also skip when an unchanged scheduled run saved no caches.
+    if: ${{ always() && !(github.event_name == 'schedule' && needs.changes.outputs.skip-unchanged == 'true') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -961,7 +2061,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for prefix in gocache-Linux- gocache-Windows- portmap-coverage- golangci-lint-Linux- pi-oracle-Linux- pi-oracle-Windows- pi-oracle-macOS-; do
+          for prefix in gocache-Linux- gocache-Windows- gocache-macOS- golangci-lint-Linux- pi-oracle-Linux- pi-oracle-Windows- pi-oracle-macOS-; do
             gh cache list --repo "$REPO" --key "$prefix" --limit 100 --json id,ref,createdAt \
               --jq 'group_by(.ref)[] | sort_by(.createdAt) | reverse | .[1:][] | .id' |
               while read -r id; do
@@ -969,6 +2069,13 @@ jobs:
                 gh cache delete "$id" --repo "$REPO" || echo "::warning::cache $id could not be deleted"
               done
           done
+          # Each portmap shard keeps its own newest ledger: the eight shards' keys (portmap-coverage-portmap-N-<sha>) share one
+          # prefix, and pruning by that prefix kept one shard's entry and deleted the other seven. Group by key without the sha.
+          gh cache list --repo "$REPO" --key portmap-coverage- --limit 200 --json id,ref,key,createdAt \
+            --jq 'group_by([.ref, (.key | sub("-[0-9a-f]{40}$"; ""))])[] | sort_by(.createdAt) | reverse | .[1:][] | .id' |
+            while read -r id; do
+              gh cache delete "$id" --repo "$REPO" || echo "::warning::cache $id could not be deleted"
+            done
 
   result:
     name: CI result
@@ -982,7 +2089,7 @@ jobs:
     # is label) a pull request's result fails unless this run is the full run
     # on the pull request's current head, so a head that only the light run
     # tested can never satisfy the required check.
-    needs: [changes, docs, dco, preflight, verify, node-runtime, windows, macos, android, node-loader, durable-cf-host]
+    needs: [changes, verdict, bookkeeping, docs, preflight, preflight-platforms, verify, node-runtime, chord, windows, macos, android, node-loader, durable-cf-host, durable-contract]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -993,8 +2100,9 @@ jobs:
       - name: Require every job this change needs
         env:
           EVENT: ${{ github.event_name }}
-          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
           PRODUCT: ${{ needs.changes.outputs.product }}
+          SKIP_UNCHANGED: ${{ needs.changes.outputs.skip-unchanged }}
+          SKIP_REASON: ${{ needs.changes.outputs.skip-reason }}
           FULL: ${{ needs.changes.outputs.full }}
           FULL_REQUIRED: ${{ needs.changes.outputs.full-required }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
@@ -1002,20 +2110,28 @@ jobs:
           REPO: ${{ github.repository }}
           GH_TOKEN: ${{ github.token }}
           RUN_NODE_RUNTIME: ${{ needs.changes.outputs.run-node-runtime }}
+          RUN_CHORD: ${{ needs.changes.outputs.run-chord }}
           RUN_NODE_LOADER: ${{ needs.changes.outputs.run-node-loader }}
           RUN_ANDROID: ${{ needs.changes.outputs.run-android }}
           RUN_DURABLE_CF_HOST: ${{ needs.changes.outputs.run-durable-cf-host }}
+          RUN_DURABLE_CONTRACT: ${{ needs.changes.outputs.run-durable-contract }}
           CHANGES: ${{ needs.changes.result }}
+          VERDICT: ${{ needs.verdict.result }}
+          WINDOWS_PLANNED: ${{ needs.changes.outputs.windows != '[]' }}
+          MACOS_PLANNED: ${{ needs.changes.outputs.macos != '[]' }}
           DOCS: ${{ needs.docs.result }}
-          DCO: ${{ needs.dco.result }}
+          BOOKKEEPING: ${{ needs.bookkeeping.result }}
           VERIFY: ${{ needs.verify.result }}
           NODE_RUNTIME: ${{ needs.node-runtime.result }}
+          CHORD: ${{ needs.chord.result }}
           WINDOWS: ${{ needs.windows.result }}
           MACOS: ${{ needs.macos.result }}
           ANDROID: ${{ needs.android.result }}
           NODE_LOADER: ${{ needs.node-loader.result }}
           DURABLE_CF_HOST: ${{ needs.durable-cf-host.result }}
+          DURABLE_CONTRACT: ${{ needs.durable-contract.result }}
           PREFLIGHT: ${{ needs.preflight.result }}
+          PREFLIGHT_PLATFORMS: ${{ needs.preflight-platforms.result }}
         shell: bash
         run: |
           set -euo pipefail
@@ -1028,10 +2144,29 @@ jobs:
               status=1
             fi
           }
-          product_skip=false; docs_skip=false; dco_skip=false
+          # The pre-flight comes first: a pull request it rejected, or never judged, fails here and no later job ran.
+          # The verdict job runs on every event (outside a pull request it waits for nothing), so it must have succeeded.
+          if [ "$VERDICT" != success ]; then
+            if [ "$EVENT" = pull_request ]; then
+              echo "::error::Pre-flight verdict: $VERDICT; see the pre-flight comment and the preflight status on the pull request"
+            else
+              echo "::error::Pre-flight verdict: $VERDICT; the jobs that wait for it did not run"
+            fi
+            exit 1
+          fi
+          # Every job that spends real minutes waits for bookkeeping, and on main it skips when bookkeeping fails; on a release or
+          # integration branch it still runs, so this message names the failure and the other jobs' own results follow in the log.
+          if [ "$BOOKKEEPING" != success ]; then
+            echo "::error::Bookkeeping: $BOOKKEEPING; the jobs that wait for it did not run, or ran regardless on a release or integration branch or when known-gaps-drift was the only failed gate (see the Bookkeeping job's log)"
+            exit 1
+          fi
+          product_skip=false; docs_skip=false
           [ "$PRODUCT" = false ] && product_skip=true
           [ "$PRODUCT" = true ] && docs_skip=true
-          { [ "$EVENT" != pull_request ] || [ "$PR_AUTHOR" = 'dependabot[bot]' ]; } && dco_skip=true
+          if [ "$EVENT" = schedule ] && [ "$SKIP_UNCHANGED" = true ]; then
+            echo "Scheduled run skipped on unchanged main: ${SKIP_REASON:-already green}"
+            product_skip=true
+          fi
           skip_unless_planned() { # run-output of a job the light run may leave out
             if [ "$product_skip" = true ] || [ "$1" = false ]; then echo true; else echo false; fi
           }
@@ -1055,13 +2190,19 @@ jobs:
           fi
           expect "Changed paths" "$CHANGES" false
           expect "Project documents" "$DOCS" "$docs_skip"
-          expect "DCO" "$DCO" "$dco_skip"
+          expect "Bookkeeping" "$BOOKKEEPING" false
           expect "Linux verification" "$VERIFY" false
           expect "Linux preflight" "$PREFLIGHT" "$product_skip"
+          expect "Linux preflight-platforms" "$PREFLIGHT_PLATFORMS" "$product_skip"
           expect "Node extensions" "$NODE_RUNTIME" "$(skip_unless_planned "$RUN_NODE_RUNTIME")"
-          expect "Windows" "$WINDOWS" "$product_skip"
-          expect "macOS" "$MACOS" "$product_skip"
+          expect "Chord surfaces" "$CHORD" "$(skip_unless_planned "$RUN_CHORD")"
+          # The light run is one runner: all its Windows and macOS rows are queue rows, so it plans none.
+          windows_skip=$product_skip; [ "$WINDOWS_PLANNED" = false ] && windows_skip=true
+          macos_skip=$product_skip; [ "$MACOS_PLANNED" = false ] && macos_skip=true
+          expect "Windows" "$WINDOWS" "$windows_skip"
+          expect "macOS" "$MACOS" "$macos_skip"
           expect "Android" "$ANDROID" "$(skip_unless_planned "$RUN_ANDROID")"
           expect "Node loader" "$NODE_LOADER" "$(skip_unless_planned "$RUN_NODE_LOADER")"
           expect "Durable Cloudflare host" "$DURABLE_CF_HOST" "$(skip_unless_planned "$RUN_DURABLE_CF_HOST")"
+          expect "Durable contract" "$DURABLE_CONTRACT" "$(skip_unless_planned "$RUN_DURABLE_CONTRACT")"
           exit "$status"

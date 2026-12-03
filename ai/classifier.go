@@ -14,11 +14,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"slices"
 	"strconv"
 	"time"
 
 	"github.com/MichaelKinsy/PiG/internal/jsstring"
+	"github.com/MichaelKinsy/PiG/internal/sortx"
 
 	"github.com/MichaelKinsy/PiG/telemetry"
 )
@@ -150,8 +150,10 @@ type ClassifierResult struct {
 	Provider string
 	Model    string
 	Answers  ClassifierAnswers
-	// Usage is the token usage priced at the model's catalog price, when the service reports token counts.
-	Usage        *Usage
+	// Usage is the token usage priced at the model's catalog price, or the billed amount (Cost.TotalFromProvider) when the service reports one, such as OpenRouter.
+	Usage *Usage
+	// ResponseID is the provider-specific response identifier when the service reports one, such as OpenRouter's generation ID.
+	ResponseID   string
 	StopReason   ClassifierStopReason
 	ErrorMessage string
 	Timestamp    int64
@@ -261,7 +263,7 @@ func jsObjectKeyOrder(keys []string) []int {
 			others = append(others, i)
 		}
 	}
-	slices.SortStableFunc(indexes, func(a, b int) int {
+	sortx.Stable(indexes, func(a, b int) int {
 		x, _ := arrayIndexKey(keys[a])
 		y, _ := arrayIndexKey(keys[b])
 		return cmp.Compare(x, y)

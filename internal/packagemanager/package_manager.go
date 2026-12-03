@@ -14,6 +14,8 @@ import (
 	"github.com/MichaelKinsy/PiG/coding/packagecontent"
 	sourceref "github.com/MichaelKinsy/PiG/coding/source"
 	"github.com/MichaelKinsy/PiG/internal/codingagent"
+	"github.com/MichaelKinsy/PiG/internal/noderealpath"
+	"github.com/MichaelKinsy/PiG/internal/resolvepath"
 )
 
 // PackageManager is upstream's PackageManager interface and DefaultPackageManager class (package-manager.ts): it installs, removes and lists the packages named in the user and project settings. CWD is the project directory the sources resolve against.
@@ -25,6 +27,7 @@ type PackageManager struct {
 	// BuiltinExtensions are the names of built-in extensions that Resolve reports as `builtin:<name>` extension resources (upstream's builtinExtensions option).
 	BuiltinExtensions []string
 	progress          ProgressCallback
+	commandOutput     CommandOutput
 }
 
 // PackageManagerOptions is upstream's PackageManagerOptions (package-manager.ts:132-138).
@@ -34,15 +37,22 @@ type PackageManagerOptions struct {
 	SettingsManager *codingagent.SettingsManager
 	// BuiltinExtensions are the names of built-in extensions, resolved as `builtin:<name>` extension resources.
 	BuiltinExtensions []string
+	// CommandOutput is where git and npm output goes while packages are installed, updated, removed or refreshed. The zero value is [CommandOutputInherit] (upstream's commandOutput option, default "inherit").
+	CommandOutput CommandOutput
 }
 
 // NewPackageManager is upstream's `new DefaultPackageManager(options)` (package-manager.ts:821).
 func NewPackageManager(options PackageManagerOptions) *PackageManager {
-	return &PackageManager{CWD: options.CWD, AgentDir: options.AgentDir, SettingsManager: options.SettingsManager, BuiltinExtensions: slices.Clone(options.BuiltinExtensions)}
+	return &PackageManager{CWD: options.CWD, AgentDir: options.AgentDir, SettingsManager: options.SettingsManager, BuiltinExtensions: slices.Clone(options.BuiltinExtensions), commandOutput: options.CommandOutput}
 }
 
 // SetProgressCallback is upstream's setProgressCallback: the callback every later install, remove and update reports to.
 func (m *PackageManager) SetProgressCallback(callback ProgressCallback) { m.progress = callback }
+
+// installOptions are the options of every install this manager runs.
+func (m *PackageManager) installOptions() []InstallOption {
+	return []InstallOption{WithCommandOutput(m.commandOutput)}
+}
 
 func (m *PackageManager) agentDir() string {
 	if m.AgentDir != "" {
@@ -84,7 +94,7 @@ func (m *PackageManager) GetInstalledPath(source, scope string) string {
 
 // Install is upstream's install: it places the package artifacts without recording the source in settings.
 func (m *PackageManager) Install(source string, local bool) error {
-	return InstallPackageArtifacts(m.CWD, m.agentDir(), m.SettingsManager, codingagent.PackageSource{Source: source}, local, m.progress)
+	return InstallPackageArtifacts(m.CWD, m.agentDir(), m.SettingsManager, codingagent.PackageSource{Source: source}, local, m.progress, m.installOptions()...)
 }
 
 // InstallAndPersist is upstream's installAndPersist: install, then record the source in settings.
@@ -170,6 +180,7 @@ func (m *PackageManager) AddSourceToSettings(source string, local bool) (bool, e
 	} else {
 		current = append(current, codingagent.PackageSource{Source: normalized})
 	}
+	// pig divergence (D633): a failed save of the package list is returned, so `pig install` reports it and exits 1; Pi's addSourceToSettings (package-manager.ts:902) cannot fail and `pi install` prints Installed.
 	if local {
 		return true, sm.SetProjectPackages(current)
 	}
@@ -197,13 +208,15 @@ func (m *PackageManager) RemoveSourceFromSettings(source string, local bool) (bo
 	if len(next) == len(current) {
 		return false, nil
 	}
+	// pig divergence (D633): a failed save of the package list is returned, so `pig remove` reports it and exits 1; Pi's removeSourceFromSettings (package-manager.ts:933) cannot fail.
 	if local {
 		return true, sm.SetProjectPackages(next)
 	}
 	return true, sm.SetPackages(next)
 }
 
-// NormalizeSourceForSettings stores local package paths relative to the settings directory, matching upstream.
+// NormalizeSourceForSettings stores a local package path typed relative (`./pkg`, `../pkg`) relative to the settings directory, matching upstream, and
+// one typed absolute (`/abs/pkg`, `~/pkg`, a file:// URL) as typed.
 func (m *PackageManager) NormalizeSourceForSettings(baseDir, source string) string {
 	kind := DetectSourceKind(source)
 	if kind == "npm" && !strings.HasPrefix(strings.TrimSpace(source), "npm:") {
@@ -211,6 +224,10 @@ func (m *PackageManager) NormalizeSourceForSettings(baseDir, source string) stri
 	}
 	if kind != "local" {
 		return source
+	}
+	// pig divergence (D215): Pi records an absolute path relative to the settings directory as spelled at install, which no longer resolves when PIG_HOME is reached through another spelling (#389).
+	if resolvepath.IsAbsolutePackagePath(source) {
+		return resolvepath.Trim(source)
 	}
 	resolved, _ := ResolveLocalPackageRoot(m.CWD, source)
 	rel, err := filepath.Rel(baseDir, resolved)
@@ -307,9 +324,14 @@ func (m *PackageManager) uninstallManagedNPM(source string, local bool) error {
 	if err != nil {
 		return err
 	}
-	installRoot := NpmInstallRoot(m.CWD, m.agentDir(), ref, local)
-	if _, err := os.Stat(installRoot); os.IsNotExist(err) {
+	root := NpmInstallRoot(m.CWD, m.agentDir(), ref, local)
+	if _, err := os.Stat(root); os.IsNotExist(err) {
 		return nil
+	}
+	// npm writes broken nested package-lock.json paths when --prefix goes through a symlink (package-manager.ts uninstallNpm).
+	installRoot, err := noderealpath.Sync(root)
+	if err != nil {
+		return err
 	}
 	command := DefaultNpmCommand(m.SettingsManager)
 	args := append([]string{}, command[1:]...)
@@ -322,22 +344,22 @@ func (m *PackageManager) uninstallManagedNPM(source string, local bool) error {
 	} else {
 		args = append(args, "uninstall", ref.NPMName, "--prefix", installRoot)
 		if manager != "pnpm" {
-			args = append(args, "--legacy-peer-deps")
+			args = append(args, "--legacy-peer-deps", "--no-audit", "--no-fund")
 		}
 	}
 	if ref.NPMRegistry != "" {
 		args = append(args, "--registry", ref.NPMRegistry)
 	}
-	return RunPackageProcess("", command[0], args...)
+	return RunPackageProcess(m.commandOutput, "", command[0], args...)
 }
 
 // Update is upstream's update: it refreshes every configured package that is not pinned, or the packages whose identity matches source.
 func (m *PackageManager) Update(source string) error {
-	cwd, sm, progress := m.CWD, m.SettingsManager, m.progress
+	cwd, sm, progress, output := m.CWD, m.SettingsManager, m.progress, m.commandOutput
 	// update reads configured sources, not installation paths; pinned entries must not run legacy-root lookups.
 	pkgs := m.configuredSources()
 	if source == "" {
-		return updateConfiguredSources(cwd, sm, pkgs, progress)
+		return updateConfiguredSources(cwd, sm, pkgs, progress, output)
 	}
 	// package-manager.ts:1062-1077 resolves the input identity before scanning settings; resolvePath throws for an invalid file: URL.
 	identity, err := PackageSourceIdentityChecked(cwd, source)
@@ -357,10 +379,10 @@ func (m *PackageManager) Update(source string) error {
 	if len(matched) == 0 {
 		return errors.New(noMatchingPackageMessage(source, pkgs))
 	}
-	return updateConfiguredSources(cwd, sm, matched, progress)
+	return updateConfiguredSources(cwd, sm, matched, progress, output)
 }
 
-// CheckForAvailableUpdates queries npm registry and git remotes for updates to installed, unpinned packages with at most five joined workers. It returns a non-nil slice, including when offline or no updates are available.
+// CheckForAvailableUpdates queries npm registry and git remotes for updates to installed, unpinned packages with at most four joined workers. It returns a non-nil slice, including when offline or no updates are available.
 // Mirrors upstream DefaultPackageManager.checkForAvailableUpdates (packages/coding-agent/src/core/package-manager.ts:1186-1253).
 // User-package metadata uses managed storage (D79); trusted project packages use cwd.
 func (m *PackageManager) CheckForAvailableUpdates() []PackageUpdate {

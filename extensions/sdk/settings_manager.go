@@ -65,16 +65,18 @@ func storageCallback(storage SettingsStorage) graphCallback {
 			}
 			lock := &pendingLock{current: make(chan *string, 1), finish: make(chan storageFinish, 1), done: make(chan error, 1)}
 			go func() {
-				lock.done <- storage.WithLock(scope, func(current *string) (*string, error) {
-					lock.current <- current
-					result := <-lock.finish
-					if result.Error != "" {
-						return nil, errors.New(result.Error)
-					}
-					if result.Write {
-						return &result.Text, nil
-					}
-					return nil, nil
+				lock.done <- callbackError("the settings storage's WithLock", func() error {
+					return storage.WithLock(scope, func(current *string) (*string, error) {
+						lock.current <- current
+						result := <-lock.finish
+						if result.Error != "" {
+							return nil, errors.New(result.Error)
+						}
+						if result.Write {
+							return &result.Text, nil
+						}
+						return nil, nil
+					})
 				})
 			}()
 			select {
@@ -362,21 +364,12 @@ func (s SettingsManager) GetHideThinkingBlock() (bool, error) {
 	return graphMethodCall[bool](s.object, "getHideThinkingBlock")
 }
 
-func (s SettingsManager) GetShowCacheMissNotices() (bool, error) {
-	return graphMethodCall[bool](s.object, "getShowCacheMissNotices")
-}
-
 func (s SettingsManager) GetExternalEditorCommand() (string, error) {
 	return graphMethodCall[string](s.object, "getExternalEditorCommand")
 }
 
 func (s SettingsManager) SetHideThinkingBlock(hide bool) error {
 	_, err := graphMethodCall[graphDone](s.object, "setHideThinkingBlock", hide)
-	return err
-}
-
-func (s SettingsManager) SetShowCacheMissNotices(show bool) error {
-	_, err := graphMethodCall[graphDone](s.object, "setShowCacheMissNotices", show)
 	return err
 }
 
@@ -431,15 +424,6 @@ func (s SettingsManager) GetCollapseChangelog() (bool, error) {
 
 func (s SettingsManager) SetCollapseChangelog(collapse bool) error {
 	_, err := graphMethodCall[graphDone](s.object, "setCollapseChangelog", collapse)
-	return err
-}
-
-func (s SettingsManager) GetEnableInstallTelemetry() (bool, error) {
-	return graphMethodCall[bool](s.object, "getEnableInstallTelemetry")
-}
-
-func (s SettingsManager) SetEnableInstallTelemetry(enabled bool) error {
-	_, err := graphMethodCall[graphDone](s.object, "setEnableInstallTelemetry", enabled)
 	return err
 }
 
@@ -732,5 +716,33 @@ func (s SettingsManager) GetWarnings() (map[string]any, error) {
 
 func (s SettingsManager) SetWarnings(warnings map[string]any) error {
 	_, err := graphMethodCall[graphDone](s.object, "setWarnings", warnings)
+	return err
+}
+
+func (s SettingsManager) GetNotices() (map[string]bool, error) {
+	return graphMethodCall[map[string]bool](s.object, "getNotices")
+}
+
+func (s SettingsManager) SetNotice(key string, shown bool) error {
+	_, err := graphMethodCall[graphDone](s.object, "setNotice", key, shown)
+	return err
+}
+
+// GetShowCacheMissNotices returns whether prompt cache miss notices are enabled.
+//
+// Deprecated: use GetNotices()["cacheMisses"] instead; scheduled for removal in 0.9.0.
+func (s SettingsManager) GetShowCacheMissNotices() (bool, error) {
+	notices, err := s.GetNotices()
+	if err != nil {
+		return false, err
+	}
+	return notices["cacheMisses"], nil
+}
+
+// SetShowCacheMissNotices toggles all four transcript notices to match 0.8.0 behavior.
+//
+// Deprecated: use SetNotice(key, show) instead; scheduled for removal in 0.9.0.
+func (s SettingsManager) SetShowCacheMissNotices(show bool) error {
+	_, err := graphMethodCall[graphDone](s.object, "setShowCacheMissNotices", show)
 	return err
 }

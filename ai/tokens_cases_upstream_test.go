@@ -19,9 +19,9 @@ func tokensUpstreamCases() []tokensUpstreamCase {
 		// .upstream/v0.87.1/packages/ai/test/tokens.test.ts:155
 		{"should include token stats when aborted mid-stream", "cerebras", "preferred", "", false, "", false},
 		// .upstream/v0.87.1/packages/ai/test/tokens.test.ts:167
-		{"should include token stats when aborted mid-stream", "cloudflare-workers-ai", "@cf/moonshotai/kimi-k2.6", "", false, "", false},
+		{"should include token stats when aborted mid-stream", "cloudflare-workers-ai", "@cf/zai-org/glm-5.3", "", false, "", false},
 		// .upstream/v0.87.1/packages/ai/test/tokens.test.ts:175
-		{"should include token stats when aborted mid-stream", "cloudflare-ai-gateway", "workers-ai/@cf/moonshotai/kimi-k2.6", "", false, "", false},
+		{"should include token stats when aborted mid-stream", "cloudflare-ai-gateway", "workers-ai/@cf/zai-org/glm-5.3", "", false, "", false},
 		// .upstream/v0.87.1/packages/ai/test/tokens.test.ts:183
 		{"should include token stats when aborted mid-stream", "huggingface", "moonshotai/Kimi-K2.5", "", false, "", false},
 		// .upstream/v0.99.1/packages/ai/test/tokens.test.ts:191 (0.99.1 moved Together to Kimi-K3)
@@ -31,7 +31,7 @@ func tokensUpstreamCases() []tokensUpstreamCase {
 		// .upstream/v0.87.1/packages/ai/test/tokens.test.ts:207
 		{"should include token stats when aborted mid-stream", "zai", "glm-5.2", "", false, "", false},
 		// .upstream/v0.87.1/packages/ai/test/tokens.test.ts:215
-		{"should include token stats when aborted mid-stream", "mistral", "devstral-medium-latest", "", false, "", false},
+		{"should include token stats when aborted mid-stream", "mistral", "mistral-medium-latest", "", false, "", false},
 		// .upstream/v0.87.1/packages/ai/test/tokens.test.ts:223
 		{"should include token stats when aborted mid-stream", "minimax", "MiniMax-M2.7", "", false, "", false},
 		// .upstream/v0.87.1/packages/ai/test/tokens.test.ts:231
@@ -52,6 +52,7 @@ func tokensUpstreamCases() []tokensUpstreamCase {
 		{"should include token stats when aborted mid-stream", "qwen-token-plan", "qwen3.7-max", "", false, "", false},
 		// .upstream/v0.87.1/packages/ai/test/tokens.test.ts:306
 		{"should include token stats when aborted mid-stream", "qwen-token-plan-individual", "qwen3.8-max", "", false, "", false},
+		{"should include token stats when aborted mid-stream", "qwen-token-plan-individual-cn", "qwen3.8-max", "", false, "", false},
 		// .upstream/v0.87.1/packages/ai/test/tokens.test.ts:314
 		{"should include token stats when aborted mid-stream", "qwen-token-plan-cn", "qwen3.7-max", "", false, "", false},
 		// .upstream/v0.87.1/packages/ai/test/tokens.test.ts:326

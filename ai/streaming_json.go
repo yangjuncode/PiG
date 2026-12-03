@@ -16,6 +16,7 @@ import (
 	"unicode/utf8"
 
 	sdkjson "github.com/MichaelKinsy/PiG/extensions/sdk/json"
+	"github.com/MichaelKinsy/PiG/internal/jsonwire"
 	"github.com/MichaelKinsy/PiG/internal/jsstring"
 )
 
@@ -65,7 +66,7 @@ func parseStreamingJsonValueAfterFastPath(input string) (JsonObject, schemaObjec
 	//   3. 都不是完整 JSON → partial-json 宽松解析（见下）。
 	candidates := []string{input, repairJSON(input)}
 	for _, candidate := range candidates {
-		if trimmed := jsstring.Trim(candidate); trimmed != "" && trimmed[0] != '{' && json.Valid([]byte(trimmed)) {
+		if trimmed := jsstring.Trim(candidate); trimmed != "" && trimmed[0] != '{' && jsonwire.Valid(trimmed) {
 			if value, ok := jsonParseValue(trimmed); ok {
 				order, err := readSchemaObjectOrder([]byte(trimmed))
 				if err != nil {
@@ -77,7 +78,7 @@ func parseStreamingJsonValueAfterFastPath(input string) (JsonObject, schemaObjec
 		var strict JsonObject
 		if sdkjson.Unmarshal([]byte(candidate), &strict) != nil {
 			strict = nil
-			if json.Valid([]byte(candidate)) {
+			if jsonwire.Valid(candidate) {
 				// Valid JSON that encoding/json refuses is a number out of float64 range, which JSON.parse reads as an infinity.
 				if value, ok := jsonParseValue(candidate); ok {
 					if object, isObject := value.(map[string]any); isObject {
@@ -121,10 +122,6 @@ type partialJSONParser struct {
 	input string
 	index int
 	order schemaObjectOrder
-	// readBeyond records that a result depended on text after the value it was read from: parseNum's lastIndexOf("e") looks at the whole input.
-	readBeyond bool
-	// strings, when set, resumes the decoding of an unterminated string across calls on a growing input.
-	strings *resumableString
 	// objectProtoNull is the protoNull state of the object parseMembers returned last; parseMembers reads it right after a member value that is an object.
 	objectProtoNull bool
 }
@@ -183,7 +180,7 @@ func jsSubstring(text string, start, end int) string {
 
 // jsonParseValue is JSON.parse on text: JSON grammar, surrounding JSON whitespace allowed, a number out of range read as an infinity.
 func jsonParseValue(text string) (any, bool) {
-	if !json.Valid([]byte(text)) {
+	if !jsonwire.Valid(text) {
 		return nil, false
 	}
 	// sdkjson keeps a lone surrogate escape as one UTF-16 unit, as JSON.parse does. Unmarshal reads a number as
@@ -276,14 +273,6 @@ func (parser *partialJSONParser) parseAny(path string) (any, bool) {
 }
 
 func (parser *partialJSONParser) parseStr() (any, bool) {
-	if parser.strings != nil && parser.strings.start == parser.index {
-		return parser.strings.resume(parser, parser.index)
-	}
-	return parser.parseStrText()
-}
-
-// parseStrText reads the string that begins at parser.index from its whole text.
-func (parser *partialJSONParser) parseStrText() (any, bool) {
 	text := parser.input
 	start := parser.index
 	escape := false
@@ -296,11 +285,6 @@ func (parser *partialJSONParser) parseStrText() (any, bool) {
 		parser.index++
 		value, ok := jsonParseValue(jsSubstring(text, start, parser.index-boolToInt(escape)))
 		return value, ok
-	}
-	if parser.strings != nil && parser.strings.poisoned != start && text[start] == '"' {
-		// An unterminated string is the one a growing input extends next. Like parseStr, the decoder takes the first byte for the opening quote; it resumes only a real one.
-		parser.strings.begin(start)
-		return parser.strings.resume(parser, start)
 	}
 	return parser.unterminatedStr(start, escape)
 }
@@ -327,12 +311,12 @@ func boolToInt(value bool) int {
 func (parser *partialJSONParser) parseObj(path string) (any, bool) {
 	parser.index++
 	parser.skipBlank()
-	return parser.parseMembers(path, map[string]any{}, nil, false, nil)
+	return parser.parseMembers(path, map[string]any{}, nil, false)
 }
 
-// parseMembers reads the members of the object at path from parser.index, adding them to object and keys. onMember, when set, runs after each member that a ',' follows, unless a value read beyond its own text: nothing appended to the input changes that member or the parser state at that point.
-// partial-json assigns obj[key] = value, so a "__proto__" member runs Object.prototype's setter while the object's prototype chain reaches it: null makes the object's prototype null, an object or array replaces the prototype, and any other value is ignored; none of these makes a property. The setter is out of reach once the prototype is null, or is an object whose own chain ends without it (its prototype was set to null, or to such an object) or that holds an own "__proto__" member; a later "__proto__" member is then an ordinary member. An array's chain always reaches the setter. protoNull is that state; it is true on entry when the object was resumed after such a member.
-func (parser *partialJSONParser) parseMembers(path string, object map[string]any, keys []string, protoNull bool, onMember func(object map[string]any, keys []string, protoNull bool)) (any, bool) {
+// parseMembers reads the members of the object at path from parser.index, adding them to object and keys.
+// partial-json assigns obj[key] = value, so a "__proto__" member runs Object.prototype's setter while the object's prototype chain reaches it: null makes the object's prototype null, an object or array replaces the prototype, and any other value is ignored; none of these makes a property. The setter is out of reach once the prototype is null, or is an object whose own chain ends without it (its prototype was set to null, or to such an object) or that holds an own "__proto__" member; a later "__proto__" member is then an ordinary member. An array's chain always reaches the setter. protoNull is that state; it is true on entry when the object was resumed after such a member. Apart from that case a `__proto__` member of streamed tool arguments is dropped, as Pi's parser drops it, and it stays so: it must not reach extension JavaScript as an own key.
+func (parser *partialJSONParser) parseMembers(path string, object map[string]any, keys []string, protoNull bool) (any, bool) {
 	defer func() {
 		parser.objectProtoNull = protoNull
 		if enumerated := unsortedKeyOrder(keys); enumerated != nil {
@@ -392,11 +376,6 @@ func (parser *partialJSONParser) parseMembers(path string, object map[string]any
 		parser.skipBlank()
 		if character, ok := parser.charAt(parser.index); ok && character == ',' {
 			parser.index++
-			// ',' 提交点：成员已完整落定（且值没有向后看），
-			// 增量解析器从这里继续而不必重扫。
-			if onMember != nil && !parser.readBeyond {
-				onMember(object, keys, protoNull)
-			}
 		}
 	}
 	parser.index++
@@ -433,7 +412,6 @@ func (parser *partialJSONParser) parseNum() (any, bool) {
 		if value, ok := jsonParseValue(text); ok {
 			return value, true
 		}
-		parser.readBeyond = true
 		return jsonParseValue(jsSubstring(text, 0, strings.LastIndex(text, "e")))
 	}
 	start := parser.index
@@ -450,11 +428,6 @@ func (parser *partialJSONParser) parseNum() (any, bool) {
 	if literal == "-" {
 		return nil, false
 	}
-	// 数字不完整（如 "1e" 或 "1e+"）：退到最后一个 'e' 前截断
-	// 再解析——partial-json 用 lastIndexOf("e") 恢复出合法前缀。
-	// 该结果依赖整个 input 的最后一个 e，属于"向后看"：记
-	// readBeyond 使增量提交不采纳它。
-	parser.readBeyond = true
 	return jsonParseValue(jsSubstring(text, start, strings.LastIndex(text, "e")))
 }
 

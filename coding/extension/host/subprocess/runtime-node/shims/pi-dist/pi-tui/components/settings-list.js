@@ -1,8 +1,9 @@
 import { fuzzyFilter } from "../fuzzy.js";
-import { getKeybindings } from "../keybindings.js";
+import { getKeybindings, getSelectPageIndex } from "../keybindings.js";
 import { truncateToWidth, visibleWidth, wrapTextWithAnsi } from "../utils.js";
 import { Input } from "./input.js";
 export class SettingsList {
+    capturesViewportInput = true;
     items;
     filteredItems;
     theme;
@@ -166,6 +167,7 @@ export class SettingsList {
         // Main list input handling
         const kb = getKeybindings();
         const displayItems = this.getDisplayItems();
+        const pageIndex = getSelectPageIndex(kb, data, this.selectedIndex, displayItems.length, this.maxVisible);
         if (kb.matches(data, "tui.select.up")) {
             if (displayItems.length === 0)
                 return;
@@ -176,6 +178,11 @@ export class SettingsList {
                 return;
             this.selectedIndex = this.selectedIndex === displayItems.length - 1 ? 0 : this.selectedIndex + 1;
         }
+        else if (pageIndex !== undefined) {
+            if (displayItems.length === 0)
+                return;
+            this.selectedIndex = pageIndex;
+        }
         else if (kb.matches(data, "tui.select.confirm") ||
             (data === " " && (!this.searchEnabled || this.searchInput?.getValue().length === 0))) {
             this.activateItem();
@@ -184,8 +191,12 @@ export class SettingsList {
             this.onCancel();
         }
         else if (this.searchEnabled && this.searchInput) {
+            // Cursor keys leave the query as it is and must not move the selection.
+            const previousQuery = this.searchInput.getValue();
             this.searchInput.handleInput(data);
-            this.applyFilter(this.searchInput.getValue());
+            const query = this.searchInput.getValue();
+            if (query !== previousQuery)
+                this.applyFilter(query);
         }
     }
     getDisplayItems() {
@@ -243,10 +254,11 @@ export class SettingsList {
         this.selectedIndex = 0;
     }
     addHintLine(lines, width) {
+        const kb = getKeybindings();
+        const confirm = [...kb.getKeys("tui.select.confirm"), "space"].join("/");
+        const keysHint = `${confirm} to change · ${kb.getKeys("tui.select.cancel").join("/")} to cancel`;
         lines.push("");
-        lines.push(truncateToWidth(this.theme.hint(this.searchEnabled
-            ? "  Type to search · Enter/Space to change · Esc to cancel"
-            : "  Enter/Space to change · Esc to cancel"), width));
+        lines.push(truncateToWidth(this.theme.hint(this.searchEnabled ? `  Type to search · ${keysHint}` : `  ${keysHint}`), width));
     }
 }
 //# sourceMappingURL=settings-list.js.map

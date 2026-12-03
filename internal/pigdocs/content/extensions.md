@@ -1,5 +1,11 @@
 # PiG extensions
 
+> **Differs from Pi, or easy to get wrong**
+> - Extensions load from `~/.pig/agent/extensions` and a trusted `.pig/extensions`, never from `~/.pi` (D2).
+> - In these folders, only top-level `.ts` or `.js` files, or a folder with an `index.ts` or `index.js`, load. There PiG ignores a `.mjs` file without an error. `pig -e ./file.mjs` loads a `.mjs` file.
+> - An untrusted project loads nothing. With `-p` there is no prompt: pass `--approve` ([project trust](trust.md)).
+> - Pi extensions are TypeScript. In PiG, prefer Go, then Rust, then Python. Lisp is also supported.
+
 PiG extensions are external programs that add tools, commands, events,
 providers, renderers, and UI behavior. PiG hosts them through the current
 subprocess wire. A Piglet Binary can fuse a compatible Go factory, but fused
@@ -7,6 +13,8 @@ behavior must match subprocess behavior.
 
 PiG does not use PigScript, embedded JavaScript, WASM, dynamic Go plugins, or an
 authored extension manifest.
+
+To show one GUI in the terminal and in a web page, mount a view: [Extension views](ui-views.md) (D614).
 
 ## Source forms
 
@@ -20,6 +28,7 @@ Use one standard factory for the language:
 - Rust: `pub fn new_extension() -> Extension` in `src/lib.rs`
 - Python: `def new_extension() -> Extension` in one module
 - Node: one Pi-compatible default export
+- Lisp: `pig:define-extension`, which defines `NEW-EXTENSION` (needs SBCL 2.6.9)
 
 PiG generates the runner. Go, Rust, and Python factories can share a
 language-specific runtime cell. Node factories run in isolated Node processes.
@@ -59,7 +68,7 @@ The preview requires exactly one extension. Use `/reload` after an edit. A
 login remains an extension Resource. Activate it through a Piglet `extensions`
 entry, user extension policy, or `pig -e <path>`. Verify activation by starting
 or reloading through that path and checking the identity name. Keep product
-identities outside Stock Pig and select them through an ordinary Piglet
+identities outside Stock PiG and select them through an ordinary Piglet
 extension entry. See `extension-api.md` for the exact grids, palette,
 validation errors, and SDK calls.
 
@@ -99,7 +108,14 @@ PiG collects extensions from these sources:
 explicit `-e` paths. Project discovery requires trust. Startup and `/reload`
 use the same normalized resolver.
 
-PiG does not discover `~/.pig/extensions`.
+PiG does not discover `~/.pig/extensions`. PiG never reads Pi's `~/.pi/agent/extensions` unless you select Pi's directories (D2, [config](config.md)).
+
+In `~/.pig/agent/extensions` and `.pig/extensions`, PiG loads:
+
+- each top-level `.ts` or `.js` file;
+- each folder that has an `index.ts` or `index.js`, or a `pi.extensions` manifest in its `package.json`.
+
+PiG ignores a `.mjs` file and a `.js` file in a subfolder that has no `index`. The ignored file gives no error, and `pig install <path> --validate-only` can still call it valid. An untrusted project loads nothing from `.pig/extensions`: in a print run (`-p`) there is no prompt, so pass `--approve` or trust the project first ([project trust](trust.md)).
 
 ## Scaffold
 
@@ -124,8 +140,10 @@ Create a standalone:
 pig extension init ./my-extension --lang go --isolated
 ```
 
-Supported scaffold languages are Go, Python, and Rust. The scaffold writes no
+Supported scaffold languages are Go, Python, Rust, and Lisp. The scaffold writes no
 YAML file. PiG stages the matching SDK under the active config root.
+
+For Lisp, `pig extension init ./my-extension --lang lisp` writes `my-extension.asd` and `my-extension.lisp`. The `.lisp` file calls `pig:define-extension` with `:tool`, `:command`, and `:on` forms, and it needs SBCL 2.6.9. Validate it as in the next section.
 
 ## Validation
 
@@ -179,11 +197,13 @@ MB. Later appends use the same bounded path.
 
 ## Reload
 
-`/reload` resolves the same extension inputs as startup and preserves their first-seen order. PiG reuses valid build artifacts, but it constructs a fresh factory and runtime for every configured, embedded, fused, and built-in extension so module and closure state reset as they do in Pi. It starts and validates replacements, checks registration, and publishes the successful set. A failed extension is removed and reported while other extensions load.
+`/reload` resolves the same extension inputs as startup and preserves their first-seen order. PiG reuses valid build artifacts and calls the factory of every configured, embedded, fused, and built-in extension again, so what a factory creates is new. An extension whose source did not change keeps its process: a Go package variable or a Python module variable keeps its value. An edited Go extension runs its new build in a new process (D70; [Go hot reload](go-hot-reload.md)). It starts and validates replacements, checks registration, and publishes the successful set. A failed extension is removed and reported while other extensions load.
 
 ## MCP servers, virtual models and tool exposure
 
 An extension in any supported language can register MCP servers (`registerMcpServer`), virtual models (`registerVirtualModel`) and tools with `exposure`, `namespace`, `annotations`, `outputSchema`, `defaultActive` and `prepareLoadout`, and a tool can call other tools through `ctx.executeTool()`. `prepareLoadout` receives each tool's prompt guidelines (`getPromptGuidelines`); the default system prompt leaves hidden tools out of its tool list and rules, and names no tool in the skills hint when the file reader is hidden. See [MCP servers](mcp.md#extensions), [virtual models](virtual-models.md) and [codemode](codemode.md).
+
+An extension in any supported language can call another extension through the event bus `pi.events`: [Event bus](event-bus.md).
 
 `namespace: { name, description, instructions }` groups related tools, as MCP servers do. Codemode lists a namespace under one heading with its `description`. `instructions` holds longer usage guidance, such as MCP server instructions. It is not listed, and codemode scripts read it with `describeNamespace(name)`. A server config given to `registerMcpServer` accepts the same `description` as an `mcpServers` entry in `mcp.json`.
 
@@ -208,6 +228,8 @@ Run: pig extension upgrade /home/me/.pig/agent/extensions/ask
 A build that also fails on an error that is not an SDK change, in the extension or in another extension of the same packed cell, keeps the plain build message.
 
 `pig extension upgrade [<name|path>...] [--all] [--dry-run] [--summary]` rewrites the extension with the rules in `extensions/sdk/upgrade`. The rules parse and type-check the Go source, edit only the SDK uses they recognize, and format the result with `go/format`. The command copies the original files to `<config root>/state/extension-upgrade/<time>-<name>/` first (`<time>-<name>-2/` and so on when that directory exists), prints a unified diff, rebuilds the extension, and reports one status per extension: `upgraded`, `up to date`, `needs manual changes`, `failed` or `skipped`. `--dry-run` prints the diff and changes nothing. `--summary` prints one line per extension. With no argument, the command upgrades every Go extension that settings, packages, the agent directory and a trusted project directory load.
+
+The type check does not run in the `pig` binary. `pig` builds the program in `extensions/sdk/upgrade/driver` from the SDK it stages, with the Go toolchain that builds the extension, and runs it. The Go build cache keeps the program. The first analysis after a Go or SDK update compiles it, which takes a few seconds on a cold build cache. Later analyses start it in a fraction of a second. The build needs no network.
 
 Before, written for SDK 0.2.0:
 

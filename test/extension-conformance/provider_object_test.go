@@ -16,7 +16,7 @@ import (
 	"github.com/MichaelKinsy/PiG/coding"
 	"github.com/MichaelKinsy/PiG/coding/extension"
 	"github.com/MichaelKinsy/PiG/coding/extension/host/subprocess"
-	"github.com/MichaelKinsy/PiG/internal/coding/pigversion"
+	"github.com/MichaelKinsy/PiG/internal/testenv"
 	"github.com/MichaelKinsy/PiG/test/extension-conformance/testfixture/providerobject"
 )
 
@@ -40,7 +40,7 @@ func TestProviderObjectsAcrossSDKs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, language := range []string{"go", "python", "rust"} {
+	for _, language := range []string{"go", "python", "rust", "lisp"} {
 		placements := []string{"strict", "packed"}
 		if language == "go" {
 			placements = append(placements, "fused")
@@ -56,7 +56,8 @@ func TestProviderObjectsAcrossSDKs(t *testing.T) {
 	}
 }
 
-func testProviderObjectPair(t *testing.T, root, role, language, placement, call string) {
+// startProviderObjectPair loads the native fixture of language in placement with role, applies its queued registrations and returns the production services, the loaded extensions and the reader config.
+func startProviderObjectPair(t *testing.T, root, role, language, placement, call string) (*coding.AgentSessionServices, []extension.Extension, subprocess.ExtConfig, string) {
 	t.Helper()
 	dir := t.TempDir()
 	services, err := coding.CreateAgentSessionServices(coding.CreateAgentSessionServicesOptions{CWD: dir, AgentDir: filepath.Join(dir, "agent")})
@@ -70,6 +71,10 @@ func testProviderObjectPair(t *testing.T, root, role, language, placement, call 
 	host.SetNativeProviderCallback(services.Registry().RegisterNativeProvider)
 	host.SetUIBridge(subprocess.NewUIBridge(nil))
 	owner := subprocess.ExtConfig{Name: "extension-provider-carrier-owner", Source: filepath.Join(root, "test/parity/scenarios/testdata/extension-provider-carrier-owner.mjs"), Enabled: true, Isolation: "strict"}
+	if os.Getenv("CARRIER_REFRESH_AUTH") != "" {
+		// TestProviderObjectReadBackRefreshModelsAuthAcrossSDKs: the Node owner registers its Provider with refreshModelsAuth too.
+		owner.Source = filepath.Join(root, "test/parity/scenarios/testdata/extension-provider-carrier-owner-configured.mjs")
+	}
 	reader := subprocess.ExtConfig{Name: "extension-provider-carrier-remote", Source: filepath.Join(root, "test/parity/scenarios/testdata/extension-provider-carrier-remote.mjs"), Enabled: true, Isolation: "strict"}
 	native := subprocess.ExtConfig{Name: "provider-object-" + language, Source: filepath.Join(root, "test/extension-conformance/testdata/provider-object-"+language), Enabled: true, Isolation: "strict", RuntimeKind: "subprocess", RuntimeLanguage: language, EntrypointKind: "factory"}
 	switch language {
@@ -86,6 +91,10 @@ func testProviderObjectPair(t *testing.T, root, role, language, placement, call 
 		native.Factory = "new_extension"
 		native.SDKName = "pig-sdk"
 		native.Package = "provider-object-rust"
+	case "lisp":
+		native.Factory = "new-extension"
+		native.SDKName = "pig-sdk-lisp"
+		native.Package = "provider-object"
 	}
 	if placement == "packed" {
 		native.Isolation = "shared-ok"
@@ -139,10 +148,18 @@ func testProviderObjectPair(t *testing.T, root, role, language, placement, call 
 	if len(loaded) != len(configs) {
 		t.Fatalf("loaded %d of %d configured providers", len(loaded), len(configs))
 	}
+	applyQueuedRegistrations(host)
 	model := services.ModelRuntime().GetModel("carrier-provider", "carrier-model")
 	if model == nil {
 		t.Fatalf("%s: native provider model missing from host runtime", call)
 	}
+	return services, loaded, reader, dir
+}
+
+func testProviderObjectPair(t *testing.T, root, role, language, placement, call string) {
+	t.Helper()
+	services, loaded, reader, dir := startProviderObjectPair(t, root, role, language, placement, call)
+	model := services.ModelRuntime().GetModel("carrier-provider", "carrier-model")
 	// Pi hands the caller's onPayload, onResponse and onProviderStreamEvent to Provider.stream (model-runtime.ts:671-689, sdk.ts:425-427); the Provider invokes each by name, and onPayload's replacement reaches the Provider.
 	var seen []string
 	var callbacksMu sync.Mutex
@@ -230,19 +247,177 @@ func testProviderObjectPair(t *testing.T, root, role, language, placement, call 
 	}
 }
 
+// pi-mono ai/src/models.ts:204 Provider.refreshModelsAuth, loader.ts:468-475 and model-runtime.ts:928: a Provider object registered with refreshModelsAuth "configured" keeps a stale OAuth login unrefreshed, and its catalog refresh runs without a credential. Every SDK registers the carrier with "configured" (CARRIER_REFRESH_AUTH); a declaration that drops the member falls back to credential mode, which runs the provider's OAuth refresh (rotating the stored login) and hands the refresh the credential.
+// mutation-checked: dropping the member from the host's NativeProviderDeclaration (protocol.go / native_provider.go), from Node's nativeDeclaration, or from any SDK's provider declaration fails that language's subtests.
+func TestProviderObjectRefreshModelsAuthAcrossSDKs(t *testing.T) {
+	root, err := filepath.Abs("../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, language := range []string{"go", "python", "rust", "lisp", "node"} {
+		placements := []string{"strict", "packed"}
+		if language == "go" {
+			placements = append(placements, "fused")
+		}
+		if language == "node" {
+			placements = []string{"strict"}
+		}
+		for _, placement := range placements {
+			t.Run(language+"-"+placement, func(t *testing.T) {
+				t.Setenv("CARRIER_ROLE", "owner")
+				t.Setenv("CARRIER_REFRESH_AUTH", "configured")
+				var services *coding.AgentSessionServices
+				if language == "node" {
+					services = startNodeProviderObject(t)
+				} else {
+					services, _, _, _ = startProviderObjectPair(t, root, "owner", language, placement, "pi.registerProvider(provider)")
+				}
+				stale := ai.Credential{Type: ai.CredentialOAuth, Access: "stale", Refresh: "revoked", Expires: 1}
+				if err := services.Auth().Set("carrier-provider", stale); err != nil {
+					t.Fatal(err)
+				}
+				services.Registry().YieldToRegistrationRefresh(t.Context())
+				result := services.ModelRuntime().Refresh(t.Context(), ai.ModelsRefreshOptions{Providers: []string{"carrier-provider"}, AllowNetwork: new(true), Force: new(true)})
+				if result.Aborted || len(result.Errors) != 0 {
+					t.Fatalf("refresh = %+v", result)
+				}
+				stored, _, err := services.Auth().GetRaw("carrier-provider")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if stored.Access != "stale" {
+					t.Fatalf("stored OAuth access = %q, want the stale login untouched: the OAuth refresh ran", stored.Access)
+				}
+				var refreshed []string
+				for _, candidate := range services.ModelRuntime().GetModels("carrier-provider") {
+					if candidate.ProviderMeta.ProviderID == "carrier-provider" && strings.HasPrefix(candidate.ID, "refreshed") {
+						refreshed = append(refreshed, candidate.ID)
+					}
+				}
+				if len(refreshed) != 1 || !strings.HasSuffix(refreshed[0], "|credential=false") {
+					t.Fatalf("network refresh published %q, want one model from a refresh that received no credential (refresh %+v, catalog %v)", refreshed, result, ids(services.ModelRuntime().GetModels("carrier-provider")))
+				}
+			})
+		}
+	}
+}
+
+func ids(models []*ai.Model) []string {
+	var out []string
+	for _, model := range models {
+		out = append(out, model.ID)
+	}
+	return out
+}
+
+// pi-mono coding-agent model-registry.ts getRegisteredNativeProvider returns the registered Provider object, so an extension reading another extension's
+// provider sees its refreshModelsAuth ("configured" here; undefined for the default). Every SDK registers the carrier with "configured" and reads the Node
+// owner's back, and the Node reader reads every SDK's: the read-back must say "configured", which no language's default reports.
+// mutation-checked: dropping the member from Node's remoteProvider (provider-object.mjs) or from a proxy (Go provider_proxy.go, Python provider.py, Rust proxy.rs, Lisp provider.lisp) fails that reader's subtests.
+func TestProviderObjectReadBackRefreshModelsAuthAcrossSDKs(t *testing.T) {
+	root, err := filepath.Abs("../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	readBack := func(t *testing.T, path string) {
+		t.Helper()
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(data), `"refreshModelsAuth":"configured"`) {
+			t.Fatalf("read-back of the configured Provider = %s, want refreshModelsAuth \"configured\"", data)
+		}
+	}
+	for _, language := range []string{"go", "python", "rust", "lisp"} {
+		placements := []string{"strict", "packed"}
+		if language == "go" {
+			placements = append(placements, "fused")
+		}
+		for _, placement := range placements {
+			for _, role := range []string{"owner", "reader"} {
+				t.Run(language+"-"+role+"-"+placement, func(t *testing.T) {
+					t.Setenv("CARRIER_ROLE", role)
+					t.Setenv("CARRIER_REFRESH_AUTH", "configured")
+					_, loaded, reader, dir := startProviderObjectPair(t, root, role, language, placement, "pi.registerProvider(provider)")
+					path := filepath.Join(dir, "read-back.json")
+					for _, item := range loaded {
+						if item.Name == reader.Name {
+							if err := item.Commands["remote-carrier-probe"].Handler(t.Context(), path); err != nil {
+								t.Fatal(err)
+							}
+						}
+					}
+					readBack(t, path)
+				})
+			}
+		}
+	}
+	t.Run("node-owner-node-reader", func(t *testing.T) {
+		dir := t.TempDir()
+		services, err := coding.CreateAgentSessionServices(coding.CreateAgentSessionServicesOptions{CWD: dir, AgentDir: filepath.Join(dir, "agent")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(services.Close)
+		host := subprocess.NewHost(dir)
+		t.Cleanup(func() { host.Shutdown("done") })
+		host.SetProviderCallbacks(services.Registry().RegisterExtensionProvider, services.Registry().UnregisterProvider)
+		host.SetNativeProviderCallback(services.Registry().RegisterNativeProvider)
+		host.SetUIBridge(subprocess.NewUIBridge(nil))
+		var configs []subprocess.ExtConfig
+		for _, name := range []string{"extension-provider-carrier-owner-configured", "extension-provider-carrier-remote"} {
+			configs = append(configs, subprocess.ExtConfig{Name: name, Source: filepath.Join(root, "test/parity/scenarios/testdata", name+".mjs"), Enabled: true, Isolation: "strict"})
+		}
+		loaded, errs := host.LoadAll(t.Context(), configs)
+		if len(errs) != 0 || len(loaded) != 2 {
+			t.Fatalf("loaded %d of 2 extensions: %v", len(loaded), errs)
+		}
+		path := filepath.Join(dir, "read-back.json")
+		if err := loaded[1].Commands["remote-carrier-probe"].Handler(t.Context(), path); err != nil {
+			t.Fatal(err)
+		}
+		readBack(t, path)
+	})
+}
+
+// startNodeProviderObject loads the Node owner fixture (a TS extension calling pi.registerProvider(provider)) over production services.
+func startNodeProviderObject(t *testing.T) *coding.AgentSessionServices {
+	t.Helper()
+	dir := t.TempDir()
+	services, err := coding.CreateAgentSessionServices(coding.CreateAgentSessionServicesOptions{CWD: dir, AgentDir: filepath.Join(dir, "agent")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(services.Close)
+	host := subprocess.NewHost(dir)
+	t.Cleanup(func() { host.Shutdown("done") })
+	host.SetProviderCallbacks(services.Registry().RegisterExtensionProvider, services.Registry().UnregisterProvider)
+	host.SetNativeProviderCallback(services.Registry().RegisterNativeProvider)
+	host.SetUIBridge(subprocess.NewUIBridge(nil))
+	source, err := filepath.Abs("../parity/scenarios/testdata/extension-provider-carrier-owner-configured.mjs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, errs := host.LoadAll(t.Context(), []subprocess.ExtConfig{{Name: "extension-provider-carrier-owner-configured", Source: source, Enabled: true, Isolation: "strict"}}); len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	applyQueuedRegistrations(host)
+	if services.ModelRuntime().GetModel("carrier-provider", "carrier-model") == nil {
+		t.Fatal("native provider model missing from host runtime")
+	}
+	return services
+}
+
 func providerPeer(t *testing.T, root string, native subprocess.ExtConfig) subprocess.ExtConfig {
 	t.Helper()
 	peer := native
 	peer.Name = "provider-peer"
 	// Owner and reader roles use the same peer source and artifact, but start fresh cells.
-	peer.Source = filepath.Join(fixtureRoot, "provider-peer-"+native.RuntimeLanguage)
+	peer.Source = filepath.Join(sharedSources, "provider-peer-"+native.RuntimeLanguage)
 	write := func(path, content string) {
 		t.Helper()
-		target := filepath.Join(peer.Source, path)
-		if err := os.MkdirAll(filepath.Dir(target), 0700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(target, []byte(content), 0600); err != nil {
+		if err := writeSharedSource(filepath.Join(peer.Source, path), content); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -250,7 +425,11 @@ func providerPeer(t *testing.T, root string, native subprocess.ExtConfig) subpro
 	case "go":
 		peer.ModulePath = "example.com/provider-peer"
 		peer.Package = peer.ModulePath
-		write("go.mod", fmt.Sprintf("module %s\n\ngo 1.26.0\nrequire github.com/MichaelKinsy/PiG/extensions/sdk v%s\nreplace github.com/MichaelKinsy/PiG/extensions/sdk => %s\n", peer.ModulePath, pigversion.PigVersion, filepath.ToSlash(filepath.Join(root, "extensions/sdk"))))
+		sdkVersion, err := testenv.RootSDKRequirement(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		write("go.mod", fmt.Sprintf("module %s\n\ngo 1.26.0\nrequire github.com/MichaelKinsy/PiG/extensions/sdk %s\nreplace github.com/MichaelKinsy/PiG/extensions/sdk => %s\n", peer.ModulePath, sdkVersion, filepath.ToSlash(filepath.Join(root, "extensions/sdk"))))
 		write("extension.go", "package peer\nimport sdk \"github.com/MichaelKinsy/PiG/extensions/sdk\"\nfunc Extension()*sdk.Extension{return sdk.New(\"provider-peer\")}\n")
 	case "python":
 		peer.Package = "provider_peer"
@@ -259,6 +438,9 @@ func providerPeer(t *testing.T, root string, native subprocess.ExtConfig) subpro
 		peer.Package = "provider-peer"
 		write("Cargo.toml", fmt.Sprintf("[package]\nname=\"provider-peer\"\nversion=\"0.1.0\"\nedition=\"2024\"\n[dependencies]\npig-sdk={path=%q}\n", filepath.ToSlash(filepath.Join(root, "extensions/sdk-rs"))))
 		write("src/lib.rs", "pub fn new_extension()->pig_sdk::Extension{pig_sdk::Extension::new(\"provider-peer\")}\n")
+	case "lisp":
+		peer.Package = "provider-peer"
+		write("provider-peer.lisp", "(defpackage \"provider-peer\" (:use \"COMMON-LISP\"))\n(in-package \"provider-peer\")\n(defun new-extension () (pig:make-extension \"provider-peer\"))\n")
 	}
 	return peer
 }

@@ -28,6 +28,7 @@ import (
 	"github.com/MichaelKinsy/PiG/coding/piglet/artifact"
 	"github.com/MichaelKinsy/PiG/coding/piglet/signature"
 	"github.com/MichaelKinsy/PiG/internal/codingagent"
+	"github.com/MichaelKinsy/PiG/internal/frontendpack"
 )
 
 //go:embed piglet.yaml
@@ -56,10 +57,57 @@ func parse(data []byte) *piglet.Piglet {
 		return nil
 	}
 	// pig additive (D92): a strip list alone defines a Piglet Binary's agent.
-	if p.Model == nil && p.SystemPrompt == nil && len(p.Extensions) == 0 && len(p.Skills) == 0 && p.BuiltinTools == nil && p.Discovery == nil && p.Strip.IsEmpty() {
+	if p.Model == nil && p.SystemPrompt == nil && len(p.Extensions) == 0 && len(p.Skills) == 0 && p.BuiltinTools == nil && p.Discovery == nil && p.ContextFiles == "" && p.ViewClient == "" && p.ViewEndpoint == "" && p.Strip.IsEmpty() {
 		return nil
 	}
 	return p
+}
+
+// OverlayBase returns the baked Piglet as the base of an overlay when this Piglet Binary accepts one (every Piglet
+// Binary does unless its Piglet set build.closed), and nil otherwise, including for stock pig. The flag is part of the baked
+// Piglet, so the digest the record and the signed manifest name covers it.
+//
+// pig additive (D202): a Piglet Binary accepts overlay Piglets unless built closed.
+func OverlayBase() *piglet.OverlayBase {
+	if !IsPigletBinary() {
+		return nil
+	}
+	p, err := piglet.ParseBytes(pigletYAML)
+	if err != nil || closed(p) {
+		return nil
+	}
+	// The baked bytes carry no slots; the frontend member is compiled into the executable, so the base names it for extends.remove.slots.
+	if frontendpack.Fused() {
+		p.Slots = &piglet.Slots{Frontend: &piglet.SlotMember{Member: CompiledFrontendMember}}
+	}
+	return &piglet.OverlayBase{Piglet: p, Digest: "sha256:" + hex.EncodeToString(sha256Sum(pigletYAML))}
+}
+
+func closed(p *piglet.Piglet) bool { return p.Build != nil && p.Build.Closed }
+
+// Closed reports whether this executable is a Piglet Binary built with build.closed, or one whose baked Piglet cannot be read
+// (it then accepts nothing). Stock pig is not closed.
+//
+// pig additive (D202): `pig piglet show` names whether a Piglet Binary is closed.
+func Closed() bool {
+	if !IsPigletBinary() {
+		return false
+	}
+	p, err := piglet.ParseBytes(pigletYAML)
+	return err != nil || closed(p)
+}
+
+// CompiledFrontendMember is the member path the base of an overlay gives the frontend compiled into the Binary, which has no
+// directory at run time.
+const CompiledFrontendMember = "compiled-in"
+
+// Name returns the name of the Piglet baked into this Binary, or "" for stock pig.
+func Name() string {
+	record, err := DefaultClosure()
+	if err != nil || record == nil {
+		return ""
+	}
+	return record.Piglet
 }
 
 // DefaultClosure returns the Piglet resolution record baked into this binary,
@@ -159,7 +207,7 @@ func matchManifest(manifest signature.Manifest, record *artifact.Record) error {
 		{"Piglet definition", manifest.PigletDigest, pigletDigest},
 		{"component plan", manifest.ComponentPlanDigest, record.Resolution.ComponentPlan.Digest},
 		{"target", manifest.Target, runtime.GOOS + "/" + runtime.GOARCH},
-		{"Pig version", manifest.PigVersion, coding.PigVersion},
+		{"PiG version", manifest.PigVersion, coding.PigVersion},
 	} {
 		if check.signed != check.actual {
 			return fmt.Errorf("signed Piglet manifest names %s %q, but this binary has %q", check.name, check.signed, check.actual)

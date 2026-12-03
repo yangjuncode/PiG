@@ -24,6 +24,10 @@ type ContextUsageEstimate struct {
 	UsageTokens    int
 	TrailingTokens int
 	LastUsageIndex int // -1 if not found
+	// PromptTokens is the prompt-only context estimate (CalculatePromptTokens(lastUsage) + TrailingTokens),
+	// or equal to Tokens when LastUsageIndex < 0 (pure heuristic estimate).
+	PromptTokens      int
+	PromptUsageTokens int
 }
 
 // CalculateContextTokens computes context tokens from usage stats.
@@ -34,6 +38,13 @@ func CalculateContextTokens(usage ai.Usage) int {
 		return usage.TotalTokens
 	}
 	return usage.Input + usage.Output + usage.CacheRead + usage.CacheWrite
+}
+
+// CalculatePromptTokens computes prompt-only context tokens (input + cacheRead + cacheWrite),
+// excluding completion output tokens. Additive helper; CalculateContextTokens retains Pi parity.
+// pig additive (D664): prompt-only token breakdown leaving CalculateContextTokens unchanged.
+func CalculatePromptTokens(usage ai.Usage) int {
+	return usage.Input + usage.CacheRead + usage.CacheWrite
 }
 
 // EstimateContextTokens estimates context token usage from a message slice.
@@ -76,20 +87,24 @@ func EstimateContextTokens(messages []AgentMessage) ContextUsageEstimate {
 			Tokens:         estimated,
 			TrailingTokens: estimated,
 			LastUsageIndex: -1,
+			PromptTokens:   estimated,
 		}
 	}
 
 	// 精确值只反映到那条消息为止的占用；其后新增的消息靠估算补齐。
 	usageTokens := CalculateContextTokens(*lastUsage)
+	promptUsageTokens := CalculatePromptTokens(*lastUsage)
 	trailing := 0
 	for i := lastUsageIdx + 1; i < len(messages); i++ {
 		trailing += EstimateTokens(messages[i])
 	}
 	return ContextUsageEstimate{
-		Tokens:         usageTokens + trailing,
-		UsageTokens:    usageTokens,
-		TrailingTokens: trailing,
-		LastUsageIndex: lastUsageIdx,
+		Tokens:            usageTokens + trailing,
+		UsageTokens:       usageTokens,
+		TrailingTokens:    trailing,
+		LastUsageIndex:    lastUsageIdx,
+		PromptTokens:      promptUsageTokens + trailing,
+		PromptUsageTokens: promptUsageTokens,
 	}
 }
 

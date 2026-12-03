@@ -1,6 +1,8 @@
 // 中文导读：交互模式布局组件。
 package codingagent
 
+// Ports packages/coding-agent/src/modes/interactive/interactive-mode.ts (working loader, status container and extension dialog layout).
+
 import (
 	"context"
 	"runtime"
@@ -40,7 +42,10 @@ const minExtensionDialogChatLines = 3
 func (m *InteractiveMode) setExtensionDialogViewMode(on bool, dialogLines int) {
 	if !on {
 		m.chatContainer.SetMaxLines(0)
-		m.tuiInst.Render()
+		// Closing the dialog that chose a navigation paints with the navigation (holdFrames).
+		if !m.frameHold {
+			m.tuiInst.Render()
+		}
 		return
 	}
 	available := m.tuiInst.Height() - dialogLines - extensionDialogReservedLines
@@ -56,6 +61,7 @@ func (m *InteractiveMode) onTerminalHeightChange(height int) {
 	if m.opts.SubprocessHost != nil {
 		m.opts.SubprocessHost.NotifyHeight(height)
 	}
+	m.viewClientResized()
 	if dialog := m.shownExtensionDialog(); dialog != nil {
 		m.setExtensionDialogViewMode(true, m.extensionDialogLines(dialog.component))
 	}
@@ -233,10 +239,52 @@ func (c *idleHeapCollector) collect() {
 
 // releaseStartupHeap returns the heap the start left free to the OS, once: the first frame and the startup loads (settings, the model catalog,
 // the resource listings, the grammars) allocate several times what they keep, and the runtime's background scavenger releases the rest
-// slowly. It runs on a background task after the first frame, never on the owner loop, which keeps handling input while the collection runs.
+// slowly. It runs on a background task, never on the owner loop, which keeps handling input while the collection runs.
 // pig additive (D172): the same heap return as the idle collection, once at start.
 func releaseStartupHeap() {
-	debug.FreeOSMemory()
+	returnHeapToOS()
+}
+
+// returnHeapToOS is debug.FreeOSMemory; a test counts the calls.
+var returnHeapToOS = debug.FreeOSMemory
+
+// releaseStartupHeapWhenIdle is the start's heap return (releaseStartupHeap) for a session that has stayed without a run for idleCollectAfter,
+// the wait of the idle collection. A run that begins sooner allocates into the heap the start left free, which a return would have it fault
+// back in page by page, and the idle collection after that run returns what is free then; a run that is active, armed or already collected
+// therefore ends this without a collection, as does a mode that stops first.
+// pig additive (D172): the start's heap return waits like the idle collection does.
+func (m *InteractiveMode) releaseStartupHeapWhenIdle(ctx context.Context) {
+	var stopped <-chan struct{}
+	if ctx != nil {
+		stopped = ctx.Done()
+	}
+	//perf:ok one timer per start
+	timer := time.NewTimer(idleCollectAfter)
+	defer timer.Stop()
+	select {
+	case <-stopped:
+		return
+	case <-timer.C:
+	}
+	if m.turnActive.Load() || m.idleCollectArmed.Load() || m.idleCollector.collects.Load() > 0 {
+		return
+	}
+	releaseStartupHeap()
+}
+
+// releaseSwitchHeap returns the heap a Session replacement or a tree navigation left free to the OS, on a task the mode owns after the new
+// transcript is painted: the replaced Session's entries and the load's buffers are garbage by then, and the runtime's scavenger returns them
+// slowly. One release is queued at a time; a switch that arrives while it runs is covered by it or by the idle collection.
+// pig additive (D172): the same heap return as the one at start, which ran before any switch.
+func (m *InteractiveMode) releaseSwitchHeap() {
+	m.switchHeapReleases.Add(1)
+	if !m.switchHeapRelease.CompareAndSwap(false, true) {
+		return
+	}
+	m.backgroundTasks.Go(func() {
+		defer m.switchHeapRelease.Store(false)
+		releaseStartupHeap()
+	})
 }
 
 func (m *InteractiveMode) tickStatusIndicators(now time.Time) {
@@ -246,9 +294,13 @@ func (m *InteractiveMode) tickStatusIndicators(now time.Time) {
 	if m.statusLine != nil {
 		m.statusLine.Invalidate()
 	}
+	// pig divergence (D652): the compaction line carries the elapsed time and the streamed size; the tick's own clock reading dates it.
+	if m.tickCompactionMessage(now) && m.remoteEditor != nil && m.activeWorkingIndicatorEmbedded {
+		m.reconfigureRemoteEditor()
+	}
 	if indicator := m.activeStatusIndicator; indicator != nil && now.Sub(m.statusLastFrame) >= m.statusFrameInterval() {
 		if len(indicator.Frames) > 1 {
-			indicator.Tick()
+			indicator.TickStep()
 			if m.remoteEditor != nil && m.activeWorkingIndicatorEmbedded {
 				m.reconfigureRemoteEditor()
 			}
@@ -259,8 +311,19 @@ func (m *InteractiveMode) tickStatusIndicators(now time.Time) {
 	}
 	for _, block := range m.bashOrder {
 		if loader := block.Loader(); loader != nil {
-			loader.Tick()
+			loader.TickStep()
 		}
+	}
+	m.renderStatusStep()
+}
+
+// renderStatusStep draws what a status-indicator tick changed. Pi's Loader asks for the frame of every step at once; a TUI that draws a change within a time (the main-screen and alt-screen renderers) gets it within tui.StepFrameDelay, so that a frame the stream asks for in that time draws the step and the tick adds none of its own. Any other TUI draws the tick at once.
+//
+// pig divergence (D619): while frames are being drawn the step's frame waits for a frame drawn for something else, up to min(40 ms, interval/2); a step taken when no frame was drawn in that time asks for its frame at once, as Pi does.
+func (m *InteractiveMode) renderStatusStep() {
+	if ui, ok := m.tuiInst.(tui.FrameWithinRequester); ok {
+		ui.RequestRenderWithin(tui.StepFrameDelay(m.statusFrameInterval()))
+		return
 	}
 	m.tuiInst.Render()
 }

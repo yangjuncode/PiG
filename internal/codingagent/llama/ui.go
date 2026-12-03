@@ -15,6 +15,7 @@ import (
 	"github.com/MichaelKinsy/PiG/internal/jsnumber"
 	"github.com/MichaelKinsy/PiG/internal/jsstring"
 	"github.com/MichaelKinsy/PiG/internal/lazyregexp"
+	"github.com/MichaelKinsy/PiG/internal/sortx"
 	"github.com/MichaelKinsy/PiG/tui"
 	"github.com/MichaelKinsy/PiG/tui/widthx"
 )
@@ -195,8 +196,8 @@ var exactModelPattern = lazyregexp.New(`^[^/` + jsWhitespaceClass + `]+/[^:` + j
 // jsLength mirrors String.prototype.length in UTF-16 code units.
 func jsLength(text string) int { return len(utf16.Encode([]rune(text))) }
 
-// pig divergence (D155): searchPageSize is the visible results and the rows a selection page key moves (SEARCH_PAGE_SIZE of Pi PR #7680's ui.ts).
-const searchPageSize = 10
+// searchMaxVisible is ui.ts SEARCH_MAX_VISIBLE: the visible results and the rows a selection page key moves.
+const searchMaxVisible = 10
 
 const searchingStatus = "Searching Hugging Face…"
 
@@ -215,9 +216,11 @@ type HuggingFaceSearch struct {
 	allResults      []HuggingFaceModel
 	filteredResults []HuggingFaceModel
 	selectedIndex   int
-	query           string
-	status          string
-	debounce        debounceTimer
+	// selectionTouched is whether the user moved the selection since the query last changed.
+	selectionTouched bool
+	query            string
+	status           string
+	debounce         debounceTimer
 	// afterFunc starts the debounce timer: time.AfterFunc, or a manual clock in tests that compare against Pi on a virtual clock.
 	afterFunc     func(d time.Duration, f func()) debounceTimer
 	cancelRequest context.CancelFunc
@@ -254,6 +257,9 @@ func newHuggingFaceSearch(lock *sync.Mutex, requestRender func(), search Hugging
 	return component
 }
 
+// CapturesViewportInput is ui.ts HuggingFaceSearch capturesViewportInput: the search takes the fullscreen viewport keys.
+func (s *HuggingFaceSearch) CapturesViewportInput() bool { return true }
+
 // Render draws the prompt, input, and results. The component reports no
 // dirty state, so its container renders it every frame.
 func (s *HuggingFaceSearch) Render(width int) []string { return s.container.Render(width) }
@@ -263,8 +269,8 @@ func (s *HuggingFaceSearch) Invalidate() { s.container.Invalidate() }
 
 func (s *HuggingFaceSearch) updateResults() {
 	s.results.Clear()
-	start := max(0, min(s.selectedIndex-searchPageSize/2, len(s.filteredResults)-searchPageSize))
-	end := min(start+searchPageSize, len(s.filteredResults))
+	start := max(0, min(s.selectedIndex-searchMaxVisible/2, len(s.filteredResults)-searchMaxVisible))
+	end := min(start+searchMaxVisible, len(s.filteredResults))
 	for index := start; index < end; index++ {
 		model := s.filteredResults[index]
 		details := compactCount(model.Downloads) + " downloads"
@@ -284,7 +290,7 @@ func (s *HuggingFaceSearch) updateResults() {
 	s.requestRender()
 }
 
-func (s *HuggingFaceSearch) filterResults() {
+func (s *HuggingFaceSearch) filterResults(preferredID string) {
 	if s.query != "" {
 		matches := map[string]bool{}
 		for _, model := range tui.FuzzyFilter(s.allResults, s.query, func(model HuggingFaceModel) string { return model.ID }) {
@@ -299,7 +305,15 @@ func (s *HuggingFaceSearch) filterResults() {
 	} else {
 		s.filteredResults = s.allResults
 	}
-	s.selectedIndex = min(s.selectedIndex, max(0, len(s.filteredResults)-1))
+	preferredIndex := -1
+	if preferredID != "" {
+		preferredIndex = slices.IndexFunc(s.filteredResults, func(model HuggingFaceModel) bool { return model.ID == preferredID })
+	}
+	if preferredIndex >= 0 {
+		s.selectedIndex = preferredIndex
+	} else {
+		s.selectedIndex = min(s.selectedIndex, max(0, len(s.filteredResults)-1))
+	}
 	s.updateResults()
 }
 
@@ -318,7 +332,7 @@ func (s *HuggingFaceSearch) scheduleSearch() {
 	s.stopPending()
 	if jsLength(s.query) < 2 {
 		s.status = "Type at least 2 characters"
-		s.filterResults()
+		s.filterResults("")
 		return
 	}
 	if cached, ok := s.cache[strings.ToLower(s.query)]; ok {
@@ -327,11 +341,11 @@ func (s *HuggingFaceSearch) scheduleSearch() {
 		if len(cached) == 0 {
 			s.status = "No GGUF models found"
 		}
-		s.filterResults()
+		s.filterResults("")
 		return
 	}
 	s.status = searchingStatus
-	s.filterResults()
+	s.filterResults("")
 	if s.closed {
 		// Keys that reach a closed search still edit the input and the list, as upstream's do, but start no search: SearchModels has stopped waiting for the pending ones, and a timer added now would outlive it.
 		return
@@ -372,8 +386,13 @@ func (s *HuggingFaceSearch) runSearch(query string) {
 	if err != nil {
 		s.allResults = nil
 		s.status = err.Error()
-		s.filterResults()
+		s.filterResults("")
 		return
+	}
+	// Pi df0d88aac: keep the row the user browsed to while the search was in flight; otherwise the best match shows.
+	selectedID := ""
+	if s.selectionTouched && s.selectedIndex < len(s.filteredResults) {
+		selectedID = s.filteredResults[s.selectedIndex].ID
 	}
 	s.allResults = results
 	s.selectedIndex = 0
@@ -381,7 +400,7 @@ func (s *HuggingFaceSearch) runSearch(query string) {
 	if len(results) == 0 {
 		s.status = "No GGUF models found"
 	}
-	s.filterResults()
+	s.filterResults(selectedID)
 }
 
 func (s *HuggingFaceSearch) close(model string, ok bool) {
@@ -401,19 +420,25 @@ func (s *HuggingFaceSearch) HandleInput(data string) {
 	case keys.Matches(data, tui.KBSelectUp):
 		if len(s.filteredResults) > 0 {
 			s.selectedIndex = (s.selectedIndex - 1 + len(s.filteredResults)) % len(s.filteredResults)
+			s.selectionTouched = true
 			s.updateResults()
 		}
 	case keys.Matches(data, tui.KBSelectDown):
 		if len(s.filteredResults) > 0 {
 			s.selectedIndex = (s.selectedIndex + 1) % len(s.filteredResults)
+			s.selectionTouched = true
 			s.updateResults()
 		}
 	case keys.Matches(data, tui.KBSelectPageUp) || keys.Matches(data, tui.KBSelectPageDown):
-		s.selectedIndex, _ = tui.PageSelectionIndex(keys, data, s.selectedIndex, len(s.filteredResults), searchPageSize)
-		s.updateResults()
+		if len(s.filteredResults) > 0 {
+			s.selectedIndex, _ = tui.GetSelectPageIndex(keys, data, s.selectedIndex, len(s.filteredResults), searchMaxVisible)
+			s.selectionTouched = true
+			s.updateResults()
+		}
 	case keys.Matches(data, tui.KBSelectConfirm):
 		selected := ""
-		if exactModelPattern.MatchString(s.query) {
+		// A typed owner/repository wins only until the user moves the selection to a result.
+		if !s.selectionTouched && exactModelPattern.MatchString(s.query) {
 			selected = s.query
 		} else if s.selectedIndex < len(s.filteredResults) {
 			selected = s.filteredResults[s.selectedIndex].ID
@@ -430,6 +455,7 @@ func (s *HuggingFaceSearch) HandleInput(data string) {
 			return
 		}
 		s.query = query
+		s.selectionTouched = false
 		s.scheduleSearch()
 	}
 }
@@ -460,19 +486,18 @@ func NewLlamaView(requestRender func()) *LlamaView {
 	}
 }
 
-// setContentLocked shows content. capturesSelectPage says the handler moves a selection with tui.select.pageUp and
-// tui.select.pageDown (ui.ts LlamaView.capturesSelectPageInput, Pi PR #7680).
-func (v *LlamaView) setContentLocked(content tui.Component, inputHandler func(string), capturesSelectPage bool) {
+// setContentLocked shows content. capturesViewportInput is the current input handler's capturesViewportInput (ui.ts InputHandler).
+func (v *LlamaView) setContentLocked(content tui.Component, inputHandler func(string), capturesViewportInput bool) {
 	v.progressStop = nil
 	v.showingProgress = false
 	v.content = content
 	v.inputHandler = inputHandler
-	v.captures = capturesSelectPage && inputHandler != nil
+	v.captures = capturesViewportInput && inputHandler != nil
 }
 
-func (v *LlamaView) setContent(content tui.Component, inputHandler func(string), capturesSelectPage bool) {
+func (v *LlamaView) setContent(content tui.Component, inputHandler func(string), capturesViewportInput bool) {
 	v.mu.Lock()
-	v.setContentLocked(content, inputHandler, capturesSelectPage)
+	v.setContentLocked(content, inputHandler, capturesViewportInput)
 	v.mu.Unlock()
 	v.requestRender()
 }
@@ -497,7 +522,7 @@ func (v *LlamaView) showList(list *tui.FilterableList, title string, before []tu
 // ShowModels mirrors LlamaView.showModels.
 func (v *LlamaView) ShowModels(serverURL string, models []LlamaModelInfo) LlamaManagerAction {
 	sorted := slices.Clone(models)
-	slices.SortStableFunc(sorted, func(left, right LlamaModelInfo) int {
+	sortx.Stable(sorted, func(left, right LlamaModelInfo) int {
 		leftLoaded := left.Status.Value == LlamaModelStatusLoaded
 		rightLoaded := right.Status.Value == LlamaModelStatusLoaded
 		if leftLoaded != rightLoaded {
@@ -629,8 +654,8 @@ func (v *LlamaView) updateProgressLocked(state ProgressState) bool {
 	return true
 }
 
-// CapturesSelectPageInput reports that the current view handles tui.select.pageUp and tui.select.pageDown.
-func (v *LlamaView) CapturesSelectPageInput() bool {
+// CapturesViewportInput is ui.ts LlamaView capturesViewportInput: the current input handler's flag.
+func (v *LlamaView) CapturesViewportInput() bool {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	return v.captures
@@ -708,8 +733,8 @@ func RunWithProgress[T any](ui LlamaUi, options RunWithProgressOptions[T]) (valu
 	runCtx, abort := context.WithCancelCause(context.Background())
 	defer abort(nil)
 	var stateMu sync.Mutex
-	state := ProgressState{Title: options.Title, Model: options.Model}
-	state.Message = options.InitialMessage
+	state := ProgressState{Title: options.Title, Model: options.Model,
+		Message: options.InitialMessage}
 	showProgress := func() <-chan struct{} {
 		stateMu.Lock()
 		defer stateMu.Unlock()

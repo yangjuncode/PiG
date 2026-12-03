@@ -241,7 +241,7 @@
       "TestUpstreamCodemodeOptionsAndStore",
       "TestCodemodeTimeoutCancelsARunningNestedCall"
     ],
-    "upstream_reference": "packages/coding-agent/test/suite/agent-session-codemode.test.ts (ported in coding/codemode_session_upstream_test.go: script header, nested calls, options, store, output truncation); packages/coding-agent/src/extensions/codemode/execute.ts:46-66 (ARGS_PREVIEW_CHARS 200, ERROR_PREVIEW_CHARS 500, truncateText slice(0, max - 3) + \"...\") and :231-233 (DEFAULT_MAX_OUTPUT_TOKENS 10_000, CHARS_PER_TOKEN 4), which Pi's tests do not assert",
+    "upstream_reference": "packages/coding-agent/test/suite/agent-session-codemode.test.ts (ported in coding/codemode_session_upstream_test.go and coding/codemode_session_upstream_node_test.go: script header, nested calls, options, store, output truncation); packages/coding-agent/src/extensions/codemode/execute.ts:46-66 (ARGS_PREVIEW_CHARS 200, ERROR_PREVIEW_CHARS 500, truncateText slice(0, max - 3) + \"...\") and :231-233 (DEFAULT_MAX_OUTPUT_TOKENS 10_000, CHARS_PER_TOKEN 4), which Pi's tests do not assert",
     "mutation": "coding/extension/builtin/codemode/execute.go: `argsPreviewChars  = 200` -> `argsPreviewChars  = 201` (TestCodemodeNestedCallPreviewsAndTheDefaultOutputBudget FAIL); coding/extension/builtin/codemode/execute.go: `errorPreviewChars = 500` -> `errorPreviewChars = 501` (TestCodemodeNestedCallPreviewsAndTheDefaultOutputBudget FAIL); coding/extension/builtin/codemode/execute.go: `defaultMaxOutputTokens = 10_000` -> `defaultMaxOutputTokens = 10_001` (TestCodemodeNestedCallPreviewsAndTheDefaultOutputBudget FAIL); coding/extension/builtin/codemode/execute.go: `if count+width > maxChars-3 {` -> `if count+width > maxChars-2 {` (TestCodemodeNestedCallPreviewsAndTheDefaultOutputBudget FAIL); coding/extension/builtin/codemode/execute.go: `title := \"Script failed\"` -> `title := \"Script failure\"` (TestCodemodeTimeoutCancelsARunningNestedCall, TestUpstreamAgentSessionCodemodeTool, TestUpstreamCodemodeOptionsAndStore FAIL); coding/extension/builtin/codemode/execute.go: `IsError: !result.OK,` -> `IsError: false,` (TestCodemodeTimeoutCancelsARunningNestedCall, TestUpstreamAgentSessionCodemodeTool, TestUpstreamCodemodeOptionsAndStore FAIL); compiled test FAIL (go test -overlay without -cover), baseline PASS"
   },
   {
@@ -303,14 +303,14 @@
   },
   {
     "upstream": "packages/ai/scripts/hydrate-model-catalog.ts",
-    "package": "./cmd/check-model-data",
+    "package": "./internal/modelgen/modeldata",
     "tests": [
       "TestHydrateModelCatalogUpstream",
       "TestGroupProviderModelDataRejectsDuplicates",
       "TestHydrateModelCatalogStampsTheEpochGeneratedAt"
     ],
     "upstream_reference": "packages/ai/test/model-data-validation.test.ts:82- (published model catalog hydration: deterministic output, grouping by API keyed type:id, validate-only keeps data, incomplete catalogs and invalid api/provider/cost keep the current data); packages/ai/scripts/hydrate-model-catalog.ts; groupProviderModelData in packages/ai/scripts/model-data.ts",
-    "mutation": "cmd/check-model-data/hydrate.go: `if validateOnly { ⏎ \t\treturn nil ⏎ \t}` -> `if false { ⏎ \t\treturn nil ⏎ \t}` (TestHydrateModelCatalogUpstream, TestHydrateModelCatalogUpstream/validates_without_replacing_existing_data FAIL); cmd/check-model-data/hydrate.go: `|| len(raws) == 0 {` -> `{` (TestHydrateModelCatalogUpstream, TestHydrateModelCatalogUpstream/rejects_incomplete_catalogs_without_replacing_existing_data:_{\"test-provider\":[]} FAIL); cmd/check-model-data/hydrate.go: `if seen[identity] {` -> `if false {` (TestGroupProviderModelDataRejectsDuplicates FAIL); cmd/check-model-data/hydrate.go: `identity := model.Type + \":\" + model.ID` -> `identity := model.ID` (TestHydrateModelCatalogUpstream, TestHydrateModelCatalogUpstream/hydrates_a_clean_checkout_deterministically_without_changing_generated_TypeScript, TestHydrateModelCatalogUpstream/groups_models_by_API_and_keys_them_by_type_and_id FAIL); cmd/check-model-data/hydrate.go: `\"1970-01-01T00:00:00.000Z\"` -> `\"1970-01-01T00:00:01.000Z\"` (TestHydrateModelCatalogStampsTheEpochGeneratedAt FAIL); compiled test FAIL (go test -overlay without -cover), baseline PASS"
+    "mutation": "internal/modelgen/modeldata/hydrate.go: `if validateOnly { ⏎ \t\treturn nil ⏎ \t}` -> `if false { ⏎ \t\treturn nil ⏎ \t}` (TestHydrateModelCatalogUpstream, TestHydrateModelCatalogUpstream/validates_without_replacing_existing_data FAIL); internal/modelgen/modeldata/hydrate.go: `|| len(raws) == 0 {` -> `{` (TestHydrateModelCatalogUpstream, TestHydrateModelCatalogUpstream/rejects_incomplete_catalogs_without_replacing_existing_data:_{\"test-provider\":[]} FAIL); internal/modelgen/modeldata/hydrate.go: `if seen[identity] {` -> `if false {` (TestGroupProviderModelDataRejectsDuplicates FAIL); internal/modelgen/modeldata/hydrate.go: `identity := model.Type + \":\" + model.ID` -> `identity := model.ID` (TestHydrateModelCatalogUpstream, TestHydrateModelCatalogUpstream/hydrates_a_clean_checkout_deterministically_without_changing_generated_TypeScript, TestHydrateModelCatalogUpstream/groups_models_by_API_and_keys_them_by_type_and_id FAIL); internal/modelgen/modeldata/hydrate.go: `\"1970-01-01T00:00:00.000Z\"` -> `\"1970-01-01T00:00:01.000Z\"` (TestHydrateModelCatalogStampsTheEpochGeneratedAt FAIL); compiled test FAIL (go test -overlay without -cover), baseline PASS"
   },
   {
     "upstream": "packages/ai/src/auth/oauth/callback-server.ts",
@@ -384,7 +384,7 @@
     "package": "./internal/codingagent",
     "tests": [
       "TestFirstTimeSetupLogoIsThePigHeadAndPreviewsTheSprite",
-      "TestFirstTimeSetupThemePreviewAndEscSkip",
+      "TestFirstTimeSetupOmitsThemePickerAndCancelsOnEsc",
       "TestFirstTimeSetupSpriteStepListsExtensionSpritesAndSubmits",
       "TestShowFirstTimeSetupSavesTheChoiceBeforeTheTUI",
       "TestShowFirstTimeSetupSkipSavesNothing",
@@ -400,11 +400,19 @@
     "upstream": "packages/coding-agent/src/extensions/mcp/oauth.ts",
     "package": "./coding/mcpext",
     "tests": [
-      "TestResponseFromRedirectURLMessagesAndOrder",
-      "TestResponseFromRedirectURLTrimsLikeJavaScript",
       "TestMCPOAuthCIMDUsesPisDocumentWhenAuthorizationResponsesNameTheirIssuer",
       "TestMCPOAuthCIMDUsesADocumentAndCallbackPathSpecificToTheMCPServerWithoutTheIssParameter",
       "TestMCPOAuthCIMDReplacesARegisteredClientWhenSwitchingToTheDocument"
+    ],
+    "upstream_reference": "packages/coding-agent/test/mcp-oauth-refresh.test.ts; packages/coding-agent/test/mcp-oauth-store.test.ts; packages/coding-agent/src/extensions/mcp/oauth.ts (REFRESH_SKEW_MS 30s, REFRESH_REQUEST_TIMEOUT_MS, REFRESH_LOCK_STALE_MS 20s, REFRESH_LOCK_WAIT_MS 25s, REFRESH_LOCK_RETRY_MS, redirect URL validation messages, client metadata URL)",
+    "mutation": "TestResponseFromRedirectURLMessagesAndOrder/empty_code: `errors.New(\"The redirect URL does not contain an authorization code\")` -> `errors.New(\"The redirect URL has no authorization code\")` (TestResponseFromRedirectURLMessagesAndOrder, TestResponseFromRedirectURLMessagesAndOrder/missing_code, TestResponseFromRedirectURLMessagesAndOrder/empty_code FAIL); TestResponseFromRedirectURLMessagesAndOrder/not_a_URL: `errors.New(\"Expected the full redirect URL from the browser address bar\")` -> `errors.New(\"Expected the redirect URL\")` (TestResponseFromRedirectURLTrimsLikeJavaScript, TestResponseFromRedirectURLMessagesAndOrder, TestResponseFromRedirectURLMessagesAndOrder/not_a_URL FAIL); TestResponseFromRedirectURLMessagesAndOrder/state_wins_over_a_missing_code: `errors.New(\"The redirect URL belongs to a different sign-in\")` -> `errors.New(\"The redirect URL is for a different sign-in\")` (TestResponseFromRedirectURLMessagesAndOrder, TestResponseFromRedirectURLMessagesAndOrder/wrong_state, TestResponseFromRedirectURLMessagesAndOrder/missing_state FAIL); TestMCPOAuthCIMDReplacesARegisteredClientWhenSwitchingToTheDocument: `clientMetadataBaseURL = \"https://pi.dev/oauth\"` -> `clientMetadataBaseURL = \"https://pi.dev/oauth2\"` (TestMCPOAuthCIMDUsesPisDocumentWhenAuthorizationResponsesNameTheirIssuer, TestMCPOAuthCIMDUsesADocumentAndCallbackPathSpecificToTheMCPServerWithoutTheIssParameter, TestMCPOAuthCIMDReplacesARegisteredClientWhenSwitchingToTheDocument FAIL); compiled test FAIL (go test -overlay without -cover), baseline PASS"
+  },
+  {
+    "upstream": "packages/coding-agent/src/extensions/mcp/oauth.ts",
+    "package": "./mcp/oauth",
+    "tests": [
+      "TestResponseFromRedirectURLMessagesAndOrder",
+      "TestResponseFromRedirectURLTrimsLikeJavaScript"
     ],
     "upstream_reference": "packages/coding-agent/test/mcp-oauth-refresh.test.ts; packages/coding-agent/test/mcp-oauth-store.test.ts; packages/coding-agent/src/extensions/mcp/oauth.ts (REFRESH_SKEW_MS 30s, REFRESH_REQUEST_TIMEOUT_MS, REFRESH_LOCK_STALE_MS 20s, REFRESH_LOCK_WAIT_MS 25s, REFRESH_LOCK_RETRY_MS, redirect URL validation messages, client metadata URL)",
     "mutation": "TestResponseFromRedirectURLMessagesAndOrder/empty_code: `errors.New(\"The redirect URL does not contain an authorization code\")` -> `errors.New(\"The redirect URL has no authorization code\")` (TestResponseFromRedirectURLMessagesAndOrder, TestResponseFromRedirectURLMessagesAndOrder/missing_code, TestResponseFromRedirectURLMessagesAndOrder/empty_code FAIL); TestResponseFromRedirectURLMessagesAndOrder/not_a_URL: `errors.New(\"Expected the full redirect URL from the browser address bar\")` -> `errors.New(\"Expected the redirect URL\")` (TestResponseFromRedirectURLTrimsLikeJavaScript, TestResponseFromRedirectURLMessagesAndOrder, TestResponseFromRedirectURLMessagesAndOrder/not_a_URL FAIL); TestResponseFromRedirectURLMessagesAndOrder/state_wins_over_a_missing_code: `errors.New(\"The redirect URL belongs to a different sign-in\")` -> `errors.New(\"The redirect URL is for a different sign-in\")` (TestResponseFromRedirectURLMessagesAndOrder, TestResponseFromRedirectURLMessagesAndOrder/wrong_state, TestResponseFromRedirectURLMessagesAndOrder/missing_state FAIL); TestMCPOAuthCIMDReplacesARegisteredClientWhenSwitchingToTheDocument: `clientMetadataBaseURL = \"https://pi.dev/oauth\"` -> `clientMetadataBaseURL = \"https://pi.dev/oauth2\"` (TestMCPOAuthCIMDUsesPisDocumentWhenAuthorizationResponsesNameTheirIssuer, TestMCPOAuthCIMDUsesADocumentAndCallbackPathSpecificToTheMCPServerWithoutTheIssParameter, TestMCPOAuthCIMDReplacesARegisteredClientWhenSwitchingToTheDocument FAIL); compiled test FAIL (go test -overlay without -cover), baseline PASS"
@@ -448,18 +456,18 @@
     "upstream": "packages/coding-agent/src/core/tools/renderers/edit.ts",
     "package": "./internal/codingagent",
     "tests": [
-      "TestBuiltInRenderersMatchPi104"
+      "TestBuiltInRenderersMatchPi"
     ],
-    "upstream_reference": "packages/coding-agent/src/core/tools/renderers/edit.ts renderCall and renderResult rows for every committed probe case (internal/codingagent/testdata/pi104-render-probe, recorded from Pi 1.0.4's built renderers)",
+    "upstream_reference": "packages/coding-agent/src/core/tools/renderers/edit.ts renderCall and renderResult rows for every committed probe case (internal/codingagent/testdata/pi-render-probe, recorded from Pi 1.0.4's built renderers)",
     "mutation": "internal/codingagent/tool_builtin_renderers.go: token = \"toolSuccessBg\" -> \"toolPendingBg\" in editRenderCall; compiled test FAIL, baseline PASS"
   },
   {
     "upstream": "packages/coding-agent/src/core/tools/renderers/write.ts",
     "package": "./internal/codingagent",
     "tests": [
-      "TestBuiltInRenderersMatchPi104"
+      "TestBuiltInRenderersMatchPi"
     ],
-    "upstream_reference": "packages/coding-agent/src/core/tools/renderers/write.ts renderCall and renderResult rows for every committed probe case (internal/codingagent/testdata/pi104-render-probe, recorded from Pi 1.0.4's built renderers)",
+    "upstream_reference": "packages/coding-agent/src/core/tools/renderers/write.ts renderCall and renderResult rows for every committed probe case (internal/codingagent/testdata/pi-render-probe, recorded from Pi 1.0.4's built renderers)",
     "mutation": "internal/codingagent/tool_builtin_renderers.go: \"[invalid content arg - expected string]\" -> \"[invalid content arg]\" in writeRenderCall; compiled test FAIL, baseline PASS"
   },
   {

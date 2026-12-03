@@ -78,8 +78,9 @@ func jsArithmetic(object map[string]any, key string) float64 {
 
 // CalculateCost is pi-ai's calculateCost: it prices usage at the model's per-million-token rates and stores the result in usage["cost"] (an object the caller supplies, as in
 // Pi), which it also returns. The rates are the model's cost, or those of the tier with the highest inputTokensAbove that the request's input (input, cacheRead and cacheWrite
-// tokens) exceeds. Cache writes that usage["cacheWrite1h"] reports are charged at twice the input rate. Numbers are float64 (an int or json.Number is not read: decode with
-// the SDK's JSON decoder). usage["cost"] that is not an object is a TypeError in Pi and an error here.
+// tokens) exceeds. Cache writes that usage["cacheWrite1h"] reports are charged at twice the input rate. When model["cost"]["imageOutput"] is set, up to usage["output"] image
+// output tokens (usage["imageOutput"], or all output tokens when omitted) are charged at that rate and the rest of output at output. Numbers are float64 (an int or json.Number
+// is not read: decode with the SDK's JSON decoder). usage["cost"] that is not an object is a TypeError in Pi and an error here.
 func CalculateCost(model, usage map[string]any) (map[string]any, error) {
 	cost, ok := usage["cost"].(map[string]any)
 	if !ok {
@@ -105,10 +106,23 @@ func CalculateCost(model, usage map[string]any) (map[string]any, error) {
 	}
 	cacheWrite := jsArithmetic(usage, "cacheWrite")
 	shortWrite := cacheWrite - longWrite
+	// Image models price image tokens at imageOutput and the rest of output at output. Without the
+	// provider's split, all output counts as image tokens: the image price never undercharges.
+	outputTokens := jsArithmetic(usage, "output")
+	imageRate := 0.0
+	imageTokens := 0.0
+	if value, present := modelCost["imageOutput"]; present && value != nil {
+		imageRate = jsNumber(value)
+		usageImageOutput := outputTokens
+		if imgVal, ok := usage["imageOutput"]; ok && imgVal != nil {
+			usageImageOutput = jsNumber(imgVal)
+		}
+		imageTokens = math.Min(outputTokens, usageImageOutput)
+	}
 	rateInput, rateOutput, rateCacheRead, rateCacheWrite := jsNumber(rates["input"]), jsNumber(rates["output"]), jsNumber(rates["cacheRead"]), jsNumber(rates["cacheWrite"])
 	// float64(...) stops the compiler from fusing a multiply and an add into one rounding, which JavaScript never does.
 	input := float64(float64(rateInput/1000000) * jsArithmetic(usage, "input"))
-	output := float64(float64(rateOutput/1000000) * jsArithmetic(usage, "output"))
+	output := (float64(rateOutput*float64(outputTokens-imageTokens)) + float64(imageRate*imageTokens)) / 1000000
 	cacheReadCost := float64(float64(rateCacheRead/1000000) * jsArithmetic(usage, "cacheRead"))
 	cacheWriteCost := (float64(rateCacheWrite*shortWrite) + float64(float64(rateInput*2)*longWrite)) / 1000000
 	cost["input"], cost["output"], cost["cacheRead"], cost["cacheWrite"] = input, output, cacheReadCost, cacheWriteCost
@@ -253,10 +267,11 @@ var (
 	overflowPatterns = lazyEach(
 		`prompt (?:is )?too long`,
 		`prompt exceeds max length`,
-		`request_too_large`,
+		`(?:^|[^a-z0-9_])request_too_large(?:[^a-z0-9_]|$)`,
 		`input is too long for requested model`,
 		`exceeds the context window`,
 		`exceeds (?:the )?(?:model'?s )?maximum context length(?: of [\d,]+ tokens?|\s*\([\d,]+\))`,
+		`context window exceeded`,
 		`input token count.*exceeds the maximum`,
 		`maximum prompt length is \d+`,
 		`reduce the length of the messages`,
@@ -298,6 +313,7 @@ var (
 		`subscription_sharing_usage_limit_exceeded`,
 		// Sign in with ChatGPT on a ChatGPT Business plan: a usage limit set by the workspace admin. Only the admin can raise it.
 		`subscription_sharing_workplace_individual_usage_limit_exceeded`,
+		`"code"\s*:\s*"?1308([^0-9]|$)`,
 	)
 	retryableProviderErrorPattern = lazyAlternation(
 		`overloaded`,
@@ -305,15 +321,27 @@ var (
 		`servers are currently busy`,
 		`currently experiencing high demand`,
 		`model is at capacity`,
+		// Pi a00a5048d: queue admission ceiling.
+		// upstream: packages/ai/src/utils/retry.ts:RETRYABLE_PROVIDER_ERROR_PATTERN
+		`admission ceiling`,
 		`rate.?limit`,
 		`too many requests`,
-		// Status codes must not be part of a longer word or number, e.g. a request id or byte count (#11057). Pi spells it (?<![a-z0-9])(?:429|500|502|503|504|520|524)(?![a-z0-9]);
+		`rate increased too quickly`,
+		// Status codes must not be part of a longer word or number, e.g. a request id or byte count (#11057). Pi spells it (?<![a-z0-9])(?:429|500|502|503|504|520|524|525)(?![a-z0-9]);
 		// RE2 has no lookaround, so the neighbours are matched, which a boolean test cannot tell apart.
-		`(?:^|[^a-z0-9])(?:429|500|502|503|504|520|524)(?:[^a-z0-9]|$)`,
+		// Pi fb62c069b: Cloudflare HTTP 525 (SSL handshake failed).
+		// upstream: packages/ai/src/utils/retry.ts:RETRYABLE_PROVIDER_ERROR_PATTERN
+		`(?:^|[^a-z0-9])(?:429|500|502|503|504|520|524|525)(?:[^a-z0-9]|$)`,
 		`service.?(?:is.?)?(?:temporarily.?)?unavailable`,
+		// Pi 25190b72c (#12227): gateway temporary provider unavailability.
+		// upstream: packages/ai/src/utils/retry.ts:RETRYABLE_PROVIDER_ERROR_PATTERN
+		`provider.?(?:is.?)?temporarily.?unavailable`,
 		`server.?error`,
 		`internal.?error`,
 		`provider.?returned.?(?:an.?)?error`,
+		// Pi a00a5048d: Anthropic streaming api_error event without HTTP status.
+		// upstream: packages/ai/src/utils/retry.ts:RETRYABLE_PROVIDER_ERROR_PATTERN
+		`"type"\s*:\s*"api_error"`,
 		`exceeded request buffer limit while retrying upstream`,
 		`unable to forward upstream`,
 		`upstream.?request.?failed`,
@@ -324,10 +352,18 @@ var (
 		`connection.?error`,
 		`connection.?refused`,
 		`connection.?lost`,
+		// Pi 9b88b94e2 (#12064), a00a5048d: a gateway's mid-stream drop, e.g. "Connection closed.".
+		`connection.?closed`,
 		`other side closed`,
 		`fetch failed`,
 		`request to \S+ failed, reason:`,
 		`getaddrinfo`,
+		// Pi 4699b5b26 (#12128): bare Node socket error codes, e.g. "read ECONNRESET", "write EPIPE", or "connect ETIMEDOUT 1.2.3.4:443", not part of a longer identifier.
+		// Pi spells it (?<![a-z0-9_])(?:ECONNRESET|ECONNABORTED|ECONNREFUSED|ETIMEDOUT|EPIPE)(?![a-z0-9_]); RE2 has no lookaround, so the neighbours are matched.
+		// upstream: packages/ai/src/utils/retry.ts:RETRYABLE_PROVIDER_ERROR_PATTERN
+		`(?:^|[^a-z0-9_])(?:ECONNRESET|ECONNABORTED|ECONNREFUSED|ETIMEDOUT|EPIPE)(?:[^a-z0-9_]|$)`,
+		// upstream: packages/ai/src/utils/retry.ts:RETRYABLE_PROVIDER_ERROR_PATTERN
+		`connection reset by peer`,
 		`ENOTFOUND`,
 		`EAI_AGAIN`,
 		`upstream.?connect`,
@@ -339,20 +375,43 @@ var (
 		`terminated`,
 		`websocket.?closed`,
 		`websocket.?error`,
+		// Codex 60-minute WebSocket lifetime limit, as code `websocket_connection_limit_reached` or as text "Responses websocket connection limit reached" (#12124, Pi bb1a2b3542b5).
+		// upstream: packages/ai/src/utils/retry.ts:RETRYABLE_PROVIDER_ERROR_PATTERN
+		`websocket.?connection.?limit.?reached`,
 		`ended without`,
 		`stream ended before message_stop`,
 		`stream ended before a terminal response event`,
 		`http2 request did not get a response`,
+		// Pi a00a5048d: OpenAI-compatible finish_reason: error and OpenRouter empty/incomplete responses.
+		// upstream: packages/ai/src/utils/retry.ts:RETRYABLE_PROVIDER_ERROR_PATTERN
+		`provider finish_reason: error`,
+		// upstream: packages/ai/src/utils/retry.ts:RETRYABLE_PROVIDER_ERROR_PATTERN
+		`returned an empty response`,
+		// upstream: packages/ai/src/utils/retry.ts:RETRYABLE_PROVIDER_ERROR_PATTERN
+		`stopped before completing the response`,
 		// Codex CLI mid-stream disconnect, relayed by proxies that wrap the Codex CLI, e.g. "stream disconnected before completion: stream closed before response.completed" (#11057).
 		`stream disconnected before completion`,
+		// Magpie gateway relaying a dropped upstream Anthropic stream (#11879, Pi 566344046).
+		`cut short after the reply had begun`,
+		// Pi 25190b72c (#12227): gateway mid-stream SSE error frames without a status code.
+		// upstream: packages/ai/src/utils/retry.ts:RETRYABLE_PROVIDER_ERROR_PATTERN
+		`ended the response before it was complete`,
+		// upstream: packages/ai/src/utils/retry.ts:RETRYABLE_PROVIDER_ERROR_PATTERN
+		`connection to the provider was reset`,
+		// upstream: packages/ai/src/utils/retry.ts:RETRYABLE_PROVIDER_ERROR_PATTERN
+		`reported a failure while generating the response`,
 		`pending stream has been canceled`,
 		`retry delay`,
 		`you can retry your request`,
 		`try your request again`,
 		`please retry your request`,
+		// Pi a00a5048d: recursive "Repeat the request later".
+		// upstream: packages/ai/src/utils/retry.ts:RETRYABLE_PROVIDER_ERROR_PATTERN
+		`repeat the request later`,
 		`ResourceExhausted`,
 		`subscription_sharing_usage_unavailable`,
 		`subscription_sharing_user_unavailable`,
+		`provider stopped with: error`,
 	)
 )
 

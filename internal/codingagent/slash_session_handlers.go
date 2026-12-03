@@ -375,23 +375,35 @@ func treeNavigateWithSummarize(sc *SlashContext, entryID string) error {
 	// no summary through the same result handling as a chosen "No summary".
 	skipPrompt := sc.SettingsManager != nil && sc.SettingsManager.GetBranchSummarySettings().SkipPrompt
 
+	// pig divergence (D270): the frames of the prompt's close are held.
+	// The frames of a dialog's close are held when its choice leads to the navigation, so the first frame after the choice is the fork
+	// point (navigateTree). Cancelling a dialog, or choosing the custom prompt, shows the next dialog or the tree at once.
+	holdFor := func(holds func(choice string) bool) {
+		if sc.HoldFramesOnChoice != nil {
+			sc.HoldFramesOnChoice(holds)
+		}
+	}
+	defer holdFor(nil)
 	// Loop until user makes a complete choice or cancels (Esc) to re-open tree.
 	// Mirrors upstream while(true) loop (interactive-mode.ts:5591-5615).
 	// 选择器 ↔ 编辑器往返的循环：Esc 出编辑器回选择器重选
 	// （continue），Esc 出选择器则回到树的同一行（return
 	// treeHandlerWithInitial），做出完整选择才 break 进入导航。
 	for !skipPrompt {
+		holdFor(func(choice string) bool { return choice != optCustomSummarize })
 		choice, ok := sc.ShowExtensionSelector("Summarize branch?", []string{
 			optNoSummary, optSummarize, optCustomSummarize,
 		})
 		if !ok {
 			// Esc from selector: re-open tree at same row.
 			// Mirrors upstream interactive-mode.ts:5601.
+			holdFor(nil)
 			return treeHandlerWithInitial(sc, entryID)
 		}
 		wantsSummary = choice != optNoSummary
 
 		if choice == optCustomSummarize {
+			holdFor(func(string) bool { return true })
 			instructions, ok := sc.ShowExtensionEditor("Custom summarization instructions", "")
 			if !ok {
 				// Esc from editor: loop back to selector.
@@ -553,7 +565,7 @@ func settingStripped(id string) bool {
 		return pigstrip.Has(pigstrip.ListFeatures, pigstrip.Skills)
 	case "mermaid-rendering":
 		return pigstrip.Has(pigstrip.ListFeatures, pigstrip.Mermaid)
-	case "collapse-changelog", "install-telemetry":
+	case "collapse-changelog":
 		return pigstrip.Has(pigstrip.ListFeatures, pigstrip.Changelog)
 	case "double-escape-action":
 		return len(doubleEscapeActions()) <= 1
@@ -671,9 +683,7 @@ func settingsConfig(sc *SlashContext) (SettingsConfig, error) {
 		AvailableThemes:            tui.ActiveThemeRegistry().Names(),
 		HideThinkingBlock:          sm.GetHideThinkingBlock(),
 		MermaidRenderingMode:       sm.GetMermaidRenderingMode(),
-		ShowCacheMissNotices:       sm.GetShowCacheMissNotices(),
 		CollapseChangelog:          sm.GetCollapseChangelog(),
-		EnableInstallTelemetry:     sm.GetEnableInstallTelemetry(),
 		DoubleEscapeAction:         sm.GetDoubleEscapeAction(),
 		TreeFilterMode:             sm.GetTreeFilterMode(),
 		ShowHardwareCursor:         sm.GetShowHardwareCursor(),
@@ -690,6 +700,7 @@ func settingsConfig(sc *SlashContext) (SettingsConfig, error) {
 		FullscreenCopyOnSelect:     sm.GetFullscreenCopyOnSelect(),
 		FullscreenWheelScrollLines: sm.GetFullscreenWheelScrollLines(),
 		Warnings:                   sm.GetWarnings(),
+		Notices:                    sm.GetNotices(),
 		MaskSecretInput:            settings.GetMaskSecretInput(),
 	}, nil
 }
@@ -724,6 +735,7 @@ func settingsHandlerTUI(sc *SlashContext, config SettingsConfig) error {
 		// applied reports a failed save and shows the row's saved value again; otherwise it applies the change's live effect. value is the row's value as the live effect reads it.
 		applied := func(id, value string, err error) bool {
 			if err != nil {
+				// pig divergence (D633): a failed save is reported here and its live effect is not applied; Pi's callbacks apply the effect and the failure shows only in the settings diagnostics (interactive-mode.ts:5154-5173).
 				showStatusOrAppend(sc, fmt.Sprintf("Failed to save settings: %v", err))
 				if fresh, freshErr := settingsConfig(sc); freshErr == nil {
 					for _, item := range NewSettingsSelectorComponent(fresh, SettingsCallbacks{}).GetSettingsList().Items() {
@@ -802,14 +814,8 @@ func settingsHandlerTUI(sc *SlashContext, config SettingsConfig) error {
 			OnMermaidRenderingModeChange: func(mode MermaidRenderingMode) {
 				applied("mermaid-rendering", string(mode), sm.SetMermaidRenderingMode(mode))
 			},
-			OnShowCacheMissNoticesChange: func(shown bool) {
-				applied("cache-miss-notices", boolSettingValue(shown), sm.SetShowCacheMissNotices(shown))
-			},
 			OnCollapseChangelogChange: func(collapsed bool) {
 				applied("collapse-changelog", boolSettingValue(collapsed), sm.SetCollapseChangelog(collapsed))
-			},
-			OnEnableInstallTelemetryChange: func(enabled bool) {
-				applied("install-telemetry", boolSettingValue(enabled), sm.SetEnableInstallTelemetry(enabled))
 			},
 			OnQuietStartupChange: func(quiet QuietStartup) {
 				applied("quiet-startup", quiet.String(), sm.SetQuietStartup(quiet))
@@ -870,6 +876,9 @@ func settingsHandlerTUI(sc *SlashContext, config SettingsConfig) error {
 			},
 			OnWarningsChange: func(warnings WarningSettings) {
 				applied("warnings", "configure", sm.SetWarnings(warnings))
+			},
+			OnNoticeChange: func(key NoticeKey, shown bool) {
+				applied("notices", string(key)+"="+boolSettingValue(shown), sm.SetNotice(key, shown))
 			},
 			OnCancel: done,
 		})
@@ -1081,11 +1090,21 @@ func importHandler(sc *SlashContext) error {
 	}
 	cancelled, err := sc.ImportSession(inputPath, "")
 	if missing, ok := errors.AsType[*MissingSessionCwdError](err); ok {
-		if !confirmSlash(sc, "Session cwd not found", FormatMissingSessionCwdPrompt(missing.Issue)) {
+		switch promptForMissingSessionCwd(sc, missing.Issue) {
+		case MissingSessionCwdContinue:
+			cancelled, err = sc.ImportSession(inputPath, missing.Issue.FallbackCwd)
+		case MissingSessionCwdFork:
+			// Pi switchToForkedSession(inputPath, fallbackCwd): the fork replaces the import, and shows its own status.
+			var status string
+			status, cancelled, err = sc.ForkSession(inputPath, missing.Issue.FallbackCwd)
+			if err == nil && !cancelled {
+				showStatusOrAppend(sc, status)
+				return nil
+			}
+		default:
 			showStatusOrAppend(sc, "Import cancelled")
 			return nil
 		}
-		cancelled, err = sc.ImportSession(inputPath, missing.Issue.FallbackCwd)
 	}
 	if notFound, ok := errors.AsType[*SessionImportFileNotFoundError](err); ok {
 		return fmt.Errorf("Failed to import session: %w", notFound)
@@ -1102,6 +1121,25 @@ func importHandler(sc *SlashContext) error {
 	}
 	showStatusOrAppend(sc, "Session imported from: "+inputPath)
 	return nil
+}
+
+// promptForMissingSessionCwd is Pi's promptForMissingSessionCwd for a slash command: the choice, or "" when the selector was dismissed or Cancel was chosen.
+func promptForMissingSessionCwd(sc *SlashContext, issue SessionCwdIssue) MissingSessionCwdChoice {
+	options := GetMissingSessionCwdOptions(issue)
+	labels := make([]string, len(options))
+	for i, option := range options {
+		labels[i] = option.Label
+	}
+	label, ok := sc.ShowExtensionSelector(FormatMissingSessionCwdPrompt(issue), labels)
+	if !ok {
+		return ""
+	}
+	for _, option := range options {
+		if option.Label == label {
+			return option.Value
+		}
+	}
+	return ""
 }
 
 // confirmSlash asks a yes/no question as upstream showExtensionConfirm does:

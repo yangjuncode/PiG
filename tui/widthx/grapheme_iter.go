@@ -1,6 +1,8 @@
 // 中文导读：TUI 的终端宽度计算（宽字符/emoji 单元格）——grapheme_iter。
 package widthx
 
+// Ports packages/tui/src/utils.ts (the grapheme walk behind visibleWidth, sliceByColumn and wrapTextWithAnsi)
+
 import (
 	"unicode/utf8"
 )

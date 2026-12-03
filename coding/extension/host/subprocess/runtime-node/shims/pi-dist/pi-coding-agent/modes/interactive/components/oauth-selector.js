@@ -1,6 +1,8 @@
-import { Container, fuzzyFilter, getKeybindings, Input, Spacer, TruncatedText, } from "../../../../../pi-tui.mjs";
+import { Container, fuzzyFilter, getKeybindings, getSelectPageIndex, Input, Spacer, TruncatedText, } from "../../../../../pi-tui.mjs";
+import { isPreferredProvider } from "../../../core/preferred-providers.js";
 import { theme } from "../theme/theme.js";
 import { DynamicBorder } from "./dynamic-border.js";
+import { getProviderBrandStyle, startBrandAnimation } from "./provider-brand.js";
 export function formatAuthSelectorProviderType(authType, subscription) {
     if (authType === "api_key")
         return "API key";
@@ -8,26 +10,30 @@ export function formatAuthSelectorProviderType(authType, subscription) {
 }
 /** Themed suffix describing whether and how a login option is configured, for example " ✓ configured". */
 export function formatAuthSelectorProviderStatus(provider) {
-    if (!provider.status)
+    const { status } = provider;
+    if (!status)
         return theme.fg("muted", " • not configured");
-    if (provider.status.type !== provider.authType) {
-        const label = `${formatAuthSelectorProviderType(provider.status.type, provider.subscription)} configured`;
+    if (status.kind === "unresolved")
+        return theme.fg("muted", " • ") + theme.fg("error", "stored key did not resolve");
+    if (status.type !== provider.authType) {
+        const label = `${formatAuthSelectorProviderType(status.type, provider.subscription)} configured`;
         return theme.fg("muted", " • ") + theme.fg("warning", label);
     }
-    if (!provider.status.source ||
-        provider.status.source === "OAuth" ||
-        provider.status.source === "stored credential") {
+    if (!status.source || status.source === "OAuth" || status.source === "stored credential") {
         return theme.fg("success", " ✓ configured");
     }
-    const source = /^[A-Z][A-Z0-9_]*(?:, [A-Z][A-Z0-9_]*)*$/.test(provider.status.source)
-        ? `env: ${provider.status.source}`
-        : provider.status.source;
+    const source = /^[A-Z][A-Z0-9_]*(?:, [A-Z][A-Z0-9_]*)*$/.test(status.source)
+        ? `env: ${status.source}`
+        : status.source;
     return theme.fg("success", ` ✓ ${source}`);
 }
+const MAX_VISIBLE = 8;
 /**
- * Component that renders an auth provider selector
+ * Component that renders an auth provider selector. With `tui`, the selected row of a preferred partner provider
+ * shows its animated brand style.
  */
 export class OAuthSelectorComponent extends Container {
+    capturesViewportInput = true;
     searchInput;
     // Focusable implementation - propagate to search input for IME cursor positioning
     _focused = false;
@@ -46,7 +52,9 @@ export class OAuthSelectorComponent extends Container {
     onSelectCallback;
     onCancelCallback;
     showAuthTypeLabels;
-    constructor(mode, providers, onSelect, onCancel, initialSearchInput) {
+    animationStart = performance.now();
+    stopAnimation;
+    constructor(mode, providers, onSelect, onCancel, initialSearchInput, tui) {
         super();
         this.mode = mode;
         this.allProviders = providers;
@@ -81,37 +89,59 @@ export class OAuthSelectorComponent extends Container {
         this.addChild(new DynamicBorder());
         // Initial render
         this.filterProviders(initialSearchInput ?? "");
+        if (tui)
+            this.stopAnimation = startBrandAnimation(tui, () => this.getSelectedBrandStyle() !== undefined);
+    }
+    render(width) {
+        // The list is built from styled text, so an animated row needs a rebuild for each frame.
+        if (this.stopAnimation && this.getSelectedBrandStyle())
+            this.updateList();
+        return super.render(width);
+    }
+    /** Stops the brand animation. */
+    dispose() {
+        this.stopAnimation?.();
+        this.stopAnimation = undefined;
+    }
+    getSelectedBrandStyle() {
+        const selectedProvider = this.filteredProviders[this.selectedIndex];
+        return selectedProvider && getProviderBrandStyle(selectedProvider.id);
     }
     filterProviders(query) {
         this.filteredProviders = query
             ? fuzzyFilter(this.allProviders, query, (provider) => `${provider.name} ${provider.id} ${provider.authType} ${provider.method?.name ?? ""}`)
             : this.allProviders;
-        this.selectedIndex = Math.max(0, Math.min(this.selectedIndex, Math.max(0, this.filteredProviders.length - 1)));
+        // A query moves the selection to the top row, so the best match is highlighted.
+        this.selectedIndex = query ? 0 : Math.min(this.selectedIndex, Math.max(0, this.filteredProviders.length - 1));
         this.updateList();
     }
     updateList() {
         this.listContainer.clear();
-        const maxVisible = 8;
-        const startIndex = Math.max(0, Math.min(this.selectedIndex - Math.floor(maxVisible / 2), this.filteredProviders.length - maxVisible));
-        const endIndex = Math.min(startIndex + maxVisible, this.filteredProviders.length);
+        const startIndex = Math.max(0, Math.min(this.selectedIndex - Math.floor(MAX_VISIBLE / 2), this.filteredProviders.length - MAX_VISIBLE));
+        const endIndex = Math.min(startIndex + MAX_VISIBLE, this.filteredProviders.length);
         for (let i = startIndex; i < endIndex; i++) {
             const provider = this.filteredProviders[i];
             if (!provider)
                 continue;
             const isSelected = i === this.selectedIndex;
             const statusIndicator = formatAuthSelectorProviderStatus(provider);
+            // U+2726 is single-width in every terminal, unlike star emoji or ambiguous-width symbols such as U+2605.
+            const partnerMarker = isPreferredProvider(provider.id) ? theme.fg("muted", " ✦") : "";
             const authTypeLabel = this.showAuthTypeLabels
                 ? theme.fg("muted", ` [${formatAuthSelectorProviderType(provider.authType, provider.subscription)}]`)
                 : "";
             let line = "";
             if (isSelected) {
                 const prefix = theme.fg("accent", "→ ");
-                const text = theme.fg("accent", provider.name);
-                line = prefix + text + authTypeLabel + statusIndicator;
+                const brandStyle = this.stopAnimation && getProviderBrandStyle(provider.id);
+                const text = brandStyle
+                    ? brandStyle(provider.name, performance.now() - this.animationStart)
+                    : theme.fg("accent", provider.name);
+                line = prefix + text + partnerMarker + authTypeLabel + statusIndicator;
             }
             else {
                 const text = `  ${theme.fg("text", provider.name)}`;
-                line = text + authTypeLabel + statusIndicator;
+                line = text + partnerMarker + authTypeLabel + statusIndicator;
             }
             this.listContainer.addChild(new TruncatedText(line, 1, 0));
         }
@@ -131,6 +161,7 @@ export class OAuthSelectorComponent extends Container {
     }
     handleInput(keyData) {
         const kb = getKeybindings();
+        const pageIndex = getSelectPageIndex(kb, keyData, this.selectedIndex, this.filteredProviders.length, MAX_VISIBLE);
         // Up arrow
         if (kb.matches(keyData, "tui.select.up")) {
             if (this.filteredProviders.length === 0)
@@ -145,6 +176,13 @@ export class OAuthSelectorComponent extends Container {
             this.selectedIndex = Math.min(this.filteredProviders.length - 1, this.selectedIndex + 1);
             this.updateList();
         }
+        // Page up/down
+        else if (pageIndex !== undefined) {
+            if (this.filteredProviders.length === 0)
+                return;
+            this.selectedIndex = pageIndex;
+            this.updateList();
+        }
         // Enter
         else if (kb.matches(keyData, "tui.select.confirm")) {
             const selectedProvider = this.filteredProviders[this.selectedIndex];
@@ -156,10 +194,13 @@ export class OAuthSelectorComponent extends Container {
         else if (kb.matches(keyData, "tui.select.cancel")) {
             this.onCancelCallback();
         }
-        // Pass everything else to search input
+        // Pass everything else to search input. Cursor keys leave the query as it is and must not move the selection.
         else {
+            const previousQuery = this.searchInput.getValue();
             this.searchInput.handleInput(keyData);
-            this.filterProviders(this.searchInput.getValue());
+            const query = this.searchInput.getValue();
+            if (query !== previousQuery)
+                this.filterProviders(query);
         }
     }
 }

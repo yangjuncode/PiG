@@ -9,6 +9,7 @@ import (
 	"go/types"
 	"maps"
 	"path"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"sort"
@@ -88,6 +89,7 @@ type detector struct {
 	row          *upstreamEntry               // the property row whose member is being exercised, for rule P1(b)
 	srcText      []string                     // the pinned upstream package sources, read on first use by rule CC (rulings.go)
 	placements   map[string]reviewedPlacement // rule RP's reviewed placements (placements-reviewed.json), keyed pkg:Name
+	readers      map[string]*tsReader         // the pinned Pi sources of a package, read on first use by rule T12u
 }
 
 func newDetector(ix *index, l *ledger, renames renameTable, aliases aliasTable) *detector {
@@ -171,9 +173,14 @@ func (d *detector) typeParamsOf(pkg, name string) []string {
 }
 
 func (d *detector) checker(e *upstreamEntry) *checker {
-	return &checker{renames: d.typeRen, generics: d.generics(e), aliases: d.aliases, pkg: parseID(e.ID).Pkg, bags: d.signalBag, reps: d.reps,
+	id := parseID(e.ID)
+	srcPkg, layer := "", ""
+	if id.Entry == nextEntry {
+		srcPkg, layer = id.Pkg+"/"+nextEntry, nextEntry
+	}
+	return &checker{renames: d.typeRen, generics: d.generics(e), aliases: d.aliases, pkg: id.Pkg, srcPkg: srcPkg, bags: d.signalBag, reps: d.reps,
 		resolve: func(name string) *types.TypeName { return d.typeFor(parseID(e.ID).Pkg, name) }, propNames: d.propNames,
-		discriminates: d.writesLiteral, forms: d.forms, narrow: d.narrowAccepts, props: func(name string) []propShape { return d.propShapes(parseID(e.ID).Pkg, name) },
+		discriminates: d.writesLiteral, forms: d.forms, narrow: d.narrowAccepts, props: func(name string) []propShape { return d.propShapesDepth(parseID(e.ID).Pkg, layer, name, 0) },
 		ctxConsumers: d.ix.ctxConsumers, typeParams: func(name string) []string { return d.typeParamsOf(parseID(e.ID).Pkg, name) }}
 }
 
@@ -259,8 +266,12 @@ func typeExclude(name string) func(string) bool {
 
 // exerciseInfo is what exercises a symbol: asserting tests (best first) and the reachable function that uses it.
 type exerciseInfo struct {
-	Tests []string // test:<file>#<Test>, at most three
+	Tests []string // test:<file>#<Test>, at most evidenceCap
 	Call  string   // a function reachable from cmd/pig that is, or uses, the symbol
+	// RunsFile is set when one of Tests references a function with a body in the symbol's Go file; Spare lists the asserting tests the
+	// cap left out that do. keepFileRunners reads both.
+	RunsFile bool
+	Spare    []testEv
 }
 
 // exercised applies E1 and E2: a Go test that references the symbol and asserts, or a use reachable from cmd/pig.
@@ -268,11 +279,7 @@ func (d *detector) exercised(s *sym, keys []string, exclude func(string) bool) (
 	info := &exerciseInfo{}
 	unreached := ""
 	tests := d.ix.testsFor(keys)
-	for _, t := range tests {
-		if t.Asserts && len(info.Tests) < 3 {
-			info.Tests = append(info.Tests, t.Ref)
-		}
-	}
+	info.Tests, info.RunsFile, info.Spare = d.pickEvidence(s, tests)
 	if (s.Kind == "func" || s.Kind == "method") && d.ix.reach[s.File+"#"+s.Qualified()] {
 		info.Call = s.File + "#" + s.Qualified()
 	} else if reachable, unreachable := d.ix.prodFor(keys, s.Dir, exclude); len(reachable) > 0 {
@@ -548,10 +555,36 @@ func (d *detector) evalWith(e *upstreamEntry, parts idParts, c *sym) map[string]
 		d.evalValue(e, c, chk, out)
 	case "interface", "class":
 		d.evalType(e, parts, c, chk, out)
+		d.evalCallableType(e, chk, out)
 	case "type-alias":
 		d.evalAlias(e, c, chk, out)
 	}
 	return out
+}
+
+// evalCallableType judges the call overloads of a callable interface (`interface HostKind { (params): Address; kind: string }`), which evalType
+// does not reach. Go has no callable struct, so the overload is the method a documented rename names (HostKind.Address); it is judged against that
+// method's signature and exercised exactly when its decided owner is. Without a rename, or while the owner is a gap, the row stays undecided.
+func (d *detector) evalCallableType(e *upstreamEntry, chk *checker, out map[string]*decision) {
+	owner := out[e.ID]
+	if owner == nil || owner.Gap {
+		return
+	}
+	for _, row := range d.l.callRows(e.ID) {
+		if out[row.ID] != nil {
+			continue
+		}
+		target, ok := d.renames[row.ID]
+		if !ok {
+			continue
+		}
+		if m := d.renamedMember(target, e.Name); m != nil {
+			if fn, isFunc := m.Obj.(*types.Func); isFunc {
+				out[row.ID] = d.callDecision(row, m, fn.Type().(*types.Signature), owner)
+			}
+		}
+	}
+	d.foldChildren(e, owner, out)
 }
 
 // refute turns a refuting or undecided verdict into its gap; it returns nil for a verdict that holds.
@@ -681,13 +714,34 @@ func valueVerdict(chk *checker, up string, obj types.Object) verdict {
 			}
 			return noV("V1: constant %s differs from upstream %s", cst.Val().ExactString(), up)
 		case numberLit.MatchString(up):
-			if cst.Val().ExactString() == up {
+			if numberLitEqual(cst.Val(), up) {
 				return yesV()
 			}
 			return noV("V1: constant %s differs from upstream %s", cst.Val().ExactString(), up)
 		}
 	}
 	return chk.agree(up, obj.Type())
+}
+
+// numberLitEqual reports whether the Go constant has exactly the value of the upstream number literal. A fractional literal is compared
+// as the exact rational it denotes, because ExactString of the constant 0.15 is "3/20", never the text "0.15".
+func numberLitEqual(value constant.Value, up string) bool {
+	if k := value.Kind(); k != constant.Int && k != constant.Float {
+		return false
+	}
+	text, negative := strings.CutPrefix(up, "-")
+	kind := token.INT
+	if strings.Contains(text, ".") {
+		kind = token.FLOAT
+	}
+	want := constant.MakeFromLiteral(text, kind, 0)
+	if want.Kind() == constant.Unknown {
+		return false
+	}
+	if negative {
+		want = constant.UnaryOp(token.SUB, want, 0)
+	}
+	return constant.Compare(value, token.EQL, want)
 }
 
 // evalType applies member (M) and exercise (E) rules to an interface or class.
@@ -778,7 +832,7 @@ func (d *detector) renamedMember(target, prop string) *sym {
 func (d *detector) evalProperty(prop *upstreamEntry, parts idParts, owner *sym, members []*sym, out map[string]*decision) {
 	if prop.Shape.Name == "handleInput" && !d.hasBehaviorContract(prop.ID) {
 		// B1: handleInput is an input state machine; the ledger requires a reviewed state-transition contract that no rule derives.
-		g := gap(reasonUndecided, "B1: handleInput needs a state-transition contract in test/parity/behavior-contracts.toml", owner.Target())
+		g := gap(reasonUndecided, "B1: handleInput needs a state-transition contract in test/parity/ledgers/behavior-contracts.toml", owner.Target())
 		out[prop.ID] = g
 		for _, c := range d.l.callRows(prop.ID) {
 			out[c.ID] = gap(reasonChild, "owner is a gap: "+reasonUndecided, owner.Target())
@@ -1290,6 +1344,7 @@ func (d *detector) all() []*decision {
 		}
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	d.keepFileRunners(out)
 	return out
 }
 
@@ -1723,7 +1778,7 @@ func (d *detector) phantomBrand(prop *upstreamEntry) bool {
 
 // phantomBrandRationale is the designed-out text of a phantom type marker.
 func phantomBrandRationale(name string) string {
-	return "Pi declares " + name + " as an optional readonly property keyed by a `declare const ...: unique symbol`, which has no run-time value: it only lets the compiler carry a type parameter through the type. No code sets or reads it, and the Go type parameter carries the same type, so no Go member exists or is needed (language mechanic, LEAD-RULINGS-1520 principle)."
+	return "Pi declares " + name + " as an optional readonly property keyed by a `declare const ...: unique symbol`, which has no run-time value: it is a compile-time brand that only lets the compiler carry a type parameter through the type. No code sets or reads it, and the Go type parameter carries the same type, so no Go member exists or is needed (language mechanic, LEAD-RULINGS-1520 principle)."
 }
 
 // nodeEventsPath is the declaration file of Node's EventEmitter members.
@@ -1806,4 +1861,17 @@ func (d *detector) receiverFunction(prop *upstreamEntry, owner *sym) *sym {
 		}
 	}
 	return nil
+}
+
+// factoryNeverSets is rule T12u's source proof for the exported function name of the upstream package pkg (see optionalmember.go).
+func (d *detector) factoryNeverSets(pkg, name, member string) bool {
+	if d.readers == nil {
+		d.readers = map[string]*tsReader{}
+	}
+	r := d.readers[pkg]
+	if r == nil {
+		r = newTSReader(filepath.Join(d.ix.root, ".upstream/current"), pkg)
+		d.readers[pkg] = r
+	}
+	return r.factoryNeverSets(name, member)
 }

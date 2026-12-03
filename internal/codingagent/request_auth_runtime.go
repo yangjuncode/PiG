@@ -1,6 +1,8 @@
 // 中文导读：请求认证运行时（模型固有目录头等）。
 package codingagent
 
+// Ports packages/coding-agent/src/core/model-runtime.ts
+
 // Request-auth resolution surface of upstream ModelRuntime
 // (packages/coding-agent/src/core/model-runtime.ts: getProviders, getProvider,
 // getModels, checkAuth, getAuth, listCredentials, getError, hasConfiguredAuth,
@@ -14,6 +16,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"maps"
@@ -21,9 +24,11 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/MichaelKinsy/PiG/ai"
 	"github.com/MichaelKinsy/PiG/internal/configvalue"
+	"github.com/MichaelKinsy/PiG/internal/jsonopts"
 	"github.com/MichaelKinsy/PiG/internal/text"
 )
 
@@ -37,14 +42,17 @@ type RuntimeModel struct {
 	Reasoning   bool
 	// Headers are the model's intrinsic catalog headers.
 	Headers ai.ProviderHeaders
-	// BuildNativeModel, set when NativeModel is nil, builds the source model; a list of many models that keeps few builds only those.
-	BuildNativeModel func() *ai.Model `json:"-"`
+	// Source and BuildSource, set when NativeModel is nil, build the source model as BuildSource(Source); a list of many models that keeps
+	// few builds only those. One BuildSource serves the whole list and Source points into the list's sources, so a listed model costs no
+	// allocation of its own.
+	Source      *ModelDataSource                 `json:"-"`
+	BuildSource func(*ModelDataSource) *ai.Model `json:"-"`
 }
 
-// SourceModel returns NativeModel, building it with BuildNativeModel first when it has not been built.
+// SourceModel returns NativeModel, building it with BuildSource first when it has not been built.
 func (m *RuntimeModel) SourceModel() *ai.Model {
-	if m.NativeModel == nil && m.BuildNativeModel != nil {
-		m.NativeModel, m.BuildNativeModel = m.BuildNativeModel(), nil
+	if m.NativeModel == nil && m.BuildSource != nil {
+		m.NativeModel, m.BuildSource, m.Source = m.BuildSource(m.Source), nil, nil
 	}
 	return m.NativeModel
 }
@@ -549,24 +557,45 @@ func modelsJSONProviderOrder(path string) []string {
 	if err != nil {
 		return nil
 	}
+	// Startup asks for the order three times (the available models, the provider auth checks and the native provider data), each over the same
+	// file: 27 KB and about 145 allocations a call to strip the comments and tokenize it. The order is a function of the file's bytes, so the last
+	// answer serves a read of the same bytes, whatever the path or the time between the reads.
+	providerOrderCache.mu.Lock()
+	defer providerOrderCache.mu.Unlock()
+	if providerOrderCache.valid && providerOrderCache.data == string(data) {
+		return slices.Clone(providerOrderCache.order)
+	}
+	order := providerOrderOf(data)
+	providerOrderCache.data, providerOrderCache.order, providerOrderCache.valid = string(data), slices.Clone(order), true
+	return order
+}
+
+// providerOrderCache is the last file modelsJSONProviderOrder read and the order it found in it.
+var providerOrderCache struct {
+	mu    sync.Mutex
+	valid bool
+	data  string
+	order []string
+}
+
+// providerOrderOf is the order of the provider ids in models.json's bytes, nil for a file that does not parse.
+func providerOrderOf(data []byte) []string {
 	var top map[string]json.RawMessage
 	if json.Unmarshal([]byte(stripJSONComments(text.StripBom(string(data)))), &top) != nil {
 		return nil
 	}
-	decoder := json.NewDecoder(bytes.NewReader(top["providers"]))
-	if token, err := decoder.Token(); err != nil || token != json.Delim('{') {
+	decoder := jsontext.NewDecoder(bytes.NewReader(top["providers"]), jsonopts.Parse)
+	if token, err := decoder.ReadToken(); err != nil || token.Kind() != '{' {
 		return nil
 	}
 	var order []string
-	for decoder.More() {
-		token, err := decoder.Token()
+	for decoder.PeekKind() != '}' {
+		token, err := decoder.ReadToken()
 		if err != nil {
 			return order
 		}
-		key, _ := token.(string)
-		order = append(order, key)
-		var skip json.RawMessage
-		if decoder.Decode(&skip) != nil {
+		order = append(order, token.String()) // a Token is void after the next call on the decoder
+		if decoder.SkipValue() != nil {
 			return order
 		}
 	}

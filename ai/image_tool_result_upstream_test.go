@@ -24,10 +24,10 @@ func TestImageToolResultMatrixUpstream(t *testing.T) {
 	cases := upstreamCaseSites(t, "packages/ai/test/image-tool-result.test.ts")
 	specs := []struct{ provider, model string }{
 		{"google", "gemini-2.5-flash"}, {"openai", "gpt-4o-mini"}, {"openai", "gpt-5-mini"}, {"azure", "gpt-4o-mini"},
-		{"anthropic", "claude-haiku-4-5"}, {"openrouter", "z-ai/glm-4.5v"}, {"mistral", "pixtral-12b"}, {"together", "moonshotai/Kimi-K3"},
+		{"anthropic", "claude-haiku-4-5"}, {"openrouter", "z-ai/glm-4.5v"}, {"mistral", "ministral-14b-latest"}, {"together", "moonshotai/Kimi-K3"},
 		{"xiaomi", "mimo-v2.6-pro"}, {"xiaomi-token-plan-cn", "mimo-v2.6-pro"},
 		{"xiaomi-token-plan-ams", "mimo-v2.6-pro"}, {"xiaomi-token-plan-sgp", "mimo-v2.6-pro"}, {"qwen-token-plan", "qwen3.7-max"},
-		{"qwen-token-plan-individual", "qwen3.8-max"}, {"qwen-token-plan-cn", "qwen3.7-max"}, {"kimi-coding", "kimi-for-coding"},
+		{"qwen-token-plan-individual", "qwen3.8-max"}, {"qwen-token-plan-individual-cn", "qwen3.8-max"}, {"qwen-token-plan-cn", "qwen3.7-max"}, {"kimi-coding", "kimi-for-coding"},
 		{"vercel-ai-gateway", "google/gemini-2.5-flash"}, {"amazon-bedrock", "global.anthropic.claude-sonnet-4-5-20250929-v1:0"},
 		{"anthropic", "claude-sonnet-4-5"}, {"github-copilot", "claude-haiku-4.5"}, {"github-copilot", "claude-sonnet-4.6"}, {"openai-codex", "gpt-6.1-sol"},
 	}
@@ -35,6 +35,10 @@ func TestImageToolResultMatrixUpstream(t *testing.T) {
 		t.Fatalf("unported matrix change: %d cases for %d models", len(cases), len(specs))
 	}
 	for index, tc := range cases {
+		if spec := specs[index/2]; !ai.BuiltCatalogModel(spec.provider + "/" + spec.model) {
+			// A build with this API's pig_strip tag has no provider for the row.
+			continue
+		}
 		t.Run(tc.ID, func(t *testing.T) {
 			t.Logf(".upstream/current/packages/ai/test/image-tool-result.test.ts:%d", tc.Line)
 			spec := specs[index/2]

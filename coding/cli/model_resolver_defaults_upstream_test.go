@@ -12,16 +12,20 @@ func TestModelResolverDefaultsUpstream(t *testing.T) {
 		name string
 		want map[string]string
 	}{
-		// .upstream/v0.99.1/packages/coding-agent/test/model-resolver.test.ts:709
-		{"openai defaults track current models", map[string]string{"openai": "gpt-5.5", "openai-codex": "gpt-6.1-sol"}},
+		// .upstream/current/packages/coding-agent/test/model-resolver.test.ts:683 (e56d35ce5: GPT-6.2 Sol)
+		{"openai defaults track current models", map[string]string{"openai": "gpt-6.2-sol", "openai-codex": "gpt-6.2-sol"}},
 		// .upstream/v0.99.1/packages/coding-agent/test/model-resolver.test.ts:714
-		{"zai, minimax, cerebras, and ant-ling defaults track current models", map[string]string{"zai": "glm-5.3", "zai-coding-cn": "glm-5.3", "minimax": "MiniMax-M2.7", "minimax-cn": "MiniMax-M2.7", "cerebras": "gpt-oss-120b", "ant-ling": "Ring-2.6-1T"}},
+		{"zai, minimax, cerebras, and ant-ling defaults track current models", map[string]string{"zai": "glm-5.3", "zai-coding-cn": "glm-5.3", "minimax": "MiniMax-M3", "minimax-cn": "MiniMax-M3", "cerebras": "gpt-oss-120b", "ant-ling": "Ling-3.1-flash"}},
 		// .upstream/v0.99.1/packages/coding-agent/test/model-resolver.test.ts:738
-		{"ai-gateway default tracks current model", map[string]string{"vercel-ai-gateway": "zai/glm-5.1"}},
+		{"ai-gateway default tracks current model", map[string]string{"vercel-ai-gateway": "zai/glm-5.3"}},
+		// .upstream/current/packages/coding-agent/test/model-resolver.test.ts b425754a2
+		{"anthropic default tracks current model", map[string]string{"anthropic": "claude-opus-5-5"}},
+		// d84123b32: provider defaults move to newer models at the same or a lower price.
+		{"newer models at the same or a lower price", map[string]string{"amazon-bedrock": "us.anthropic.claude-opus-5-5", "azure": "gpt-6.2-sol", "google": "gemini-4-argon", "google-vertex": "gemini-4-argon", "baseten": "zai-org/GLM-5.3", "qwen-token-plan": "qwen3.8-max", "qwen-token-plan-cn": "qwen3.8-max", "opencode-go": "kimi-k3.1-pro", "moonshotai": "kimi-k2.7-code", "moonshotai-cn": "kimi-k2.7-code", "huggingface": "moonshotai/Kimi-K2.7-Code", "opencode": "kimi-k2.7-code", "openrouter": "moonshotai/kimi-k2.7-code", "cloudflare-workers-ai": "@cf/zai-org/glm-5.3", "cloudflare-ai-gateway": "workers-ai/@cf/zai-org/glm-5.3"}},
 		// .upstream/v0.99.1/packages/coding-agent/test/model-resolver.test.ts:742
 		{"xai default tracks current model", map[string]string{"xai": "grok-4.7"}},
 		// .upstream/v0.99.1/packages/coding-agent/test/model-resolver.test.ts:746
-		{"qwen token plan individual default tracks current model", map[string]string{"qwen-token-plan-individual": "qwen3.8-max"}},
+		{"qwen token plan individual default tracks current model", map[string]string{"qwen-token-plan-individual": "qwen3.8-max", "qwen-token-plan-individual-cn": "qwen3.8-max"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			for provider, want := range tc.want {
@@ -41,7 +45,8 @@ func TestModelResolverDefaultsUpstream(t *testing.T) {
 				id, hasDefault := codingagent.DefaultModelPerProvider()[provider]
 				if len(ai.ListModels(provider)) == 0 {
 					chatless++
-					if hasDefault {
+					// A provider whose every model is on a stripped API lists none, and keeps Pi's default in the table: the default names no model any lookup can reach.
+					if hasDefault && !ai.ProviderStripped(provider) {
 						t.Errorf("%s has no chat models and should have no chat default, got %q", provider, id)
 					}
 					return

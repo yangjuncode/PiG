@@ -163,6 +163,7 @@ type ClassifierResult struct {
 	Model        string         `json:"model"`
 	Answers      *OrderedObject `json:"answers"`
 	Usage        map[string]any `json:"usage,omitempty"`
+	ResponseID   string         `json:"responseId,omitempty"`
 	StopReason   string         `json:"stopReason"`
 	ErrorMessage string         `json:"errorMessage,omitempty"`
 	Timestamp    int64          `json:"timestamp"`
@@ -177,6 +178,10 @@ type ProviderOperationOptions struct {
 // ProviderImagesFunc generates images for one image API. model, request and the result are the Pi objects as JSON maps.
 type ProviderImagesFunc func(model, request map[string]any, options ProviderOperationOptions) (map[string]any, error)
 
+// ProviderRefreshModelsFunc is ProviderConfig.refreshModels (types.ts:1930): it refreshes the provider's model list and returns the model definitions that replace the extension-provided models, as Pi's JSON
+// maps. A catalog that should persist is published through context.Publish while the callback runs; context.Signal is the refresh's cancellation.
+type ProviderRefreshModelsFunc func(context RefreshModelsContext) ([]map[string]any, error)
+
 // ProviderClassifyFunc classifies for one classifier API.
 type ProviderClassifyFunc func(model map[string]any, request ClassifierContext, options ProviderOperationOptions) (ClassifierResult, error)
 
@@ -190,6 +195,9 @@ func modelTypeOf(model map[string]any) ModelType {
 
 // GetModelsOfType lists every known model of a type, optionally for one provider. Chat models come from the registry state's models and the others from its typed models, in the host's order (model-registry.ts:145-161).
 func (r ModelRegistry) GetModelsOfType(modelType ModelType, provider ...string) ([]map[string]any, error) {
+	if r.runtime != nil {
+		return r.runtime.GetModelsOfType(modelType, provider...)
+	}
 	state, err := r.state()
 	if err != nil {
 		return nil, err
@@ -211,6 +219,9 @@ func (r ModelRegistry) GetModelsOfType(modelType ModelType, provider ...string) 
 
 // GetModelOfType looks up one model of a type, or returns nil.
 func (r ModelRegistry) GetModelOfType(modelType ModelType, provider, modelID string) (map[string]any, error) {
+	if r.runtime != nil {
+		return r.runtime.GetModelOfType(modelType, provider, modelID)
+	}
 	models, err := r.GetModelsOfType(modelType, provider)
 	if err != nil {
 		return nil, err
@@ -230,6 +241,9 @@ func (r ModelRegistry) FindOfType(modelType ModelType, provider, modelID string)
 
 // GetAvailableOfType lists the models of a type whose provider has working credentials. It awaits the host (model-registry.ts:135-143).
 func (r ModelRegistry) GetAvailableOfType(modelType ModelType, provider ...string) ([]map[string]any, error) {
+	if r.runtime != nil {
+		return r.runtime.GetAvailableOfType(modelType, provider...)
+	}
 	args := struct {
 		Type     ModelType `json:"type"`
 		Provider string    `json:"provider,omitempty"`
@@ -242,6 +256,9 @@ func (r ModelRegistry) GetAvailableOfType(modelType ModelType, provider ...strin
 
 // Classify classifies structured state with request-time authentication. It never fails: a failure, and a cancelled request, are a result with StopReason "error" or "aborted" that names the model (model-registry.ts:170-177).
 func (r ModelRegistry) Classify(model map[string]any, request ClassifierContext, options *ClassifierOptions) ClassifierResult {
+	if r.runtime != nil {
+		return r.runtime.Classify(model, request, options)
+	}
 	args := struct {
 		Model   map[string]any     `json:"model"`
 		Context ClassifierContext  `json:"context"`
@@ -281,6 +298,9 @@ type ImagesOptions struct {
 
 // GenerateImages generates images with request-time authentication. request is the images context ({"input": [...]}) and the result is Pi's AssistantImages object, both as JSON maps. It never fails: a failure, and a cancelled request, are a result with "stopReason" "error" or "aborted" that names the model (model-registry.ts:181-188).
 func (r ModelRegistry) GenerateImages(model map[string]any, request map[string]any, options *ImagesOptions) map[string]any {
+	if r.runtime != nil {
+		return r.runtime.GenerateImages(model, request, options)
+	}
 	args := struct {
 		Model   map[string]any `json:"model"`
 		Context map[string]any `json:"context"`
@@ -304,11 +324,18 @@ func imageErrorResult(model map[string]any, err error, aborted bool) map[string]
 
 // RegisterVirtualModel registers a virtual model; see [Context.RegisterVirtualModel].
 func (r ModelRegistry) RegisterVirtualModel(model VirtualModel) error {
+	if r.runtime != nil {
+		return r.runtime.RegisterVirtualModel(model)
+	}
 	return r.context.RegisterVirtualModel(model)
 }
 
 // UnregisterVirtualModel removes a virtual model; see [Context.UnregisterVirtualModel].
 func (r ModelRegistry) UnregisterVirtualModel(provider, id string) {
+	if r.runtime != nil {
+		_ = r.runtime.UnregisterVirtualModel(provider, id)
+		return
+	}
 	r.context.UnregisterVirtualModel(provider, id)
 }
 
@@ -316,11 +343,20 @@ func (r ModelRegistry) UnregisterVirtualModel(provider, id string) {
 type providerOperations struct {
 	images      map[string]ProviderImagesFunc
 	classifiers map[string]ProviderClassifyFunc
+	refresh     ProviderRefreshModelsFunc
 }
 
-// takeProviderOperations removes the images and classifiers callbacks of a provider config, which cannot cross the wire, and returns them with the API names the register payload declares. It panics on a value of another type, as it does for streamSimple.
+// takeProviderOperations removes the images, classifiers and refreshModels callbacks of a provider config, which cannot cross the wire, and returns them with the API names the register payload declares. It panics on a value of another type, as it does for streamSimple.
 func takeProviderOperations(config ProviderConfig) (providerOperations, []string, []string) {
 	var ops providerOperations
+	if raw, exists := config["refreshModels"]; exists {
+		refresh, ok := raw.(ProviderRefreshModelsFunc)
+		if !ok {
+			panic("provider refreshModels has an invalid Go callback signature")
+		}
+		ops.refresh = refresh
+		delete(config, "refreshModels")
+	}
 	if raw, exists := config["images"]; exists {
 		images, ok := raw.(map[string]ProviderImagesFunc)
 		if !ok {
@@ -353,7 +389,7 @@ func takeProviderOperations(config ProviderConfig) (providerOperations, []string
 	return ops, imageAPIs, classifierAPIs
 }
 
-// dispatchProviderOperation runs the image or classifier implementation of a provider config that a provider_operation request names. An error is the request's error (types.ts:1896-1898).
+// dispatchProviderOperation runs the image, classifier or refreshModels implementation of a provider config that a provider_operation request names. An error is the request's error (types.ts:1896-1898).
 func (e *Extension) dispatchProviderOperation(ctx Context, req *requestMsg) (any, error) {
 	var request struct {
 		Kind    string          `json:"kind"`
@@ -370,6 +406,22 @@ func (e *Extension) dispatchProviderOperation(ctx Context, req *requestMsg) (any
 	e.providerMu.RUnlock()
 	options := ProviderOperationOptions{Signal: ctx.ctx, Values: request.Options}
 	switch request.Kind {
+	case "refreshModels":
+		if ops.refresh == nil {
+			return nil, fmt.Errorf("Provider %s has no refreshModels", req.Tool)
+		}
+		var input struct {
+			Context providerObjectParams `json:"context"`
+		}
+		if err := json.Unmarshal(req.Args, &input); err != nil {
+			return nil, err
+		}
+		refresh := input.Context
+		models, err := ops.refresh(RefreshModelsContext{Credential: refresh.Credential, Stored: refresh.Stored, AllowNetwork: refresh.AllowNetwork, Force: refresh.Force, BaseURL: refresh.BaseURL, Signal: ctx.ctx, Publish: e.refreshPublisher(ctx, req.Tool)})
+		if models == nil && err == nil {
+			return nil, nil
+		}
+		return models, err
 	case "images":
 		callback := ops.images[request.API]
 		if callback == nil {

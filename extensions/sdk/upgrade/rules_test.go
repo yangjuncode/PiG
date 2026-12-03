@@ -583,6 +583,32 @@ func TestModelRegistryFindChangeIsNamed(t *testing.T) {
 	}
 }
 
+// A HostHelpers.HighlightCode written for the markdown parameter is named with its old and new shape, whatever the parameters are called or when they are unnamed; the change has no mechanical rewrite.
+func TestHostHelpersHighlightCodeChangeIsNamed(t *testing.T) {
+	for name, signature := range map[string]string{
+		"named":   "code, lang string, markdown bool, palette []byte",
+		"renamed": "text, language string, markdown bool, colors []byte",
+		"unnamed": "string, string, bool, []byte",
+		"blank":   "_, _ string, _ bool, _ []byte",
+	} {
+		t.Run(name, func(t *testing.T) {
+			result, _ := planSource(t, `var helpers = sdk.HostHelpers{
+	HighlightCode: func(`+signature+`) ([]string, error) {
+		return nil, nil
+	},
+}
+`)
+			if result.Changed() || len(result.Remaining) != 1 {
+				t.Fatalf("result = %+v", result)
+			}
+			drift := result.Remaining[0]
+			if drift.Rule != upgrade.RuleHostHighlightCode || drift.Symbol != "HostHelpers.HighlightCode" || drift.Rewrites || drift.Old != "func(string, string, bool, []byte) ([]string, error)" || drift.New != "func(string, string, []byte) ([]string, error)" || drift.Since != "0.7.0" {
+				t.Fatalf("drift = %+v", drift)
+			}
+		})
+	}
+}
+
 // A provider object written for map[string]any credentials names each changed field with its old and new shape; the change has no mechanical rewrite.
 func TestProviderCredentialChangesAreNamed(t *testing.T) {
 	result, _ := planSource(t, `var provider = sdk.Provider{
@@ -689,6 +715,38 @@ func TestClassifyNamesTheRemovedTransformHeaders(t *testing.T) {
 	}
 }
 
+func TestClassifyNamesTheReplacedShowCacheMissNotices(t *testing.T) {
+	for _, tc := range []struct {
+		method string
+		symbol string
+	}{
+		{"GetShowCacheMissNotices", "SettingsManager.GetShowCacheMissNotices"},
+		{"SetShowCacheMissNotices", "SettingsManager.SetShowCacheMissNotices"},
+	} {
+		output := "# example.com/x\n./x.go:9:4: sm." + tc.method + " undefined (type sdk.SettingsManager has no field or method " + tc.method + ")\n"
+		drifts := upgrade.Classify(upgrade.ParseDiagnostics([]byte(output)), nil)
+		if len(drifts) != 1 || drifts[0].Rule != upgrade.RuleSettingsNotices || drifts[0].Symbol != tc.symbol || drifts[0].Rewrites {
+			t.Fatalf("%s: drifts = %+v", tc.method, drifts)
+		}
+	}
+}
+
+func TestClassifyNamesTheRemovedInstallTelemetry(t *testing.T) {
+	for _, tc := range []struct {
+		method string
+		symbol string
+	}{
+		{"GetEnableInstallTelemetry", "SettingsManager.GetEnableInstallTelemetry"},
+		{"SetEnableInstallTelemetry", "SettingsManager.SetEnableInstallTelemetry"},
+	} {
+		output := "# example.com/x\n./x.go:9:4: sm." + tc.method + " undefined (type sdk.SettingsManager has no field or method " + tc.method + ")\n"
+		drifts := upgrade.Classify(upgrade.ParseDiagnostics([]byte(output)), nil)
+		if len(drifts) != 1 || drifts[0].Rule != upgrade.RuleInstallTelemetryRemoved || drifts[0].Symbol != tc.symbol || drifts[0].Rewrites || drifts[0].New != "removed" {
+			t.Fatalf("%s: drifts = %+v", tc.method, drifts)
+		}
+	}
+}
+
 func TestEveryRuleSymbolIsUnique(t *testing.T) {
 	seen := map[string]string{}
 	for _, rule := range upgrade.Rules() {
@@ -735,5 +793,14 @@ func TestDialogResultChangesAreNamed(t *testing.T) {
 	drift := result.Remaining[0]
 	if drift.Rule != upgrade.RuleDialogResults || drift.Symbol != "Context.Select" || drift.Rewrites || drift.New != "func(...) (any, bool, error)" {
 		t.Fatalf("drift = %+v", drift)
+	}
+}
+
+// A method value of Extension.MarkdownTransformer that still has the one-parameter signature is named with the new variadic one: a plain call compiles unchanged, so no rewrite exists.
+func TestClassifyNamesTheMarkdownTransformerOptions(t *testing.T) {
+	output := "# example.com/x\n./x.go:9:30: cannot use ext.MarkdownTransformer (value of type func(transformer sdk.MarkdownTransformerFunc, options ...sdk.MarkdownTransformerOptions)) as func(sdk.MarkdownTransformerFunc) value in variable declaration\n"
+	drifts := upgrade.Classify(upgrade.ParseDiagnostics([]byte(output)), nil)
+	if len(drifts) != 1 || drifts[0].Rule != upgrade.RuleMarkdownTransformer || drifts[0].Symbol != "(*Extension).MarkdownTransformer" || drifts[0].Rewrites || !upgrade.Covers("(*Extension).MarkdownTransformer") {
+		t.Fatalf("drifts = %+v", drifts)
 	}
 }

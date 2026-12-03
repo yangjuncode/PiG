@@ -5,7 +5,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -35,12 +37,24 @@ func (h *Host) markCellExtensions(cell CellSpec, phase string) {
 	}
 }
 
+// packedCellFailedReason starts the reason of a member that runs in its own process because the packed cell it was planned into failed to
+// build or start. The reason carries the error that ended the packed cell: the retry reports only a member that fails in isolation too, so
+// without it a member that survives its retry shows a placement the plan does not explain.
+// pig additive (D21): the reload report and /reload --explain are PiG diagnostics, shown only on request.
+const packedCellFailedReason = "packed cell failed"
+
 func reasonFor(cell CellSpec) string {
 	switch cell.Strategy {
 	case CellStrategyIsolated:
+		if strings.HasPrefix(cell.Isolation, packedCellFailedReason) {
+			return cell.Isolation
+		}
 		if len(cell.Extensions) == 1 {
 			cfg := cell.Extensions[0]
 			switch {
+			case cfg.fusedRebuiltFrom != "":
+				// pig additive (D31): a fused member whose source changed runs from its source.
+				return "subprocess, rebuilt from " + cfg.fusedRebuiltFrom
 			case cfg.EntrypointKind == "factory":
 				return "factory isolated (strict or unpackable)"
 			case cfg.RuntimeKind == "subprocess":
@@ -56,6 +70,8 @@ func reasonFor(cell CellSpec) string {
 		return "rust factory packed (shared-ok)"
 	case CellStrategyPackedPython:
 		return "python factory packed (shared-ok)"
+	case CellStrategyPackedLisp:
+		return "lisp factory packed (shared-ok)"
 	case CellStrategyPackedNode:
 		if name, ok := strings.CutPrefix(cell.Isolation, "quarantined:"); ok {
 			return "Node crash culprit in its own process: " + name
@@ -101,8 +117,9 @@ func (h *Host) isolateCellFailure(ctx context.Context, cell CellSpec, oldByName 
 	}
 	outcomes := []stageOutcome{outcome}
 	var failures []cellFailure
+	reason := packedCellFailedReason + ": " + strings.Join(strings.Fields(err.Error()), " ")
 	for _, cfg := range cell.Extensions {
-		member, memberErr := h.stageCell(ctx, isolatedCell(cfg, "packed cell failed"), oldByName)
+		member, memberErr := h.stageCell(ctx, isolatedCell(cfg, reason), oldByName)
 		outcomes = append(outcomes, member)
 		if memberErr != nil {
 			failures = append(failures, cellFailure{cfg: cfg, err: memberErr})
@@ -114,6 +131,10 @@ func (h *Host) isolateCellFailure(ctx context.Context, cell CellSpec, oldByName 
 func (h *Host) stageCell(ctx context.Context, cell CellSpec, oldByName map[string]*managedExt) (stageOutcome, error) {
 	ctx = context.WithValue(ctx, packedConfigsKey{}, cell.Extensions)
 	ctx = context.WithValue(ctx, retentionGroupKey{}, cell.Group)
+	if strings.HasPrefix(cell.Isolation, "quarantined:") {
+		// pig additive (D232): a quarantined cell starts isolated and is never shared.
+		ctx = context.WithValue(ctx, unsharedCellKey{}, true)
+	}
 	ctx, closeLine := h.withBuildLine(ctx, []CellSpec{cell})
 	defer closeLine()
 	ctx, cellDone := observeBuildLine(ctx, cell)
@@ -142,6 +163,9 @@ func (h *Host) stageCell(ctx context.Context, cell CellSpec, oldByName map[strin
 		case CellStrategyPackedPython:
 			staged, err := h.stagePackedPython(ctx, cell, oldByName, &rep)
 			return stageOutcome{staged: staged, report: rep}, err
+		case CellStrategyPackedLisp:
+			staged, err := h.stageLisp(ctx, cell, oldByName, &rep)
+			return stageOutcome{staged: staged, report: rep}, err
 		case CellStrategyPackedNode:
 			staged, err := h.stagePackedNode(ctx, cell, oldByName, &rep)
 			return stageOutcome{staged: staged, report: rep}, err
@@ -153,7 +177,7 @@ func (h *Host) stageCell(ctx context.Context, cell CellSpec, oldByName map[strin
 	// keep its lease through registration. Go and Rust consume staged sources
 	// only while compiling; their builders own a narrower lease and must not
 	// hold the global transaction lock while a subprocess registers.
-	if cell.Language == "python" {
+	if cell.Language == "python" || cell.Language == "lisp" {
 		return pigsdklock.WithBuild(ctx, h.builder.configRoot, work)
 	}
 	return work()
@@ -168,6 +192,9 @@ func (h *Host) stageIsolated(ctx context.Context, cfg ExtConfig, oldByName map[s
 	}
 	if isPythonFactoryConfig(cfg) {
 		return h.stageIsolatedPythonFactory(ctx, cfg, oldByName, rep)
+	}
+	if isLispFactoryConfig(cfg) {
+		return h.stageLisp(ctx, isolatedCell(cfg, "factory"), oldByName, rep)
 	}
 	resolved := cfg
 	h.markExtension(cfg.Name, "build-check-start")
@@ -184,7 +211,19 @@ func (h *Host) stageIsolated(ctx context.Context, cfg ExtConfig, oldByName map[s
 	old := oldByName[resolved.Name]
 	var retained *processShare
 	if entry, ok := nodeLauncherEntry(resolved.Path); ok {
-		retained = h.dropStaleTier(ctx, h.retention().claim("node-extension:"+resolved.Name+"\x00"+entry), resolved.Path, resolved.Name)
+		isolatedKey := "node-extension:" + resolved.Name + "\x00" + entry
+		share := h.retention().claim(isolatedKey)
+		if share == nil && h.sharesCells(ctx) {
+			// pig additive (D232): without a parked process of its own, a Host that joined a CellRegistry admits into the live process another Host runs for this extension; it holds the key's start lock until the process it spawns is registered.
+			// pig additive (D232): the key lock is taken after the start turn, as the packed path does, so Hosts that start the same cells in opposite order never wait on each other's locks.
+			if err := waitStartTurn(ctx); err != nil {
+				return nil, fmt.Errorf("reload %q: %w", resolved.Name, err)
+			}
+			key := h.cellRegistryKey(isolatedKey)
+			defer h.cells.startLock(key)()
+			share = h.cells.lookup(key)
+		}
+		retained = h.dropStaleTier(ctx, share, resolved.Path, resolved.Name)
 	}
 	me, _, err := h.startManagedIn(ctx, resolved, retained)
 	if err != nil {
@@ -199,25 +238,7 @@ func (h *Host) stageIsolatedGoFactory(ctx context.Context, cfg ExtConfig, oldByN
 	if err != nil {
 		return nil, err
 	}
-	cacheRoot := filepath.Dir(h.builder.cacheDir)
-	cellKey := isolatedCell(cfg, "factory").Key
-	h.markExtension(cfg.Name, "build-check-start")
-	packed, err := runtimecell.BuildGoPackedCellWithSDKRoot(ctx, cacheRoot, cellKey, []runtimecell.GoExtension{goExt}, h.stagedGoSDKRoot())
-	if err != nil {
-		return nil, fmt.Errorf("build isolated factory %s: %w", cfg.Name, err)
-	}
-	h.markExtension(cfg.Name, "build-check-done")
-	rep.Hash = packed.Hash
-	rep.BinaryPath = packed.BinaryPath
-	rep.Cached = packed.Cached
-	rep.BuildDuration = packed.BuildDuration
-	old := oldByName[cfg.Name]
-	staged, _, err := h.startGoPackedCell(ctx, packed)
-	if err != nil {
-		return nil, fmt.Errorf("reload isolated factory %s: %w", cfg.Name, err)
-	}
-	rep.Replaced = old != nil
-	return staged, nil
+	return h.stageBuilt(ctx, isolatedCell(cfg, "factory"), oldByName, rep, "", h.goCellBuild(ctx, []runtimecell.GoExtension{goExt}))
 }
 
 func (h *Host) stageIsolatedRustFactory(ctx context.Context, cfg ExtConfig, oldByName map[string]*managedExt, rep *ReloadCellReport) ([]stagedManagedExt, error) {
@@ -225,25 +246,7 @@ func (h *Host) stageIsolatedRustFactory(ctx context.Context, cfg ExtConfig, oldB
 	if err != nil {
 		return nil, err
 	}
-	cacheRoot := filepath.Dir(h.builder.cacheDir)
-	cellKey := isolatedCell(cfg, "factory").Key
-	h.markExtension(cfg.Name, "build-check-start")
-	packed, err := runtimecell.BuildRustPackedCell(ctx, cacheRoot, cellKey, []runtimecell.RustExtension{rustExt})
-	if err != nil {
-		return nil, fmt.Errorf("build isolated Rust factory %s: %w", cfg.Name, err)
-	}
-	h.markExtension(cfg.Name, "build-check-done")
-	rep.Hash = packed.Hash
-	rep.BinaryPath = packed.BinaryPath
-	rep.Cached = packed.Cached
-	rep.BuildDuration = packed.BuildDuration
-	old := oldByName[cfg.Name]
-	staged, _, err := h.startRustPackedCell(ctx, packed)
-	if err != nil {
-		return nil, fmt.Errorf("reload isolated Rust factory %s: %w", cfg.Name, err)
-	}
-	rep.Replaced = old != nil
-	return staged, nil
+	return h.stageBuilt(ctx, isolatedCell(cfg, "factory"), oldByName, rep, "Rust ", rustCellBuild(ctx, []runtimecell.RustExtension{rustExt}))
 }
 
 func (h *Host) stageIsolatedPythonFactory(ctx context.Context, cfg ExtConfig, oldByName map[string]*managedExt, rep *ReloadCellReport) ([]stagedManagedExt, error) {
@@ -251,25 +254,7 @@ func (h *Host) stageIsolatedPythonFactory(ctx context.Context, cfg ExtConfig, ol
 	if err != nil {
 		return nil, err
 	}
-	cacheRoot := filepath.Dir(h.builder.cacheDir)
-	cellKey := isolatedCell(cfg, "factory").Key
-	h.markExtension(cfg.Name, "build-check-start")
-	packed, err := runtimecell.BuildPythonPackedCell(ctx, cacheRoot, cellKey, []runtimecell.PythonExtension{pyExt})
-	if err != nil {
-		return nil, fmt.Errorf("build isolated Python factory %s: %w", cfg.Name, err)
-	}
-	h.markExtension(cfg.Name, "build-check-done")
-	rep.Hash = packed.Hash
-	rep.BinaryPath = packed.BinaryPath
-	rep.Cached = packed.Cached
-	rep.BuildDuration = packed.BuildDuration
-	old := oldByName[cfg.Name]
-	staged, _, err := h.startPythonPackedCell(ctx, packed)
-	if err != nil {
-		return nil, fmt.Errorf("reload isolated Python factory %s: %w", cfg.Name, err)
-	}
-	rep.Replaced = old != nil
-	return staged, nil
+	return h.stageBuilt(ctx, isolatedCell(cfg, "factory"), oldByName, rep, "Python ", pythonCellBuild(ctx, []runtimecell.PythonExtension{pyExt}))
 }
 
 func (h *Host) stagePackedGo(ctx context.Context, cell CellSpec, oldByName map[string]*managedExt, rep *ReloadCellReport) ([]stagedManagedExt, error) {
@@ -277,11 +262,49 @@ func (h *Host) stagePackedGo(ctx context.Context, cell CellSpec, oldByName map[s
 	if err != nil {
 		return nil, err
 	}
-	cacheRoot := filepath.Dir(h.builder.cacheDir)
+	return h.stageBuilt(ctx, cell, oldByName, rep, "", h.goCellBuild(ctx, goExts))
+}
+
+// cellBuild builds, or reuses from the cache, the runner image of the members of the cell key names, and returns it as the cell the host starts.
+type cellBuild func(cacheRoot, key string) (*runtimecell.GoPackedCell, error)
+
+func (h *Host) goCellBuild(ctx context.Context, exts []runtimecell.GoExtension) cellBuild {
+	return func(cacheRoot, key string) (*runtimecell.GoPackedCell, error) {
+		return runtimecell.BuildGoPackedCellWithSDKRoot(ctx, cacheRoot, key, exts, h.stagedGoSDKRoot())
+	}
+}
+
+func rustCellBuild(ctx context.Context, exts []runtimecell.RustExtension) cellBuild {
+	return func(cacheRoot, key string) (*runtimecell.GoPackedCell, error) {
+		packed, err := runtimecell.BuildRustPackedCell(ctx, cacheRoot, key, exts)
+		if err != nil {
+			return nil, err
+		}
+		return rustStartCell(packed)
+	}
+}
+
+func pythonCellBuild(ctx context.Context, exts []runtimecell.PythonExtension) cellBuild {
+	return func(cacheRoot, key string) (*runtimecell.GoPackedCell, error) {
+		packed, err := runtimecell.BuildPythonPackedCell(ctx, cacheRoot, key, exts)
+		if err != nil {
+			return nil, err
+		}
+		return pythonStartCell(packed)
+	}
+}
+
+// stageBuilt builds the runner image of the members of cell, a packed cell or the one-member cell of an isolated factory, and starts it. label names the language in an error and is empty for Go.
+func (h *Host) stageBuilt(ctx context.Context, cell CellSpec, oldByName map[string]*managedExt, rep *ReloadCellReport, label string, build cellBuild) ([]stagedManagedExt, error) {
+	isolated := cell.Strategy == CellStrategyIsolated
+	what := "packed " + label + "cell " + cell.Key
+	if isolated {
+		what = "isolated " + label + "factory " + cell.Extensions[0].Name
+	}
 	h.markCellExtensions(cell, "build-check-start")
-	packed, err := runtimecell.BuildGoPackedCellWithSDKRoot(ctx, cacheRoot, cell.Key, goExts, h.stagedGoSDKRoot())
+	packed, err := build(filepath.Dir(h.builder.cacheDir), cell.Key)
 	if err != nil {
-		return nil, fmt.Errorf("build packed cell %s: %w", cell.Key, err)
+		return nil, fmt.Errorf("build %s: %w", what, err)
 	}
 	h.markCellExtensions(cell, "build-check-done")
 	rep.Hash = packed.Hash
@@ -290,7 +313,7 @@ func (h *Host) stagePackedGo(ctx context.Context, cell CellSpec, oldByName map[s
 	rep.BuildDuration = packed.BuildDuration
 	staged, _, err := h.startGoPackedCell(ctx, packed)
 	if err != nil {
-		if acceptErr, ok := errors.AsType[*packedAcceptError](err); ok {
+		if acceptErr, ok := errors.AsType[*packedAcceptError](err); ok && !isolated {
 			// One or more members failed to register, but the shared
 			// process and any already-accepted siblings are already
 			// running: keep staged and propagate acceptErr unwrapped, so
@@ -300,7 +323,7 @@ func (h *Host) stagePackedGo(ctx context.Context, cell CellSpec, oldByName map[s
 			rep.Replaced = anyExisting(cell.Extensions, oldByName)
 			return staged, acceptErr
 		}
-		return nil, fmt.Errorf("reload packed cell %s: %w", cell.Key, err)
+		return nil, fmt.Errorf("reload %s: %w", what, err)
 	}
 	rep.Replaced = anyExisting(cell.Extensions, oldByName)
 	return staged, nil
@@ -320,35 +343,39 @@ func (h *Host) stagePackedRust(ctx context.Context, cell CellSpec, oldByName map
 	if err != nil {
 		return nil, err
 	}
-	cacheRoot := filepath.Dir(h.builder.cacheDir)
-	h.markCellExtensions(cell, "build-check-start")
-	packed, err := runtimecell.BuildRustPackedCell(ctx, cacheRoot, cell.Key, rustExts)
-	if err != nil {
-		return nil, fmt.Errorf("build packed Rust cell %s: %w", cell.Key, err)
-	}
-	h.markCellExtensions(cell, "build-check-done")
-	rep.Hash = packed.Hash
-	rep.BinaryPath = packed.BinaryPath
-	rep.Cached = packed.Cached
-	rep.BuildDuration = packed.BuildDuration
-	staged, _, err := h.startRustPackedCell(ctx, packed)
-	if err != nil {
-		if acceptErr, ok := errors.AsType[*packedAcceptError](err); ok {
-			rep.Replaced = anyExisting(cell.Extensions, oldByName)
-			return staged, acceptErr
-		}
-		return nil, fmt.Errorf("reload packed Rust cell %s: %w", cell.Key, err)
-	}
-	rep.Replaced = anyExisting(cell.Extensions, oldByName)
-	return staged, nil
+	return h.stageBuilt(ctx, cell, oldByName, rep, "Rust ", rustCellBuild(ctx, rustExts))
 }
 
 type packedConfigsKey struct{}
 
 func (h *Host) stagePackedNode(ctx context.Context, cell CellSpec, oldByName map[string]*managedExt, rep *ReloadCellReport) ([]stagedManagedExt, error) {
-	nodeExts, err := cell.NodeExtensions()
+	nodeExts, unresolved, err := cell.nodeMembers()
 	if err != nil {
 		return nil, err
+	}
+	if len(unresolved) != 0 {
+		// A member whose entry point does not resolve fails alone, with its own error, and the others load, as Pi's loader reports one error per extension
+		// (loader.ts loadExtensions) and as an isolated extension does. Its admission is answered here, since it takes no turn in the cell's process. Its error
+		// is the one an isolated extension gets from the same source, its build's.
+		for _, cfg := range cell.Extensions {
+			if _, gone := unresolved[cfg.Name]; gone && cfg.Source != "" {
+				if _, buildErr := h.builder.BuildContext(ctx, cfg.Name, cfg.Source); buildErr != nil {
+					unresolved[cfg.Name] = fmt.Errorf("build %q: %w", cfg.Name, buildErr)
+				}
+			}
+		}
+		for name, memberErr := range unresolved {
+			if admission := admissionFor(ctx, name); admission != nil {
+				admission.publish(nil, memberErr)
+			}
+		}
+		if len(nodeExts) == 0 {
+			return nil, &packedAcceptError{perMember: unresolved}
+		}
+		cell.Extensions = slices.DeleteFunc(slices.Clone(cell.Extensions), func(cfg ExtConfig) bool {
+			_, gone := unresolved[cfg.Name]
+			return gone
+		})
 	}
 	// Claim this attempt's generation before any build/cache work (CNC-002):
 	// see startNodePackedCell's doc comment.
@@ -364,14 +391,24 @@ func (h *Host) stagePackedNode(ctx context.Context, cell CellSpec, oldByName map
 	rep.BinaryPath = packed.BinaryPath
 	rep.Cached = packed.Cached
 	staged, _, err := h.startNodePackedCell(ctx, packed, generation)
+	var acceptErr *packedAcceptError
 	if err != nil {
-		if acceptErr, ok := errors.AsType[*packedAcceptError](err); ok {
-			rep.Replaced = anyExisting(cell.Extensions, oldByName)
-			return staged, acceptErr
+		var ok bool
+		if acceptErr, ok = errors.AsType[*packedAcceptError](err); !ok {
+			return nil, fmt.Errorf("reload packed Node cell %s: %w", cell.Key, err)
 		}
-		return nil, fmt.Errorf("reload packed Node cell %s: %w", cell.Key, err)
 	}
 	rep.Replaced = anyExisting(cell.Extensions, oldByName)
+	if len(unresolved) != 0 {
+		// The members that did load are in staged; the failures a caller without admissions reads are the ones named here.
+		if acceptErr == nil {
+			acceptErr = &packedAcceptError{perMember: make(map[string]error, len(unresolved))}
+		}
+		maps.Copy(acceptErr.perMember, unresolved)
+	}
+	if acceptErr != nil {
+		return staged, acceptErr
+	}
 	return staged, nil
 }
 
@@ -380,27 +417,7 @@ func (h *Host) stagePackedPython(ctx context.Context, cell CellSpec, oldByName m
 	if err != nil {
 		return nil, err
 	}
-	cacheRoot := filepath.Dir(h.builder.cacheDir)
-	h.markCellExtensions(cell, "build-check-start")
-	packed, err := runtimecell.BuildPythonPackedCell(ctx, cacheRoot, cell.Key, pyExts)
-	if err != nil {
-		return nil, fmt.Errorf("build packed Python cell %s: %w", cell.Key, err)
-	}
-	h.markCellExtensions(cell, "build-check-done")
-	rep.Hash = packed.Hash
-	rep.BinaryPath = packed.BinaryPath
-	rep.Cached = packed.Cached
-	rep.BuildDuration = packed.BuildDuration
-	staged, _, err := h.startPythonPackedCell(ctx, packed)
-	if err != nil {
-		if acceptErr, ok := errors.AsType[*packedAcceptError](err); ok {
-			rep.Replaced = anyExisting(cell.Extensions, oldByName)
-			return staged, acceptErr
-		}
-		return nil, fmt.Errorf("reload packed Python cell %s: %w", cell.Key, err)
-	}
-	rep.Replaced = anyExisting(cell.Extensions, oldByName)
-	return staged, nil
+	return h.stageBuilt(ctx, cell, oldByName, rep, "Python ", pythonCellBuild(ctx, pyExts))
 }
 
 func anyExisting(cfgs []ExtConfig, oldByName map[string]*managedExt) bool {
@@ -422,6 +439,10 @@ func isRustFactoryConfig(cfg ExtConfig) bool {
 
 func isPythonFactoryConfig(cfg ExtConfig) bool {
 	return cfg.RuntimeKind == "subprocess" && cfg.RuntimeLanguage == "python" && cfg.EntrypointKind == "factory" && cfg.Source != "" && cfg.Package != "" && cfg.Factory == "new_extension"
+}
+
+func isLispFactoryConfig(cfg ExtConfig) bool {
+	return cfg.RuntimeKind == "subprocess" && cfg.RuntimeLanguage == "lisp" && cfg.EntrypointKind == "factory" && cfg.Source != "" && cfg.Package != "" && cfg.Factory == "new-extension"
 }
 
 func goExtensionFromConfig(cfg ExtConfig) (runtimecell.GoExtension, error) {
@@ -472,7 +493,7 @@ func pythonExtensionFromConfig(cfg ExtConfig) (runtimecell.PythonExtension, erro
 // Reload() to make quarantine/fission decisions visible in /reload --explain.
 func (h *Host) quarantineReports(now time.Time) []ReloadCellReport {
 	q := h.QuarantinedCells()
-	if len(q) == 0 && len(h.nodeFaults) == 0 {
+	if len(q) == 0 && len(h.nodeFaults) == 0 && len(h.nativeFaults) == 0 {
 		return nil
 	}
 	_ = now
@@ -487,6 +508,9 @@ func (h *Host) quarantineReports(now time.Time) []ReloadCellReport {
 	}
 	for name, reason := range h.nodeFaults {
 		out = append(out, ReloadCellReport{Key: "node-member:" + name, Strategy: CellStrategyIsolated, Language: "node", Extensions: []string{name}, Quarantined: true, Reason: "Node culprit isolated; healthy members remain shared: " + reason})
+	}
+	for name, reason := range h.nativeFaults {
+		out = append(out, ReloadCellReport{Key: "native-member:" + name, Strategy: CellStrategyIsolated, Extensions: []string{name}, Quarantined: true, Reason: nativeFaultNotice(reason)})
 	}
 	return out
 }

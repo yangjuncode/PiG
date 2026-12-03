@@ -5,8 +5,6 @@ package tui
 
 import (
 	"strings"
-
-	"github.com/MichaelKinsy/PiG/tui/widthx"
 )
 
 func markdownForeground(open, text string) string {
@@ -16,8 +14,8 @@ func markdownForeground(open, text string) string {
 	return open + text + FgClose(open)
 }
 func markdownDecoration(open, close, text string) string {
-	if text == "" {
-		return ""
+	if text == "" || chalkModifiersOff.Load() {
+		return text
 	}
 	return ansiSpan(open, close, text)
 }
@@ -48,7 +46,7 @@ func GetMarkdownTheme() MarkdownTheme {
 		Italic:          markdownItalic,
 		Strikethrough:   markdownStrikethrough,
 		Underline:       func(s string) string { return markdownDecoration("\x1b[4m", SGRUnderlineReset, s) },
-		HighlightCode:   highlightMarkdownCode,
+		HighlightCode:   HighlightCode,
 	}
 }
 
@@ -70,12 +68,6 @@ func markdownStylePrefix(style func(string) string) string {
 	return before
 }
 func (m *Markdown) defaultInlineStyleContext() inlineStyleContext {
-	if m.styleContext != nil {
-		return *m.styleContext
-	}
-	if m.styleOwner != nil {
-		return m.styleOwner.defaultInlineStyleContext()
-	}
 	if !m.hasDefaultStylePrefix {
 		m.defaultStylePrefix = markdownStylePrefix(m.applyDefaultStyle)
 		m.hasDefaultStylePrefix = true
@@ -92,46 +84,4 @@ func (m *Markdown) defaultStyleIsIdentity() bool {
 	}
 	return !colored && !m.defaultItalic && (style == nil || !style.Bold && !style.Italic && !style.Strikethrough && !style.Underline)
 }
-func (m *Markdown) childMarkdown(content string) *Markdown {
-	child := NewMarkdownWithOptions(content, 0, 0, m.theme, m.defaultTextStyle, &m.options)
-	child.Transform = nil
-	child.defaultColor, child.defaultColorSet = m.defaultColor, m.defaultColorSet
-	child.defaultItalic = m.defaultItalic
-	child.styleContext = m.styleContext
-	child.styleOwner = m
-	child.inlineState = m.lexerState()
-	if m.styleOwner != nil {
-		child.styleOwner = m.styleOwner
-	}
-	return child
-}
 func (m *Markdown) latexEnabled() bool { return m.options.RenderLatex == nil || *m.options.RenderLatex }
-
-func (m *Markdown) renderQuote(content string, lazyUnderlines, lazyLines, lazyIndented, lazyBreaks []int, width int, notLast bool) []string {
-	theme := m.markdownTheme()
-	quoteStyle := func(text string) string { return theme.Quote(theme.Italic(text)) }
-	prefix := markdownStylePrefix(quoteStyle)
-	child := m.childMarkdown(content)
-	child.styleContext = &inlineStyleContext{applyText: func(s string) string { return s }, stylePrefix: prefix}
-	child.lazyUnderlines = lazyUnderlines
-	child.lazyLines = lazyLines
-	child.lazyIndented = lazyIndented
-	child.lazyBreaks = lazyBreaks
-	child.keepPartialFence = m.keepPartialFence || notLast
-	contentWidth := max(1, width-2)
-	logical := child.renderContent(content, contentWidth)
-	// markdown.ts drops trailing empty quote lines, which renderContent keeps only before a link definition.
-	for len(logical) > 0 && logical[len(logical)-1] == "" {
-		logical = logical[:len(logical)-1]
-	}
-	var out []string
-	for _, line := range logical {
-		if prefix != "" {
-			line = strings.ReplaceAll(line, "\x1b[0m", "\x1b[0m"+prefix)
-		}
-		for _, wrapped := range widthx.WrapTextWithAnsi(quoteStyle(line), contentWidth) {
-			out = append(out, theme.QuoteBorder("│ ")+wrapped)
-		}
-	}
-	return out
-}

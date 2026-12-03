@@ -14,6 +14,8 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	durableenv "github.com/MichaelKinsy/PiG/durable/env"
 
@@ -359,16 +361,22 @@ func (r *remoteDirReader) Close(context.Context) error {
 // remoteTextLineReader is NodeTextLineReader: positional reads of a file opened like open(path, "r").
 type remoteTextLineReader struct {
 	handle   *handle
+	readAt   func(offset, length int) ([]byte, error)
 	decoder  *durableenv.StreamDecoder
 	offset   int
-	buffered string
+	buffered []byte
+	start    int
+	scanned  int
 	ended    bool
 	closed   bool
 	mu       sync.Mutex
 }
 
 func (r *remoteTextLineReader) ReadLine(ctx context.Context) (*durableenv.TextLine, error) {
-	path := r.handle.path
+	path := ""
+	if r.handle != nil {
+		path = r.handle.path
+	}
 	if err := abortError(ctx, path); err != nil {
 		return nil, err
 	}
@@ -378,32 +386,53 @@ func (r *remoteTextLineReader) ReadLine(ctx context.Context) (*durableenv.TextLi
 		return nil, durableenv.NewFileError(durableenv.FileErrorInvalid, "Text line reader is closed", path, nil)
 	}
 	for {
-		if newline := strings.IndexByte(r.buffered, '\n'); newline != -1 {
-			text := r.buffered[:newline]
-			r.buffered = r.buffered[newline+1:]
+		if idx := bytes.IndexByte(r.buffered[r.scanned:], '\n'); idx != -1 {
+			newline := r.scanned + idx
+			text := string(r.buffered[r.start:newline])
+			r.start = newline + 1
+			r.scanned = r.start
+			if r.start == len(r.buffered) {
+				r.buffered = r.buffered[:0]
+				r.start = 0
+				r.scanned = 0
+			}
 			return &durableenv.TextLine{Text: text, Terminated: true}, nil
 		}
+		if r.start > 0 {
+			n := copy(r.buffered, r.buffered[r.start:])
+			r.buffered = r.buffered[:n]
+			r.start = 0
+		}
+		r.scanned = len(r.buffered)
 		if r.ended {
-			if r.buffered == "" {
+			if len(r.buffered) == 0 {
 				return nil, nil //nolint:nilnil // nil marks the end of the file
 			}
-			text := r.buffered
-			r.buffered = ""
+			text := string(r.buffered)
+			r.buffered = nil
+			r.start = 0
+			r.scanned = 0
 			return &durableenv.TextLine{Text: text}, nil
 		}
-		bytes, err := r.handle.pread(r.offset, lineChunk)
+		var data []byte
+		var err error
+		if r.readAt != nil {
+			data, err = r.readAt(r.offset, lineChunk)
+		} else {
+			data, err = r.handle.pread(r.offset, lineChunk)
+		}
 		if err != nil {
 			return nil, toFileError(err, path)
 		}
 		if abortErr := abortError(ctx, path); abortErr != nil {
 			return nil, abortErr
 		}
-		r.offset += len(bytes)
-		if len(bytes) == 0 {
-			r.buffered += r.decoder.End()
+		r.offset += len(data)
+		if len(data) == 0 {
+			r.buffered = append(r.buffered, r.decoder.End()...)
 			r.ended = true
 		} else {
-			r.buffered += r.decoder.Decode(bytes)
+			r.buffered = append(r.buffered, r.decoder.Decode(data)...)
 		}
 	}
 }
@@ -412,9 +441,11 @@ func (r *remoteTextLineReader) Close(context.Context) error {
 	r.mu.Lock()
 	already := r.closed
 	r.closed = true
-	r.buffered = ""
+	r.buffered = nil
+	r.start = 0
+	r.scanned = 0
 	r.mu.Unlock()
-	if !already {
+	if !already && r.handle != nil {
 		r.handle.close()
 	}
 	return nil
@@ -913,6 +944,10 @@ func (e *RemoteExecutionEnv) ListDir(ctx context.Context, path string) ([]durabl
 				return nil, err
 			}
 			if failure, failed := entry["error"].(Json); failed {
+				// Removed between enumeration and lstat: not part of the listing any more.
+				if failure["code"] == "ENOENT" {
+					continue
+				}
 				return nil, toFileError(NewRemoteError(failure), entryPath)
 			}
 			if info, infoErr := toInfo(entryPath, parseFileInfo(entry["info"]), paths); infoErr == nil {
@@ -1048,7 +1083,7 @@ func randomUUID() string {
 }
 
 // Watch reports changes to files and directories; the daemon watches next to the files.
-func (e *RemoteExecutionEnv) Watch(ctx context.Context, targets []durableenv.WatchTarget, onChange func(durableenv.WatchChange)) (durableenv.FileWatcher, error) {
+func (e *RemoteExecutionEnv) Watch(ctx context.Context, targets []durableenv.WatchTarget, onChange func(durableenv.FileChange)) (durableenv.FileWatcher, error) {
 	if abort := abortError(ctx, ""); abort != nil {
 		return nil, abort
 	}
@@ -1069,7 +1104,7 @@ func (e *RemoteExecutionEnv) Watch(ctx context.Context, targets []durableenv.Wat
 		return nil, toFileError(err, "")
 	}
 	if abort := abortError(ctx, ""); abort != nil {
-		_ = watcher.Close(ctx)
+		_ = watcher.Stop(ctx)
 		return nil, abort
 	}
 	return watcher, nil
@@ -1093,17 +1128,6 @@ func (e *RemoteExecutionEnv) Exec(ctx context.Context, command any, options *dur
 		}
 	}
 	inheritEnv := options.InheritEnv == nil || *options.InheritEnv
-	cwd := e.Cwd()
-	if options.Cwd != "" {
-		resolved, err := e.resolvePath(ctx, options.Cwd)
-		if err != nil {
-			return durableenv.ShellExecResult{}, durableenv.NewExecutionError(durableenv.ExecutionErrorUnknown, err.Error(), nil)
-		}
-		cwd = resolved
-	}
-	if ctx.Err() != nil {
-		return durableenv.ShellExecResult{}, durableenv.NewExecutionError(durableenv.ExecutionErrorAborted, "aborted", nil)
-	}
 	environment := Json{}
 	if inheritEnv {
 		for key, value := range e.shellEnv {
@@ -1113,7 +1137,7 @@ func (e *RemoteExecutionEnv) Exec(ctx context.Context, command any, options *dur
 	for key, value := range options.Env {
 		environment[key] = value
 	}
-	request := Json{"cwd": cwd, "env": environment, "inheritEnv": inheritEnv}
+	request := Json{"env": environment, "inheritEnv": inheritEnv}
 	switch typed := command.(type) {
 	case string:
 		request["command"] = typed
@@ -1148,6 +1172,42 @@ func (e *RemoteExecutionEnv) Exec(ctx context.Context, command any, options *dur
 	defer cancel()
 	stopForwarding := context.AfterFunc(ctx, cancel)
 	defer stopForwarding()
+	// the daemon enforces the timeout once it runs the command. This timer also covers starting the connection and a daemon that
+	// stopped answering (a rebooting host), so the call ends on time whatever the remote host does (Pi main c96e368e2).
+	var timedOut atomic.Bool
+	if options.Timeout != nil {
+		//portlint:allow numbers the timeout was validated above as a finite, positive number of seconds within maxTimeoutMs, so the Duration conversion cannot overflow (remote-env.ts exec: timeout * 1000)
+		timer := time.AfterFunc(time.Duration(*options.Timeout*float64(time.Second)), func() {
+			if requestContext.Err() != nil {
+				return
+			}
+			timedOut.Store(true)
+			cancel()
+		})
+		defer timer.Stop()
+	}
+	stopped := func() *durableenv.ExecutionError {
+		if timedOut.Load() {
+			return execTimeout(options.Timeout)
+		}
+		return durableenv.NewExecutionError(durableenv.ExecutionErrorAborted, "aborted", nil)
+	}
+	cwd := e.Cwd()
+	if options.Cwd != "" {
+		resolved, err := e.resolvePath(requestContext, options.Cwd)
+		if err != nil {
+			if requestContext.Err() != nil {
+				return durableenv.ShellExecResult{}, stopped()
+			}
+			return durableenv.ShellExecResult{}, durableenv.NewExecutionError(durableenv.ExecutionErrorUnknown, err.Error(), nil)
+		}
+		cwd = resolved
+	}
+	// Pi reads controller.signal.aborted here; a caller's context that ended is forwarded to requestContext by its AfterFunc, which may not have run yet.
+	if requestContext.Err() != nil || ctx.Err() != nil {
+		return durableenv.ShellExecResult{}, stopped()
+	}
+	request["cwd"] = cwd
 	onEvent := func(event Json, payload []byte) {
 		stateMu.Lock()
 		skip := settled || callbackError != nil
@@ -1205,7 +1265,7 @@ func (e *RemoteExecutionEnv) Exec(ctx context.Context, command any, options *dur
 		return durableenv.ShellExecResult{}, failedCallback
 	}
 	if err != nil {
-		return durableenv.ShellExecResult{}, execFailure(err, options.Timeout)
+		return durableenv.ShellExecResult{}, execFailure(err, options.Timeout, stopped)
 	}
 	exitCode, _ := reply.JSON["exitCode"].(float64)
 	//portlint:allow numbers exitCode is the daemon's i64 exit_code (daemon/src/sys/unix.rs:298-304); remote-env.ts:907 passes it through
@@ -1228,7 +1288,7 @@ func callOnOutput(onOutput func(context.Context, string, durableenv.ShellOutputI
 }
 
 // execFailure maps the daemon's error of a command to an ExecutionError.
-func execFailure(err error, timeout *float64) *durableenv.ExecutionError {
+func execFailure(err error, timeout *float64, stopped func() *durableenv.ExecutionError) *durableenv.ExecutionError {
 	remote, ok := errors.AsType[*RemoteError](err)
 	if !ok {
 		return durableenv.NewExecutionError(durableenv.ExecutionErrorUnknown, err.Error(), nil)
@@ -1236,13 +1296,9 @@ func execFailure(err error, timeout *float64) *durableenv.ExecutionError {
 	var failure *durableenv.ExecutionError
 	switch remote.Code {
 	case "timeout":
-		seconds := "undefined"
-		if timeout != nil {
-			seconds = jsnumber.String(*timeout)
-		}
-		failure = durableenv.NewExecutionError(durableenv.ExecutionErrorTimeout, "timeout:"+seconds, nil)
+		failure = execTimeout(timeout)
 	case "aborted":
-		failure = durableenv.NewExecutionError(durableenv.ExecutionErrorAborted, "aborted", nil)
+		failure = stopped()
 	case "shell_unavailable", "spawn_error":
 		failure = durableenv.NewExecutionError(durableenv.ExecutionErrorCode(remote.Code), remote.Message, nil)
 	default:
@@ -1252,6 +1308,15 @@ func execFailure(err error, timeout *float64) *durableenv.ExecutionError {
 		failure.SpillPath = spill
 	}
 	return failure
+}
+
+// execTimeout is the error of a command that ran past its timeout.
+func execTimeout(timeout *float64) *durableenv.ExecutionError {
+	seconds := "undefined"
+	if timeout != nil {
+		seconds = jsnumber.String(*timeout)
+	}
+	return durableenv.NewExecutionError(durableenv.ExecutionErrorTimeout, "timeout:"+seconds, nil)
 }
 
 // Cleanup kills the commands this environment started without aborting them, so they settle with their killed status,

@@ -2,7 +2,6 @@
 package tui
 
 import (
-	"fmt"
 	"strconv"
 
 	"github.com/MichaelKinsy/PiG/internal/lazyregexp"
@@ -18,11 +17,14 @@ var cellSizeResponsePattern = lazyregexp.New(`^\x1b\[6;(\d+);(\d+)t$`)
 // QueryCellSize writes the cell-size query when the terminal supports images,
 // since only image rendering uses the cell size. Mirrors upstream tui.ts
 // queryCellSize, which start() sends after the terminal starts.
+//
+// QueryCellSize also records renderer-level continue ownership (continue_signal.go) for standalone callers that do not use ProcessTerminal.EnterRawMode.
 func (t *tuiBase) QueryCellSize() {
+	t.continues.beginFor(t.terminal)
 	if GetCapabilities().Images == "" {
 		return
 	}
-	_, _ = fmt.Fprint(t.out, cellSizeQuery)
+	t.writeOwned(t.out, cellSizeQuery)
 }
 
 // ConsumeCellSizeResponse reports whether data is a complete cell-size
@@ -46,6 +48,24 @@ func (t *tuiBase) ConsumeCellSizeResponse(data string) bool {
 	t.RequestRender()
 	return true
 }
+
+// Invalidate is Pi's TUI.invalidate (tui.ts:951-954): every mounted root and every overlay's component, with their
+// descendants, so a component that keeps its rows until it is told draws them again after a theme, cell-size or image-support
+// change. Its callers are those causes, never a frame: the renderer's own bookkeeping asks for a frame with markDirty.
+func (t *tuiBase) Invalidate() {
+	t.markDirty()
+	if t.frameActive.Load() {
+		// A frame holds mu and the base container's lock while its components render, and a render may ask for this (Pi's single
+		// thread lets it): the walk, which reads the mounted roots under those locks, runs when the frame ends (unlockFrame), and
+		// the next frame draws what the components build then.
+		t.invalidateAfterFrame.Store(true)
+		return
+	}
+	t.invalidateMounted()
+}
+
+// markDirty flags the renderer's root for the next frame and invalidates no component.
+func (t *tuiBase) markDirty() { t.Container.Invalidate() }
 
 // invalidateMounted invalidates every mounted root and overlay component with
 // their descendants. Mirrors upstream TuiBase.invalidate over getMountedRoots
@@ -78,6 +98,7 @@ func (c *Container) childSnapshot() []Component {
 }
 
 func (d *altScreenDocument) childSnapshot() []Component { return d.base.childSnapshot() }
+func (d *altScreenDocument) noteChildrenInvalidated()   { d.base.noteChildrenInvalidated() }
 
 // invalidateComponentTree invalidates root and its descendants. Upstream
 // Container.invalidate recurses into every child; pig's Container.Invalidate
@@ -95,4 +116,15 @@ func invalidateComponentTree(root Component) {
 	for _, child := range parent.childSnapshot() {
 		invalidateComponentTree(child)
 	}
+	if noter, ok := root.(interface{ noteChildrenInvalidated() }); ok {
+		noter.noteChildrenInvalidated()
+	}
+}
+
+// noteChildrenInvalidated records that the whole-tree walk invalidated the container's children under the active theme; see
+// Container.invalidatedTheme.
+func (c *Container) noteChildrenInvalidated() {
+	c.mu.Lock()
+	c.invalidatedTheme = ActiveTheme()
+	c.mu.Unlock()
 }

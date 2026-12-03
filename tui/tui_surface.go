@@ -38,7 +38,8 @@ import (
 type TuiSurface struct {
 	tuiBase
 
-	session frontend.Session
+	session    frontend.Session
+	structured frontend.StructuredTranscriptOptions
 	// terminal is where the session draws, which takes PiG's terminal
 	// queries; the surface paints nothing there.
 	terminal io.Writer
@@ -159,6 +160,23 @@ type SurfaceHooks struct {
 
 // SetHooks installs the hooks the next frame reads. The next frame rebuilds
 // every node from them.
+func structuredTranscriptOptions(session frontend.Session) frontend.StructuredTranscriptOptions {
+	if s, ok := session.(frontend.StructuredTranscriptSession); ok {
+		return s.StructuredTranscript()
+	}
+	return frontend.StructuredTranscriptOptions{}
+}
+
+// SupportsFormCards reports whether the attached frontend session opted into
+// inline FormCard nodes in RegionMain.
+// pig additive (D91).
+func (t *TuiSurface) SupportsFormCards() bool {
+	if t == nil {
+		return false
+	}
+	return t.structured.FormCards
+}
+
 func (t *TuiSurface) SetHooks(hooks SurfaceHooks) {
 	t.mu.Lock()
 	t.hooks = hooks
@@ -181,29 +199,28 @@ func NewTuiSurface(session frontend.Session, onApplyError func(error)) *TuiSurfa
 func NewTuiSurfaceWithSize(session frontend.Session, cols, rows int, onApplyError func(error)) *TuiSurface {
 	t := newTuiSurface(io.Discard, session, onApplyError)
 	t.fixedSize = true
-	t.setFixedDimensionsLocked(cols, rows)
+	t.setSize(cols, rows)
 	t.statusTerminal.Terminal = t.tuiBase.Terminal()
 	return t
 }
 
 func newTuiSurface(out io.Writer, session frontend.Session, onApplyError func(error)) *TuiSurface {
 	t := &TuiSurface{
-		tuiBase: tuiBase{
-			out:                out,
-			terminalBackground: &terminalBackgroundQueries{},
-			showHardwareCursor: os.Getenv("PI_HARDWARE_CURSOR") == "1",
-			now:                time.Now,
-			afterFunc: func(d time.Duration, fn func()) stoppableTimer {
-				return time.AfterFunc(d, fn)
-			},
+		out:                stdoutWriter(out),
+		terminalBackground: &terminalBackgroundQueries{},
+		showHardwareCursor: os.Getenv("PI_HARDWARE_CURSOR") == "1",
+		now:                time.Now,
+		afterFunc: func(d time.Duration, fn func()) stoppableTimer {
+			return time.AfterFunc(d, fn)
 		},
 		session:        session,
+		structured:     structuredTranscriptOptions(session),
 		statusTerminal: newSurfaceTerminal(session),
 		terminal:       io.Discard,
 		onApplyError:   onApplyError,
 		surfaceMain:    newSurfaceMain(),
 	}
-	t.render = t.doRender
+	t.render = t.drawFrame
 	t.mountedRoots = t.getMountedRoots
 	return t
 }
@@ -244,7 +261,7 @@ func (t *TuiSurface) SetTerminalColorSchemeNotifications(enabled bool) {
 	t.input.schemeNotifications = enabled
 	t.input.mu.Unlock()
 	t.mu.Lock()
-	stopped := t.stopped
+	stopped := t.stopped.Load()
 	t.mu.Unlock()
 	if !stopped {
 		writeColorSchemeNotifications(t.terminal, enabled)
@@ -294,10 +311,11 @@ func (t *TuiSurface) Start() {
 	t.mu.Lock()
 	resume := t.suspended
 	t.suspended = false
-	t.stopped = false
+	t.stopped.Store(false)
 	t.started = true
 	t.resend = true
 	t.mu.Unlock()
+	t.continues.begin()
 	if t.colorSchemeNotificationsEnabled() {
 		writeColorSchemeNotifications(t.terminal, true)
 	}
@@ -315,10 +333,13 @@ func (t *TuiSurface) Stop() { t.StopWithOptions(StopOptions{}) }
 // PreserveScreen changes nothing. The components stop reporting their
 // invalidations, and a later start rebuilds every node.
 func (t *TuiSurface) StopWithOptions(StopOptions) {
+	defer t.continues.end()
 	t.mu.Lock()
-	wasStopped := t.stopped
-	t.stopped = true
+	wasStopped := t.stopped.Load()
+	t.stopped.Store(true)
 	t.started = false
+	t.pendingWidth = 0
+	t.pendingHeight = 0
 	t.cancelPendingRenderLocked()
 	t.forgetMain()
 	t.mu.Unlock()
@@ -345,12 +366,12 @@ func (t *TuiSurface) StopWithOptions(StopOptions) {
 // 建）。
 func (t *TuiSurface) Suspend() {
 	t.mu.Lock()
-	if !t.started || t.stopped {
+	if !t.started || t.stopped.Load() {
 		t.mu.Unlock()
 		return
 	}
 	t.suspended = true
-	t.stopped = true
+	t.stopped.Store(true)
 	t.cancelPendingRenderLocked()
 	t.mu.Unlock()
 	// The terminal's light/dark reports stop while another program owns
@@ -360,6 +381,7 @@ func (t *TuiSurface) Suspend() {
 	}
 	t.statusTerminal.pause()
 	t.session.Suspend()
+	t.continues.end()
 }
 
 // Resume tells the session that PiG owns the terminal again and draws what
@@ -389,10 +411,11 @@ func (t *TuiSurface) Resume() {
 	t.mu.Lock()
 	render := t.started
 	if render {
-		t.stopped = false
+		t.stopped.Store(false)
 	}
 	t.mu.Unlock()
 	if render {
+		t.continues.begin()
 		t.Render()
 	}
 }
@@ -445,17 +468,20 @@ func regionWidth(cols, width int) int {
 	return cols
 }
 
+// drawFrame is the surface's frame: gate says which frame started it (frameGate). It reports whether the frame began.
+//
 //perf:hot
-func (t *TuiSurface) doRender() {
+func (t *TuiSurface) drawFrame(gate frameGate) bool {
 	mainCols, dockCols := t.session.Columns()
 	t.lockFrame()
-	if t.stopped || !t.started {
+	if t.stopped.Load() || !t.started || t.frameSupersededLocked(gate) {
 		t.unlockFrame()
-		return
+		return false
 	}
-	t.lastRenderAt = t.now()
+	t.frameBeganLocked()
 	t.updateSize()
-	width, height := max(1, t.width), max(1, t.height)
+	columns, rows := t.size()
+	width, height := max(1, columns), max(1, rows)
 	widthChanged := t.hasRendered && t.prevWidth != width
 	heightChanged := t.hasRendered && t.prevHeight != height
 
@@ -489,7 +515,15 @@ func (t *TuiSurface) doRender() {
 	t.hasRendered = true
 	t.prevWidth, t.prevHeight = width, height
 	t.prevMainCols, t.prevDockCols = mainCols, dockCols
-	onWidth, onHeight := t.onWidthChange, t.onHeightChange
+	// Queued in the frame that saw the size, so the callbacks follow the renders' order; they run off the frame, where they may re-enter the TUI.
+	changedWidth, changedHeight := 0, 0
+	if widthChanged {
+		changedWidth = width
+	}
+	if heightChanged {
+		changedHeight = height
+	}
+	t.queueGeometryLocked(changedWidth, changedHeight)
 	session, onApplyError := t.session, t.onApplyError
 	t.unlockFrame()
 
@@ -498,14 +532,7 @@ func (t *TuiSurface) doRender() {
 			onApplyError(err)
 		}
 	}
-	if widthChanged && onWidth != nil {
-		//portlint:allow golifetime fire-and-forget resize hook (Go-only, no tui.ts counterpart), the same hand-off as tui.go's render; it runs after unlockFrame so the callback can re-enter the TUI
-		go onWidth(width)
-	}
-	if heightChanged && onHeight != nil {
-		//portlint:allow golifetime fire-and-forget resize hook (Go-only, no tui.ts counterpart), the same hand-off as tui.go's render; it runs after unlockFrame so the callback can re-enter the TUI
-		go onHeight(height)
-	}
+	return true
 }
 
 // pig additive (D91): a frame carries the palette of the theme PiG draws
@@ -838,11 +865,37 @@ func (t *TuiSurface) appendNodes(entries []surfaceEntry, id string, state *surfa
 		}
 		return entries
 	case *AssistantMessageComponent:
+		if t.structured.AssistantTurns {
+			if node, ok := c.frontendAssistantTurn(id, width, t.streaming == c); ok {
+				return append(entries, surfaceEntry{id: id, node: node})
+			}
+			return entries
+		}
 		var partIDs *[]string
 		if state != nil {
 			partIDs = &state.partIDs
 		}
 		return c.appendFrontendNodes(entries, id, partIDs, width, t.streaming == c)
+	case *NoticeSpacer:
+		if t.structured.Toasts {
+			return entries
+		}
+	case *ThemedText:
+		if t.structured.Toasts && c.notice != nil {
+			lines := t.resolveFakeCursors(c.Render(width))
+			raw := ""
+			if c.notice.rawText != nil {
+				raw = c.notice.rawText()
+			}
+			return append(entries, surfaceEntry{id: id, node: frontend.Toast{
+				Level:  c.notice.level,
+				Text:   raw,
+				Lines:  surfaceLines(lines),
+				Source: c.notice.source,
+			}})
+		}
+	case *FormCardComponent:
+		return append(entries, surfaceEntry{id: id, node: c.Card})
 	}
 	lines := t.resolveFakeCursors(c.Render(width))
 	return append(entries, surfaceEntry{id: id, node: linesNode(state, lines, clickArea(c), surfaceView(c, width, lines))})
@@ -878,7 +931,7 @@ func (u *UserMessageComponent) frontendNode() (frontend.MarkdownText, bool) {
 	if strings.TrimSpace(u.content) == "" {
 		return frontend.MarkdownText{}, false
 	}
-	return frontend.MarkdownText{Role: frontend.RoleUser, Text: u.content, Images: u.frontendImages()}, true
+	return frontend.MarkdownText{Role: frontend.RoleUser, Text: u.content, Images: u.frontendImages(), MessageID: u.messageID, Timestamp: u.timestamp}, true
 }
 
 // frontendImages decodes the message's images on a frontend's first use,
@@ -933,7 +986,7 @@ func (b *AssistantMessageComponent) appendFrontendNodes(entries []surfaceEntry, 
 		}
 		last := streaming && i == len(b.segments)-1
 		if !seg.thinking {
-			entries = append(entries, surfaceEntry{id: partID, node: frontend.MarkdownText{Role: frontend.RoleAssistant, Text: seg.md.Content, Streaming: last}})
+			entries = append(entries, surfaceEntry{id: partID, node: frontend.MarkdownText{Role: frontend.RoleAssistant, Text: seg.md.Content, Streaming: last, MessageID: b.messageID, Timestamp: b.timestamp}})
 			continue
 		}
 		// updateContent decides a run's visibility the same way.
@@ -952,6 +1005,57 @@ func (b *AssistantMessageComponent) appendFrontendNodes(entries []surfaceEntry, 
 
 // surfaceLines removes the cursor marker and OSC 133 zone prefixes, which only
 // a terminal grid interprets.
+func (b *AssistantMessageComponent) frontendAssistantTurn(id string, width int, streaming bool) (frontend.AssistantTurn, bool) {
+	hasError := b.hasTerminalError()
+	if len(b.segments) == 0 && !hasError && !b.hasToolCalls && !streaming {
+		return frontend.AssistantTurn{}, false
+	}
+	var parts []frontend.AssistantPart
+	if len(b.segments) > 0 {
+		parts = make([]frontend.AssistantPart, 0, len(b.segments))
+		run := 0
+		for i, seg := range b.segments {
+			partID := id + "." + strconv.Itoa(i)
+			last := streaming && i == len(b.segments)-1
+			if !seg.thinking {
+				md := frontend.MarkdownText{
+					Role:      frontend.RoleAssistant,
+					Text:      seg.md.Content,
+					Streaming: last,
+					MessageID: b.messageID,
+					Timestamp: b.timestamp,
+				}
+				parts = append(parts, frontend.AssistantPart{ID: partID, Markdown: &md})
+				continue
+			}
+			hidden, overridden := b.thinkingVisibilityOverrides[run]
+			if !overridden {
+				hidden = b.hidden
+			}
+			run++
+			th := frontend.Thinking{Text: seg.md.Content, Hidden: hidden, Streaming: last}
+			parts = append(parts, frontend.AssistantPart{ID: partID, Thinking: &th})
+		}
+	}
+	var termErr []string
+	if hasError {
+		termErr = surfaceLines(wrapText(b.terminalErrorText(), max(1, width-b.outputPad*2)))
+	}
+	var usage *frontend.TurnUsage
+	if b.turnUsage != nil {
+		cp := *b.turnUsage
+		usage = &cp
+	}
+	return frontend.AssistantTurn{
+		MessageID:     b.messageID,
+		Timestamp:     b.timestamp,
+		Streaming:     streaming,
+		Parts:         parts,
+		TerminalError: termErr,
+		TurnUsage:     usage,
+	}, true
+}
+
 func surfaceLines(lines []string) []string {
 	out := make([]string, len(lines))
 	for i, line := range lines {
@@ -1157,7 +1261,8 @@ func nodesEqual(a, b frontend.Node) bool {
 		return ok && slices.Equal(a.Lines, b.Lines) && areasEqual(a.Click, b.Click) && viewsEqual(a.View, b.View)
 	case frontend.MarkdownText:
 		b, ok := b.(frontend.MarkdownText)
-		return ok && a.Role == b.Role && a.Text == b.Text && a.Streaming == b.Streaming && imagesEqual(a.Images, b.Images)
+		return ok && a.Role == b.Role && a.Text == b.Text && a.Streaming == b.Streaming &&
+			a.MessageID == b.MessageID && a.Timestamp.Equal(b.Timestamp) && imagesEqual(a.Images, b.Images)
 	case frontend.Thinking:
 		b, ok := b.(frontend.Thinking)
 		return ok && a == b
@@ -1167,6 +1272,7 @@ func nodesEqual(a, b frontend.Node) bool {
 	case frontend.Working:
 		b, ok := b.(frontend.Working)
 		return ok && a.Kind == b.Kind && a.Message == b.Message && a.Interval == b.Interval &&
+			a.StartedAt.Equal(b.StartedAt) && a.Interruptible == b.Interruptible &&
 			(a.Frames == nil) == (b.Frames == nil) && slices.Equal(a.Frames, b.Frames)
 	case frontend.Footer:
 		b, ok := b.(frontend.Footer)
@@ -1180,6 +1286,12 @@ func nodesEqual(a, b frontend.Node) bool {
 	case frontend.Overlay:
 		b, ok := b.(frontend.Overlay)
 		return ok && overlaysEqual(a, b)
+	case frontend.Toast:
+		b, ok := b.(frontend.Toast)
+		return ok && a.Level == b.Level && a.Text == b.Text && a.Source == b.Source && slices.Equal(a.Lines, b.Lines)
+	case frontend.AssistantTurn:
+		b, ok := b.(frontend.AssistantTurn)
+		return ok && assistantTurnsEqual(a, b)
 	}
 	return reflect.DeepEqual(a, b)
 }
@@ -1206,4 +1318,40 @@ func footersEqual(a, b frontend.Footer) bool {
 		a.ContextUsage == b.ContextUsage && a.AutoCompact == b.AutoCompact && a.Experimental == b.Experimental &&
 		a.Model == b.Model && a.Provider == b.Provider && a.ThinkingLevel == b.ThinkingLevel && a.Routed == b.Routed &&
 		(a.ExtensionStatuses == nil) == (b.ExtensionStatuses == nil) && slices.Equal(a.ExtensionStatuses, b.ExtensionStatuses)
+}
+
+func assistantTurnsEqual(a, b frontend.AssistantTurn) bool {
+	if a.MessageID != b.MessageID || !a.Timestamp.Equal(b.Timestamp) || a.Streaming != b.Streaming {
+		return false
+	}
+	if !slices.Equal(a.TerminalError, b.TerminalError) {
+		return false
+	}
+	if (a.TurnUsage == nil) != (b.TurnUsage == nil) {
+		return false
+	}
+	if a.TurnUsage != nil {
+		sameCost := a.TurnUsage.Cost == b.TurnUsage.Cost || (math.IsNaN(a.TurnUsage.Cost) && math.IsNaN(b.TurnUsage.Cost))
+		if !sameCost || a.TurnUsage.Input != b.TurnUsage.Input || a.TurnUsage.Output != b.TurnUsage.Output ||
+			a.TurnUsage.CacheRead != b.TurnUsage.CacheRead || a.TurnUsage.CacheWrite != b.TurnUsage.CacheWrite ||
+			a.TurnUsage.Duration != b.TurnUsage.Duration {
+			return false
+		}
+	}
+	if len(a.Parts) != len(b.Parts) {
+		return false
+	}
+	for i := range a.Parts {
+		pa, pb := a.Parts[i], b.Parts[i]
+		if pa.ID != pb.ID || (pa.Thinking == nil) != (pb.Thinking == nil) || (pa.Markdown == nil) != (pb.Markdown == nil) {
+			return false
+		}
+		if pa.Thinking != nil && *pa.Thinking != *pb.Thinking {
+			return false
+		}
+		if pa.Markdown != nil && !nodesEqual(*pa.Markdown, *pb.Markdown) {
+			return false
+		}
+	}
+	return true
 }

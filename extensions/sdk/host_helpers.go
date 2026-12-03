@@ -12,6 +12,8 @@ import (
 	"os"
 	"slices"
 	"sync"
+
+	sdkjson "github.com/MichaelKinsy/PiG/extensions/sdk/json"
 )
 
 // Host calls for Pi's pure helpers that need the host's parsers: parseFrontmatter (the host's YAML parser, the one that reads skills and prompt templates)
@@ -70,6 +72,8 @@ type HostHelpers struct {
 	ResizeImage func(input []byte, mimeType string, options *ImageResizeOptions) (ResizedImage, bool, error)
 	// BuiltinToolDefinition answers builtinTool.definition: the JSON of its arguments in, the JSON of its reply out.
 	BuiltinToolDefinition func(args []byte) ([]byte, error)
+	// BuiltinToolPrepareArguments answers builtinTool.prepareArguments: the JSON of its arguments in, the JSON of the prepared tool arguments out.
+	BuiltinToolPrepareArguments func(args []byte) ([]byte, error)
 	// LocalExec answers builtinTool.localExec in the host's own process: the JSON of its arguments in (the executeId is unused), the JSON of Pi's `{ exitCode }` out.
 	// The command ends with ctx. Each output chunk goes to onData in order before LocalExec returns, and an error from onData ends the command and is LocalExec's.
 	// The call has no Context, so a connection of its own would be any running extension's, which ends when that extension does, whichever made the call.
@@ -79,9 +83,12 @@ type HostHelpers struct {
 	// onUpdate are in this process, which peer reaches. The call has no Context, so a connection of its own would be any running extension's, which ends when that
 	// extension does, whichever made the call.
 	BuiltinToolExecute func(ctx context.Context, args []byte, peer BuiltinToolPeer) ([]byte, error)
-	// HighlightCode is highlightCode (markdown false) or getMarkdownTheme().highlightCode (markdown true), drawn with the palette of the theme initTheme installed, or with the
-	// host's active theme when palette is empty.
-	HighlightCode func(code, lang string, markdown bool, palette []byte) ([]string, error)
+	// HighlightCode is highlightCode, which getMarkdownTheme().highlightCode is too, drawn with the palette of the theme initTheme installed, or with the host's active
+	// theme when palette is empty.
+	HighlightCode func(code, lang string, palette []byte) ([]string, error)
+	// TypeEngine answers one type.engine request, `{"member": ..., "args": [...]}`, with the engine's reply (see type_engine.go); a fused extension runs TypeBox's type engine in the
+	// host's own process.
+	TypeEngine func(request []byte) []byte
 	// LoadTheme is the palette of the theme initTheme(name) installs; a nil name is initTheme(undefined).
 	LoadTheme func(name *string) ([]byte, error)
 	// WithFileMutationQueue runs fn in the host's file mutation queue for the absolute path (the host's WithFileMutationQueue) and returns the resolve error or fn's error.
@@ -128,8 +135,11 @@ func StripFrontmatter(content string) (string, error) {
 }
 
 // ParseDate is `Date.parse(text)` (`new Date(text).getTime()` for a string), V8's parser answered by the host: the time value in milliseconds, and false when it
-// is NaN. It may be called before Run, like ParseFrontmatter.
+// is NaN. Text in the form `toISOString` writes for a four-digit year (`2026-01-02T03:04:05.678Z`) is answered without the host. It may be called before Run, like ParseFrontmatter.
 func ParseDate(text string) (float64, bool, error) {
+	if ms, ok := parseISODate(text); ok {
+		return ms, true, nil
+	}
 	if hook := installedHelpers(); hook != nil && hook.ParseDate != nil {
 		ms, ok := hook.ParseDate(text)
 		return ms, ok, nil
@@ -150,8 +160,72 @@ func (c Context) ParseFrontmatter(content string) (ParsedFrontmatter, error) {
 
 // ParseDate is ParseDate over the handler's own connection.
 func (c Context) ParseDate(text string) (float64, bool, error) {
+	if ms, ok := parseISODate(text); ok {
+		return ms, true, nil
+	}
 	result, err := c.callHost(callParseDate, map[string]string{"text": text})
 	return decodeDate(result, err)
+}
+
+// parseISODate is `Date.parse` for the text `Date.prototype.toISOString` writes for a year of four digits, `YYYY-MM-DDTHH:mm:ss.sssZ` with every field in range, which is
+// how Pi writes the timestamp of each session entry. ECMA-262 21.4.1.32 defines that form, so the answer is the same in every engine and needs no host. Text in any other
+// form (a missing Z, an offset, a year of six digits, a lowercase t or z, a field out of range such as February 30 or hour 24) is not decided here: the host's parser
+// answers it, as V8 does.
+func parseISODate(text string) (float64, bool) {
+	if len(text) != 24 || text[4] != '-' || text[7] != '-' || text[10] != 'T' || text[13] != ':' || text[16] != ':' || text[19] != '.' || text[23] != 'Z' {
+		return 0, false
+	}
+	year, ok1 := isoDigits(text[0:4])
+	month, ok2 := isoDigits(text[5:7])
+	day, ok3 := isoDigits(text[8:10])
+	hour, ok4 := isoDigits(text[11:13])
+	minute, ok5 := isoDigits(text[14:16])
+	second, ok6 := isoDigits(text[17:19])
+	millisecond, ok7 := isoDigits(text[20:23])
+	if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 || !ok7 || month < 1 || month > 12 || day < 1 || day > isoDaysInMonth(year, month) || hour > 23 || minute > 59 || second > 59 {
+		return 0, false
+	}
+	days := isoDaysFromCivil(year, month, day)
+	return float64(((int64(days)*24+int64(hour))*60+int64(minute))*60000 + int64(second)*1000 + int64(millisecond)), true
+}
+
+// isoDigits is the number the ASCII digits of text spell, and false when a character is not one.
+func isoDigits(text string) (int, bool) {
+	n := 0
+	for i := range len(text) {
+		if text[i] < '0' || text[i] > '9' {
+			return 0, false
+		}
+		n = n*10 + int(text[i]-'0')
+	}
+	return n, true
+}
+
+func isoDaysInMonth(year, month int) int {
+	switch month {
+	case 2:
+		if year%4 == 0 && (year%100 != 0 || year%400 == 0) {
+			return 29
+		}
+		return 28
+	case 4, 6, 9, 11:
+		return 30
+	}
+	return 31
+}
+
+// isoDaysFromCivil is the number of days from 1970-01-01 to the date in the proleptic Gregorian calendar, which is what ECMA-262 time values count.
+func isoDaysFromCivil(year, month, day int) int {
+	if month <= 2 {
+		year--
+	}
+	era := year / 400
+	if year < 0 {
+		era = (year - 399) / 400
+	}
+	yearOfEra := year - era*400
+	dayOfYear := (153*((month+9)%12)+2)/5 + day - 1
+	return era*146097 + yearOfEra*365 + yearOfEra/4 - yearOfEra/100 + dayOfYear - 719468
 }
 
 func decodeFrontmatter(result *callResultMsg, err error) (ParsedFrontmatter, error) {
@@ -307,6 +381,21 @@ func takeHelperConn(sockPath string) *conn {
 	c := helpers.dialled[sockPath]
 	delete(helpers.dialled, sockPath)
 	return c
+}
+
+// ReportLoadFailure ends the host's wait for the extension that serves sockPath after its factory failed. A packed cell's runner calls it when a member's factory
+// panics or returns no extension, so the shared process lives on for the other members. A factory that called a host helper (ParseFrontmatter, ParseDate, a
+// pi.events call) before it failed left the connection that call dialled open, and the host reads the registration of the connection it accepted first: that one is
+// closed. With no such connection it is the connection of the socket that is dialled and closed, as the failure of an extension that never connected.
+func ReportLoadFailure(sockPath string) error {
+	if started := takeHelperConn(sockPath); started != nil {
+		return started.nc.Close()
+	}
+	nc, err := net.Dial("unix", sockPath)
+	if err != nil {
+		return fmt.Errorf("connect to host: %w", err)
+	}
+	return nc.Close()
 }
 
 // adoptHelperConn makes the connection of a running extension the one helpers use when they run outside a factory and a Context, so such a helper does not
@@ -536,19 +625,16 @@ func decodeResized(result *callResultMsg, err error) (*ResizedImage, error) {
 }
 
 // highlightCodeLines asks the host for highlight.js's lines of code in lang, drawn with the installed theme (see [InitTheme]) or the host's active one.
-func highlightCodeLines(code, lang string, markdown bool) ([]string, error) {
+func highlightCodeLines(code, lang string) ([]string, error) {
 	palette := installedThemePalette()
 	if hook := installedHelpers(); hook != nil && hook.HighlightCode != nil {
-		return hook.HighlightCode(code, lang, markdown, palette)
+		return hook.HighlightCode(code, lang, palette)
 	}
 	c, err := helperConnection()
 	if err != nil {
 		return nil, err
 	}
 	args := map[string]any{"code": code, "lang": lang}
-	if markdown {
-		args["markdown"] = true
-	}
 	if len(palette) > 0 {
 		args["theme"] = palette
 	}
@@ -559,7 +645,9 @@ func highlightCodeLines(code, lang string, markdown bool) ([]string, error) {
 	var reply struct {
 		Lines []string `json:"lines"`
 	}
-	if err := json.Unmarshal(result.Result, &reply); err != nil {
+	// A line may hold a lone UTF-16 surrogate of the code (the host sends it as an escape, as Pi's JavaScript strings carry it): the SDK's codec keeps the
+	// unit in the Go string, where encoding/json would replace it.
+	if err := sdkjson.Unmarshal(result.Result, &reply); err != nil {
 		return nil, fmt.Errorf("decode highlightCode: %w", err)
 	}
 	return reply.Lines, nil

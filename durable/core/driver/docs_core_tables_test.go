@@ -17,8 +17,8 @@ import (
 // Ports of packages/durable/test/session-tables.test.ts through driver.Session over the REAL core (docs_core_test.go rig).
 
 var tablesNotesDoc = durable.DefineDoc(durable.DocDefinition[obj]{
-	CommonDocDefinition: durable.CommonDocDefinition[obj]{Kind: "test.notes", Version: 1, Initial: func() obj { return delta.JsonObjectOf("text", "") }, CheckpointWhen: func(obj, []durable.Op, durable.CheckpointInfo) bool { return false }},
-	DocumentSemantics:   durable.DocumentSemantics{Scope: durable.ScopeConversation, History: durable.HistoryRewindable, Fork: durable.ForkAsOf},
+	Kind: "test.notes", Version: 1, Initial: func() obj { return delta.JsonObjectOf("text", "") }, CheckpointWhen: func(obj, []durable.Op, durable.CheckpointInfo) bool { return false },
+	Scope: durable.ScopeConversation, History: durable.HistoryRewindable, Fork: durable.ForkAsOf,
 })
 
 func (r *coreRig) createConversation(t *testing.T) durable.ConversationId {
@@ -105,7 +105,7 @@ func TestCoreTableScansPassLimitsAndCursors(t *testing.T) {
 // A core error named after a Pi error class matches the same Go type the in-process Session returns (errors.ts instanceof).
 func TestRemoteErrorsMatchPiErrorClasses(t *testing.T) {
 	var rw *durable.ReadAfterWrite
-	if err := error(&driver.CoreError{Name: "ReadAfterWrite", Message: "Tx.scanEntries() cannot read tables after the first table write"}); !errors.As(err, &rw) || rw.Method != "scanEntries" {
+	if err := error(&driver.CoreError{Name: "ReadAfterWrite", Message: "Tx.scanEntries() cannot read tables after the first table write"}); !errors.As(err, &rw) || rw.Operation != "Tx.scanEntries()" {
 		t.Fatalf("ReadAfterWrite: %v %+v", err, rw)
 	}
 	var busy *durable.ConversationBusy
@@ -117,7 +117,11 @@ func TestRemoteErrorsMatchPiErrorClasses(t *testing.T) {
 	if err := error(&driver.CoreError{Name: "ConversationBusy", Message: "changed text", ConversationID: &id}); !errors.As(err, &busy) || busy.ConversationId != 9 {
 		t.Fatalf("ConversationBusy by field: %v %+v", err, busy)
 	}
-	if err := error(&driver.CoreError{Name: "Error", Message: "x"}); errors.As(err, &rw) && rw.Method == "x" {
+	var idle *durable.ConversationIdle
+	if err := error(&driver.CoreError{Name: "ConversationIdle", Message: "Conversation 7 is idle"}); !errors.As(err, &idle) || idle.ConversationId != 7 {
+		t.Fatalf("ConversationIdle: %v %+v", err, idle)
+	}
+	if err := error(&driver.CoreError{Name: "Error", Message: "x"}); errors.As(err, &rw) && rw.Operation == "x" {
 		t.Fatal("a plain Error is not a ReadAfterWrite")
 	}
 }
@@ -219,17 +223,17 @@ func TestCoreCreatesAConversationWithAnExplicitlyStagedTaskOwner(t *testing.T) {
 }
 
 var tablesProgressDoc = durable.DefineDoc(durable.DocDefinition[obj]{
-	CommonDocDefinition: durable.CommonDocDefinition[obj]{Kind: "test.progress", Version: 1, Initial: func() obj { return delta.JsonObjectOf("lines", []any{}) }, CheckpointWhen: func(obj, []durable.Op, durable.CheckpointInfo) bool { return false }},
-	DocumentSemantics:   durable.DocumentSemantics{Scope: durable.ScopeTask},
+	Kind: "test.progress", Version: 1, Initial: func() obj { return delta.JsonObjectOf("lines", []any{}) }, CheckpointWhen: func(obj, []durable.Op, durable.CheckpointInfo) bool { return false },
+	Scope: durable.ScopeTask,
 })
 
 var tablesStepDoc = durable.DefineDocFamily(durable.DocFamilyDefinition[obj, any]{
-	Kind:              "test.step",
-	Version:           1,
-	DocumentSemantics: durable.DocumentSemantics{Scope: durable.ScopeTask},
-	Initial:           func(any) obj { return delta.JsonObjectOf("lines", []any{}) },
-	Family:            true,
-	CheckpointWhen:    func(obj, []durable.Op, durable.CheckpointInfo) bool { return false },
+	Kind:           "test.step",
+	Version:        1,
+	Scope:          durable.ScopeTask,
+	Initial:        func(any) obj { return delta.JsonObjectOf("lines", []any{}) },
+	Family:         true,
+	CheckpointWhen: func(obj, []durable.Op, durable.CheckpointInfo) bool { return false },
 })
 
 // session-tables.test.ts:354 "creates a task and then its document in one transaction without ReadAfterWrite".

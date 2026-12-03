@@ -12,6 +12,7 @@ import (
 	"github.com/MichaelKinsy/PiG/internal/configroot"
 	"github.com/MichaelKinsy/PiG/internal/linkerexec"
 	"github.com/MichaelKinsy/PiG/internal/nodepath"
+	"github.com/MichaelKinsy/PiG/internal/noderealpath"
 	"github.com/MichaelKinsy/PiG/internal/resolvepath"
 )
 
@@ -66,11 +67,22 @@ func ResolveAgentDir() (string, error) {
 // AgentDirConfigured reports whether the agent directory comes from its environment variable rather than the default.
 func AgentDirConfigured() bool { return os.Getenv(agentDirEnvName()) != "" }
 
+// AgentDirEnvName returns the active agent-directory environment variable name.
+func AgentDirEnvName() string {
+	return agentDirEnvName()
+}
+
 func agentDirEnvName() string {
 	if UsePiDirs() {
 		return "PI_CODING_AGENT_DIR"
 	}
 	return ENV_AGENT_DIR
+}
+
+// UsesDefaultAgentDir reports whether the active agent directory is the default ~/.pig/agent (or ~/.pi/agent).
+// Ports packages/coding-agent/src/config.ts usesDefaultAgentDir (Pi dd71a6fc7).
+func UsesDefaultAgentDir() bool {
+	return pathsEqual(AgentDir(), filepath.Join(ConfigRoot(), "agent"))
 }
 
 // ProjectConfigDir returns the selected workspace-local configuration root.
@@ -103,7 +115,7 @@ func CatalogRoot(agentDir string) string {
 // Namespaces are code-owned identifiers, not user-provided paths.
 func StateDir(namespace string) string {
 	if namespace == "" || namespace == "." || namespace == ".." || filepath.Clean(namespace) != namespace || strings.ContainsAny(namespace, `/\\`) {
-		panic("invalid Pig state namespace: " + namespace)
+		panic("invalid PiG state namespace: " + namespace)
 	}
 	return filepath.Join(ConfigRoot(), "state", namespace)
 }
@@ -111,7 +123,7 @@ func StateDir(namespace string) string {
 // ProjectStateDir returns one additive capability's workspace-scoped state directory.
 func ProjectStateDir(cwd, namespace string) string {
 	if namespace == "" || namespace == "." || namespace == ".." || filepath.Clean(namespace) != namespace || strings.ContainsAny(namespace, `/\\`) {
-		panic("invalid Pig state namespace: " + namespace)
+		panic("invalid PiG state namespace: " + namespace)
 	}
 	return filepath.Join(ProjectConfigDir(cwd), "state", namespace)
 }
@@ -285,11 +297,7 @@ func CanonicalizePath(path string) string {
 	if path == "" {
 		return path
 	}
-	absolute, err := nodepath.Resolve(path)
-	if err != nil {
-		return path
-	}
-	canonical, err := evalCanonicalPath(absolute)
+	canonical, err := noderealpath.Sync(path)
 	if err != nil {
 		return path
 	}
@@ -392,4 +400,15 @@ func MarkPathIgnoredByCloudSync(path string) {
 		cmd.Stderr = io.Discard
 		_ = cmd.Run()
 	}
+}
+
+// pathsEqual compares two filesystem paths after cleaning and resolving to absolute paths.
+func pathsEqual(a, b string) bool {
+	if absA, err := filepath.Abs(a); err == nil {
+		a = absA
+	}
+	if absB, err := filepath.Abs(b); err == nil {
+		b = absB
+	}
+	return filepath.Clean(a) == filepath.Clean(b)
 }

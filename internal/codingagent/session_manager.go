@@ -12,12 +12,14 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/MichaelKinsy/PiG/extensions/sdk/json"
 	"github.com/MichaelKinsy/PiG/internal/jsonstringify"
+	"github.com/MichaelKinsy/PiG/internal/nodeerrno"
 	"github.com/MichaelKinsy/PiG/internal/nodepath"
 	"github.com/MichaelKinsy/PiG/internal/resolvepath"
 	"github.com/MichaelKinsy/PiG/internal/sessionentry"
@@ -26,7 +28,9 @@ import (
 // ─── SessionManager ───────────────────────────────────────────────────────────
 
 // SessionManager owns the on-disk sessions directory for a given cwd
-// and tracks the active session.
+// and tracks the active session. It carries the static half of Pi's
+// SessionManager (create, open, forkFrom, getDefaultSessionDir).
+// Ports packages/coding-agent/src/core/session-manager.ts
 //
 // 目录与命名约定：会话文件放在 <agentDir>/sessions/--<cwd 转义>--/
 // 下，文件名 "<ISO 时间戳>_<uuidv7>.jsonl"——目录按字典序即时间序。
@@ -73,10 +77,16 @@ func defaultSessionDir(cwd string) string {
 	return GetDefaultSessionDirPath(cwd, AgentDir())
 }
 
-// MkdirSessionDir creates a session directory and its missing parents with mode 0700. pig divergence (D132): Pi creates them with the umask
+// MkdirSessionDir creates a session directory and its missing parents with mode 0700, as Pi does when existsSync finds the path absent (`if (!existsSync(dir)) mkdirSync(dir, { recursive: true })`, session-manager.ts:597-602,1018-1020): a path that exists, even a file, is left as it is. A failure is reported as Node's mkdirSync does (`ENOTDIR: not a directory, mkdir '<dir>'`), which Pi lets escape unwrapped from getDefaultSessionDir and from the SessionManager constructor. pig divergence (D132): Pi creates them with the umask
 // default (0755), so every other user of the machine can read the sessions (pi-mono #10770). An existing directory keeps its mode.
-// 建会话目录（0755；与上游同权限位）。
-func MkdirSessionDir(dir string) error { return os.MkdirAll(dir, 0o700) }
+// 建会话目录（0700；D132 与上游 0755 不同——上游会让同机其他用户可读会话）。
+// 路径已存在（哪怕是文件）就原样放过，报错按 Node mkdirSync 的措辞。
+func MkdirSessionDir(dir string) error {
+	if pathExists(dir) {
+		return nil
+	}
+	return nodeerrno.MkdirAll(dir, 0o700)
+}
 
 // GetDefaultSessionDirPath derives storage from the selected agent directory, without consulting another configuration root.
 //
@@ -122,7 +132,7 @@ func (sm *SessionManager) Create(id, parentSessionPath string) (*Session, error)
 		return nil, err
 	}
 	if err := MkdirSessionDir(sm.sessionDir); err != nil {
-		return nil, fmt.Errorf("sessionmanager: mkdir: %w", err)
+		return nil, err
 	}
 	// File name: <ts>_<id>.jsonl (matches upstream ordering convention
 	// so directory listings sort chronologically).
@@ -194,7 +204,8 @@ func loadSessionFile(path string) (*Session, error) {
 		if info.Size() == 0 {
 			return nil, fmt.Errorf("session: empty file: %s", path)
 		}
-		return nil, fmt.Errorf("Session file is not a valid pi session: %s", path)
+		// pig divergence (D2): the message names pig where Pi's names pi ("Product name in messages").
+		return nil, fmt.Errorf("Session file is not a valid pig session: %s", path)
 	}
 	return session, nil
 }
@@ -212,72 +223,89 @@ func (sm *SessionManager) SessionDir() string { return sm.sessionDir }
 // CWD returns the working directory.
 func (sm *SessionManager) CWD() string { return sm.cwd }
 
-// Clone extracts the chosen root-to-leaf path with resolved labels into a fresh Session. In-memory sessions stay in memory. A persisted clone is written immediately only when its path contains a user or assistant message; otherwise its first such message creates the file.
+// Clone extracts the chosen root-to-leaf path with resolved labels into a fresh Session. In-memory sessions stay in memory. A persisted clone is written immediately only when its path contains a user or assistant message; otherwise its first such message creates the file. The records of a persisted source are streamed from the source to the new file one at a time and the clone opens that file as a resume does, so the branch is never held decoded.
 //
 // 克隆与 ForkFromFile 的区别：Clone 只复制"到 leafID 的一条路径"
 // （丢弃其他分支，生成新 session ID，header 记 parentSession）；
-// ForkFromFile 则整树原样复制、立即写盘。
+// ForkFromFile 则整树原样复制、立即写盘。持久化源的记录逐条流式写入
+// 新文件，克隆按 resume 方式打开——分支不整树驻留内存。
 func (sm *SessionManager) Clone(source *Session, leafID string) (*Session, error) {
 	if source == nil {
 		return nil, fmt.Errorf("sessionmanager: Clone: nil source")
 	}
-	chain := source.GetBranch(leafID)
-	if len(chain) == 0 {
+	plan, found := source.planBranchedSession(leafID)
+	if !found {
 		return nil, fmt.Errorf("Entry %s not found", leafID)
-	}
-
-	records, decoded, err := branchedSessionEntries(source, chain)
-	if err != nil {
-		return nil, err
 	}
 	newID, err := generateSessionID()
 	if err != nil {
 		return nil, err
 	}
 	now := time.Now().UTC().Format("2006-01-02T15:04:05.000Z")
+	sourcePath := source.Path()
 	header := SessionHeader{
 		Type:          "session",
 		Version:       CurrentSessionVersion,
 		ID:            newID,
 		Timestamp:     now,
 		CWD:           sm.cwd,
-		ParentSession: source.path,
+		ParentSession: sourcePath,
 	}
 	headerJSON, err := marshalSessionLine(header)
 	if err != nil {
 		return nil, err
 	}
-	records = append([]json.RawMessage{headerJSON}, records...)
-	decoded = append([]FileEntry{nil}, decoded...)
-	fileEntries := make([]FileEntry, len(records))
-	for i, raw := range records {
-		if fileEntries[i] = decoded[i]; fileEntries[i] == nil {
-			fileEntries[i] = sessionentry.DecodeFileEntry(raw)
-		}
-	}
-	loaded, err := newSessionFromEntries(sm.cwd, newID, fileEntries)
-	if err != nil {
-		return nil, err
-	}
 	// 源会话在内存（无 path）→ 克隆也留在内存；有 path 才给
-	// 克隆分配文件，且仅当克隆链上已有对话内容时立即落盘——
-	// 空克隆与 Create 一样把首次写盘推迟到第一条消息。
-	if source.path != "" {
+	// 克隆分配文件，且仅当克隆链上已有对话内容（hasConversation）
+	// 时立即落盘——空克隆与 Create 一样把首次写盘推迟到第一条消息。
+	var loaded *Session
+	if sourcePath != "" {
 		if err := MkdirSessionDir(sm.sessionDir); err != nil {
 			return nil, err
 		}
-		loaded.path = filepath.Join(sm.sessionDir, fileTimestamp(now)+"_"+newID+".jsonl")
-		loaded.sessionDir = sm.sessionDir
-		if loaded.hasConversation {
-			lines := make([][]byte, len(records))
-			for i, raw := range records {
-				lines[i] = raw
+	}
+	path := filepath.Join(sm.sessionDir, fileTimestamp(now)+"_"+newID+".jsonl")
+	if sourcePath != "" && plan.hasConversation {
+		err = writeSessionRecords(path, os.O_TRUNC, sessionWriteBuffer, func(emit func(...[]byte) error) error {
+			if err := emit(headerJSON); err != nil {
+				return err
 			}
-			if err := writeSessionLines(loaded.path, lines); err != nil {
-				return nil, err
-			}
-			loaded.flushed = true
+			return source.writeBranchedSession(plan, func(_ SessionEntry, _ *string, parts ...[]byte) error { return emit(parts...) })
+		})
+		if err != nil {
+			return nil, err
 		}
+		var empty bool
+		if loaded, empty, err = loadPersistedSession(path); err != nil {
+			return nil, err
+		}
+		if empty {
+			// pig divergence (D2): the message names pig where Pi's names pi ("Product name in messages").
+			return nil, fmt.Errorf("Session file is not a valid pig session: %s", path)
+		}
+	} else {
+		records := []FileEntry{header}
+		err = source.writeBranchedSession(plan, func(entry SessionEntry, parent *string, parts ...[]byte) error {
+			raw := slices.Concat(parts...)
+			record := rebasedMessage(entry, parent, raw)
+			if record == nil {
+				record = sessionentry.DecodeFileEntry(raw)
+			}
+			records = append(records, record)
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		if loaded, err = newSessionFromEntries(sm.cwd, newID, records); err != nil {
+			return nil, err
+		}
+		if sourcePath != "" {
+			loaded.path = path
+		}
+	}
+	if sourcePath != "" {
+		loaded.sessionDir = sm.sessionDir
 	}
 	sm.mu.Lock()
 	sm.current = loaded
@@ -312,7 +340,7 @@ func (sm *SessionManager) ForkFromFile(sourcePath string, idOption ...string) (*
 		return nil, err
 	}
 	if err := MkdirSessionDir(sm.sessionDir); err != nil {
-		return nil, fmt.Errorf("sessionmanager: mkdir: %w", err)
+		return nil, err
 	}
 	header := created.GetHeader()
 	newPath := filepath.Join(sm.sessionDir, fileTimestamp(header.Timestamp)+"_"+header.ID+".jsonl")
@@ -325,7 +353,7 @@ func (sm *SessionManager) ForkFromFile(sourcePath string, idOption ...string) (*
 		return nil, sessionPersistenceError(err, "open", newPath)
 	}
 	defer func() { _ = f.Close() }()
-	// pig additive (D112): Pi writes the header, then appends each entry with its own write (session-manager.ts forkFrom); the buffer is flushed before the file is read back, so the file holds the same bytes.
+	// pig additive (D112): Pi writes the header and every entry with writeFileSync on one fd (session-manager.ts forkFrom, Pi 8ddc44ec8); the buffer batches those writes and is flushed before the file is read back, so the file holds the same bytes.
 	w := bufio.NewWriterSize(f, 64<<10)
 	headerJSON, _ := json.Marshal(header)
 	// A bufio.Writer keeps its first error, which Flush returns.

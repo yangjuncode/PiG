@@ -59,7 +59,7 @@ func TestExecRejectionsAcrossSDKs(t *testing.T) {
 		t.Fatalf("reference outcomes = %q, want spawn EINVAL for batch files", want)
 	}
 	cases := sdkHarnessCases()
-	for _, language := range []string{"go", "rust", "python"} {
+	for _, language := range []string{"go", "rust", "python", "lisp"} {
 		cases = append(cases, harnessCase{name: "packed-" + language, make: func(t *testing.T) *harness { return makePackedUIHarness(t, language) }})
 	}
 	for _, tc := range cases {
@@ -84,12 +84,12 @@ func TestExecRejectionsAcrossSDKs(t *testing.T) {
 			if !ok {
 				t.Fatal("exec-reject-probe command missing")
 			}
-			*h.notify = nil
+			h.ui.ClearRecorded()
 			if err := command.Handler(h.runner.DispatchContext(t.Context()), string(probe)); err != nil {
 				t.Fatal(err)
 			}
-			if !slices.Equal(*h.notify, want) {
-				t.Errorf("exec outcomes\n got %q\nwant %q", *h.notify, want)
+			if !slices.Equal(h.ui.Recorded(), want) {
+				t.Errorf("exec outcomes\n got %q\nwant %q", h.ui.Recorded(), want)
 			}
 		})
 	}

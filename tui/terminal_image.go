@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/MichaelKinsy/PiG/internal/jsnumber"
 	"github.com/MichaelKinsy/PiG/internal/jsstring"
 	"github.com/MichaelKinsy/PiG/internal/linkerexec"
 	"github.com/MichaelKinsy/PiG/internal/nodebase64"
@@ -173,6 +174,11 @@ func detectCapabilitiesFromEnvironment(tmuxForwardsHyperlink func() bool, goos s
 	if os.Getenv("HERDR_ENV") == "1" {
 		return TerminalCapabilities{Images: "", TrueColor: hasTrueColorHint, Hyperlinks: false}
 	}
+	// Orca supports Kitty graphics but only advertises it through ORCA_IMAGE_PROTOCOL. Require both signals so Orca releases
+	// predating that advertisement keep the text fallback instead of reserving image rows that nothing renders.
+	if termProgram == "orca" && os.Getenv("ORCA_IMAGE_PROTOCOL") == "kitty" {
+		return TerminalCapabilities{Images: ImageProtocolKitty, TrueColor: true, Hyperlinks: true}
+	}
 	if os.Getenv("KITTY_WINDOW_ID") != "" || termProgram == "kitty" {
 		return TerminalCapabilities{Images: ImageProtocolKitty, TrueColor: true, Hyperlinks: true}
 	}
@@ -192,7 +198,10 @@ func detectCapabilitiesFromEnvironment(tmuxForwardsHyperlink func() bool, goos s
 	if os.Getenv("WT_SESSION") != "" {
 		return TerminalCapabilities{Images: "", TrueColor: true, Hyperlinks: true}
 	}
-	if termProgram == "alacritty" || termProgram == "vscode" || termProgram == "zed" {
+	// Alacritty does not set TERM_PROGRAM. It sets TERM=alacritty when its terminfo entry is installed (otherwise
+	// xterm-256color) and ALACRITTY_WINDOW_ID on Unix and macOS (Pi main 2af8a42f5).
+	isAlacritty := termProgram == "alacritty" || strings.HasPrefix(term, "alacritty") || os.Getenv("ALACRITTY_WINDOW_ID") != ""
+	if isAlacritty || termProgram == "vscode" || termProgram == "zed" {
 		return TerminalCapabilities{Images: "", TrueColor: true, Hyperlinks: true}
 	}
 	if terminalEmulator == "jetbrains-jediterm" {
@@ -281,18 +290,30 @@ func ApplyCapabilityOverrides(caps TerminalCapabilities, overrides CapabilityOve
 	return caps
 }
 
-// GetTerminalColorMode is the color depth the terminal supports: truecolor when capabilities report it, else 256 colors. Upstream defaults the argument to getCapabilities(); omit it for that default. As upstream's default parameter, detection runs only when the argument is omitted, so passed capabilities never run the tmux probe.
+// GetTerminalColorMode is the color depth the terminal supports: truecolor when capabilities report it, else 256 colors. Without an argument it
+// reads TrueColor as getCapabilities() would, without the tmux probe.
 func GetTerminalColorMode(capabilities ...TerminalCapabilities) TerminalColorMode {
-	var caps TerminalCapabilities
+	var trueColor bool
 	if len(capabilities) > 0 {
-		caps = capabilities[0]
+		trueColor = capabilities[0].TrueColor
 	} else {
-		caps = GetCapabilities()
+		trueColor = currentTrueColor()
 	}
-	if caps.TrueColor {
+	if trueColor {
 		return TerminalColorModeTrueColor
 	}
 	return TerminalColorMode256
+}
+
+// The tmux probe decides only Hyperlinks.
+func currentTrueColor() bool {
+	if cached := cachedCapabilities.Load(); cached != nil {
+		return cached.TrueColor
+	}
+	capabilityMu.Lock()
+	overrides := capabilityOverrides
+	capabilityMu.Unlock()
+	return ApplyCapabilityOverrides(DetectCapabilities(func() bool { return false }), overrides).TrueColor
 }
 
 func ResetCapabilitiesCache() {
@@ -325,8 +346,182 @@ func SetCapabilities(caps TerminalCapabilities) {
 // Mirrors upstream terminal-image.ts isImageLine().
 func IsImageLine(line string) bool { return widthx.IsImageLine(line) }
 
+// iterm2Prefix begins an iTerm2 inline image sequence. Mirrors upstream ITERM2_PREFIX.
+const iterm2Prefix = "\x1b]1337;File="
+
+// imageExtentUnbounded is upstream's Infinity for the cells of an image line: a count the line does not state, or one beyond
+// every terminal's size. Its sum with a row or column of a frame fits a 32-bit int.
+const imageExtentUnbounded = 1 << 30
+
+// imageLineExtent is the cells covered by the image placement on an image line. Rows are relative to the line; columns are
+// absolute, with endCol exclusive and imageExtentUnbounded when the image width cannot be read. Mirrors upstream ImageLineExtent.
+type imageLineExtent struct {
+	firstRow, lastRow, startCol, endCol int
+}
+
+// getImageLineExtent returns the cells an image line draws over. Kitty places the image at the line and extends it
+// downward; iTerm2 lines move the cursor up before drawing, so the image ends at the line. Mirrors upstream
+// getImageLineExtent. An image line carries the image's payload and the overlay compositor reads every image line of the
+// viewport each frame, so upstream's regular expressions over the line are byte searches here.
+func getImageLineExtent(line string) (imageLineExtent, bool) {
+	if leading, command, isKitty := strings.Cut(line, kittyPrefix); isKitty {
+		// /\x1b_G([^;]*);/: the controls of the first command, none when no ";" follows it.
+		controls, _, found := strings.Cut(command, ";")
+		if !found {
+			controls = ""
+		}
+		metadata, registered := getRegisteredKittyImageMetadataFromControls(controls)
+		startCol := widthx.VisibleWidth(leading)
+		endCol := imageExtentUnbounded
+		if value := kittyImageColumnsPattern.FindStringSubmatch(controls); value != nil {
+			endCol = min(startCol+parseImageExtentCount(value[1]), imageExtentUnbounded)
+		} else if registered {
+			endCol = min(startCol+metadata.Columns, imageExtentUnbounded)
+		}
+		// getKittyImagePlacementRows(line) ?? 1: the explicit `r=` rows, else the registered image's.
+		rows := 1
+		if explicit, ok := getExplicitKittyImageRows(controls); ok {
+			rows = explicit
+		} else if registered {
+			rows = metadata.Rows
+		}
+		return imageLineExtent{firstRow: 0, lastRow: min(rows-1, imageExtentUnbounded), startCol: startCol, endCol: endCol}, true
+	}
+	iterm2Start := strings.Index(line, iterm2Prefix)
+	if iterm2Start == -1 {
+		return imageLineExtent{}, false
+	}
+	// visibleWidth counts the cursor-up sequence as text, so measure only what precedes it.
+	before := line[:iterm2Start]
+	firstRow := 0
+	if moveUp, count, ok := trailingCursorUp(before); ok {
+		before = before[:moveUp]
+		firstRow = -parseImageExtentCount(count)
+	}
+	startCol := widthx.VisibleWidth(before)
+	endCol := imageExtentUnbounded
+	// Only a plain cell count is a known width; `auto`, pixel and percent widths depend on the image.
+	if columns, ok := iterm2WidthCells(line[iterm2Start:]); ok {
+		endCol = min(startCol+columns, imageExtentUnbounded)
+	}
+	return imageLineExtent{firstRow: firstRow, lastRow: 0, startCol: startCol, endCol: endCol}, true
+}
+
+// parseImageExtentCount is upstream's Number.parseInt(digits, 10) as a count of cells: a count at or beyond imageExtentUnbounded
+// is imageExtentUnbounded, and so is NaN. Every caller passes a (\d+) capture.
+func parseImageExtentCount(digits string) int {
+	count := jsnumber.ParseInt(digits)
+	if !(count < imageExtentUnbounded) { // NaN fails the comparison
+		return imageExtentUnbounded
+	}
+	if count <= -imageExtentUnbounded {
+		return -imageExtentUnbounded
+	}
+	//portlint:allow numbers terminal-image.ts parsed cell count: Number.parseInt yields an integer or NaN, and NaN and every value outside (-2^30, 2^30) returned above
+	return int(count)
+}
+
+// trailingCursorUp matches upstream's /\x1b\[(\d+)A$/ against text: the index the sequence starts at and its digits.
+func trailingCursorUp(text string) (start int, count string, ok bool) {
+	end := len(text) - 1
+	if end < 0 || text[end] != 'A' {
+		return 0, "", false
+	}
+	digits := end
+	for digits > 0 && text[digits-1] >= '0' && text[digits-1] <= '9' {
+		digits--
+	}
+	if digits == end || !strings.HasSuffix(text[:digits], "\x1b[") {
+		return 0, "", false
+	}
+	return digits - len("\x1b["), text[digits:end], true
+}
+
+// iterm2WidthCells is the first match of upstream's /[;=]width=(\d+)[;:]/ in text, the line from its iTerm2 sequence on.
+func iterm2WidthCells(text string) (int, bool) {
+	const key = "width="
+	for from := 0; ; {
+		at := strings.Index(text[from:], key)
+		if at == -1 {
+			return 0, false
+		}
+		at += from
+		digits := at + len(key)
+		end := digits
+		for end < len(text) && text[end] >= '0' && text[end] <= '9' {
+			end++
+		}
+		if at > 0 && (text[at-1] == ';' || text[at-1] == '=') && end > digits && end < len(text) && (text[end] == ';' || text[end] == ':') {
+			return parseImageExtentCount(text[digits:end]), true
+		}
+		from = at + 1
+	}
+}
+
+// stripImageSequences removes Kitty and iTerm2 image sequences, including iTerm2's cursor-up prefix, keeping the text.
+// Mirrors upstream stripImageSequences: /\x1b_G[^\x1b]*\x1b\\/g, then /(?:\x1b\[\d+A)?\x1b\]1337;File=[^\x07]*\x07/g.
+func stripImageSequences(line string) string {
+	return stripITerm2ImageSequences(stripKittyImageSequences(line))
+}
+
+func stripKittyImageSequences(line string) string {
+	var kept strings.Builder
+	copied := 0
+	for start := strings.Index(line, kittyPrefix); start != -1; {
+		// The body runs to the next ESC, which has to begin the terminator; when it does not, a command may start at it.
+		body := start + len(kittyPrefix)
+		escape := strings.IndexByte(line[body:], '\x1b')
+		if escape == -1 {
+			break
+		}
+		next := body + escape
+		if strings.HasPrefix(line[next:], "\x1b\\") {
+			kept.WriteString(line[copied:start])
+			next += len("\x1b\\")
+			copied = next
+		}
+		if start = strings.Index(line[next:], kittyPrefix); start != -1 {
+			start += next
+		}
+	}
+	if copied == 0 {
+		return line
+	}
+	kept.WriteString(line[copied:])
+	return kept.String()
+}
+
+func stripITerm2ImageSequences(line string) string {
+	var kept strings.Builder
+	copied := 0
+	for {
+		start := strings.Index(line[copied:], iterm2Prefix)
+		if start == -1 {
+			break
+		}
+		start += copied
+		bell := strings.IndexByte(line[start+len(iterm2Prefix):], '\x07')
+		if bell == -1 {
+			break
+		}
+		end := start + len(iterm2Prefix) + bell + 1
+		if moveUp, _, ok := trailingCursorUp(line[copied:start]); ok {
+			start = copied + moveUp
+		}
+		kept.WriteString(line[copied:start])
+		copied = end
+	}
+	if copied == 0 {
+		return line
+	}
+	kept.WriteString(line[copied:])
+	return kept.String()
+}
+
 func AllocateImageID() int {
-	return int(rand.Uint32()%0xfffffffe) + 1
+	// Konsole parses Kitty graphics keys as signed 32-bit integers. Larger IDs read as 0, so the image
+	// is never stored and `d=I` deletes every such placement (#12548).
+	return int(rand.Uint32()%0x7fffffff) + 1
 }
 
 func EncodeKitty(base64Data string, columns, rows, imageID int, moveCursor ...bool) string {
@@ -615,7 +810,15 @@ func RenderImage(base64Data string, imageDimensions ImageDimensions, options Ima
 	}
 }
 
+// maxHyperlinkURLLength is the longest URL that Hyperlink wraps in an OSC 8 sequence.
+// Wrapping re-opens a hyperlink on every line with the full URL, so multi-megabyte URLs
+// would grow memory quadratically.
+const maxHyperlinkURLLength = 8192
+
 func Hyperlink(text, url string) string {
+	if utf16Length(url) > maxHyperlinkURLLength {
+		return text
+	}
 	return "\x1b]8;;" + url + "\x1b\\" + text + "\x1b]8;;\x1b\\"
 }
 

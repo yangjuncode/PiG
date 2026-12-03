@@ -11,6 +11,7 @@ import (
 
 	"github.com/MichaelKinsy/PiG/ai"
 	"github.com/MichaelKinsy/PiG/coding/extension"
+	"github.com/MichaelKinsy/PiG/coding/extension/host/subprocess"
 	icodingagent "github.com/MichaelKinsy/PiG/internal/codingagent"
 )
 
@@ -36,6 +37,13 @@ type CreateAgentSessionFromServicesOptions struct {
 	CustomTools []extension.ToolDefinition
 	// SessionStartEvent is the session_start metadata the extension runtime starts with.
 	SessionStartEvent *extension.SessionStartEvent
+	// ChildSessionFactory, when non-nil, is bound onto the session's loader extension host so extensions
+	// loaded inside this session can create nested child sessions.
+	ChildSessionFactory subprocess.ChildSessionFactory
+	// ChildSessionDepth records this session's nesting depth (0 for top-level), and MaxChildSessionDepth
+	// bounds recursion (<= 0 uses subprocess.DefaultMaxChildSessionDepth).
+	ChildSessionDepth    int
+	MaxChildSessionDepth int
 }
 
 // CreateAgentSessionResult mirrors sdk.ts CreateAgentSessionResult.
@@ -139,13 +147,21 @@ func createAgentSessionOver(options CreateAgentSessionFromServicesOptions, resou
 	if err != nil {
 		return CreateAgentSessionResult{}, err
 	}
+	// sdk.ts: this stream resolves auth through modelRuntime, so summaries must not pre-resolve it (#11520).
+	session.runtimeStream = true
 	if options.SessionStartEvent != nil {
 		session.sessionStartEvent = *options.SessionStartEvent
 	}
 	extensions := session.resourceLoader.Load().loader.GetExtensions()
 	// upstream: agent-session.ts _bindExtensionCore binds the Session to its extensions in every mode; the extensions this loader started run headless.
 	if bridge := extensions.UIBridge(); bridge != nil {
+		if options.ChildSessionDepth > 0 || options.MaxChildSessionDepth > 0 {
+			bridge.SetChildSessionDepth(options.ChildSessionDepth, options.MaxChildSessionDepth)
+		}
 		session.bindLoaderExtensionHost(bridge)
+		if options.ChildSessionFactory != nil {
+			bridge.SetHostAction("createChildSession", options.ChildSessionFactory)
+		}
 	}
 	return CreateAgentSessionResult{Session: session, ExtensionsResult: extensions, ModelFallbackMessage: fallback}, nil
 }
@@ -221,7 +237,8 @@ func resolveSDKModel(services *AgentSessionServices, manager *SessionManager, gi
 		return given, ""
 	}
 	runtime := services.ModelRuntime()
-	catalog := &sdkModelCatalog{models: runtime.RuntimeModels(), hasAuth: runtime.HasConfiguredAuth}
+	models := runtime.RuntimeModels()
+	catalog := &sdkModelCatalog{models: models, available: runtime.AvailableRuntimeModels(models), hasAuth: runtime.HasConfiguredAuth}
 	branch := manager.GetContextBranch()
 	existing := manager.BuildSessionContext()
 	hasExisting := len(existing.Messages) > 0
@@ -258,10 +275,11 @@ func resolveSDKModel(services *AgentSessionServices, manager *SessionManager, gi
 	return nil, icodingagent.FormatNoModelsAvailableMessage()
 }
 
-// sdkModelCatalog is the model-runtime surface findInitialModel reads: the composed models and per-provider configured auth.
+// sdkModelCatalog is the model-runtime surface findInitialModel reads: the composed models, the models the published availability lists (model-resolver.ts:598 getAvailableSnapshot), and per-provider configured auth.
 type sdkModelCatalog struct {
-	models  []icodingagent.RuntimeModel
-	hasAuth func(providerID string) bool
+	models    []icodingagent.RuntimeModel
+	available []icodingagent.RuntimeModel
+	hasAuth   func(providerID string) bool
 }
 
 func (c *sdkModelCatalog) GetModels(providerID string) []icodingagent.RuntimeModel {
@@ -280,9 +298,7 @@ func (c *sdkModelCatalog) GetModel(providerID, modelID string) *icodingagent.Run
 	return nil
 }
 
-func (c *sdkModelCatalog) GetAvailableSnapshot() []icodingagent.RuntimeModel {
-	return slices.DeleteFunc(slices.Clone(c.models), func(m icodingagent.RuntimeModel) bool { return !c.hasAuth(m.Provider) })
-}
+func (c *sdkModelCatalog) GetAvailableSnapshot() []icodingagent.RuntimeModel { return c.available }
 
 func thinkingLevelStrings(levels map[string]ai.ThinkingLevel) map[string]string {
 	out := make(map[string]string, len(levels))

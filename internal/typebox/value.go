@@ -16,81 +16,83 @@ package typebox
 // *chordjson.Object.
 
 import (
-	"encoding/json"
 	"maps"
 	"regexp"
 	"slices"
-	"sync"
 
 	"github.com/MichaelKinsy/PiG/internal/chord/chordjson"
-	"github.com/MichaelKinsy/PiG/internal/jsstring"
-	"github.com/MichaelKinsy/PiG/third_party/jsonschema"
 )
 
-// ValueError is one error of Errors: the instance path of the failing value ("" for the root; member names appended unescaped, as TypeBox does) and the en_US message.
+// ValueError is one error of Errors, as TypeBox reports it: the keyword that failed, the schema path of the failing schema, the instance path of the failing value ("" for the root; member names appended unescaped, as TypeBox does) and the en_US message.
 type ValueError struct {
+	Keyword      string
+	SchemaPath   string
 	InstancePath string
 	Message      string
+	params       errParams
 }
 
-// compiledCacheLimit bounds the compiled-schema cache; a full cache starts over.
-const compiledCacheLimit = 512
-
-// compiled caches compiled schemas by their JSON text. compile makes the map on first use, so package initialization allocates nothing for it.
-var compiled struct {
-	sync.Mutex
-	byText map[string]*compiledSchema
+// ParamsObject is the error's params object, its members in the order TypeBox writes them (empty for none).
+func (e ValueError) ParamsObject() *chordjson.Object {
+	list := func(value any) any {
+		if names, ok := value.([]string); ok {
+			out := make([]any, len(names))
+			for index, name := range names {
+				out[index] = name
+			}
+			return out
+		}
+		return value
+	}
+	switch e.Keyword {
+	case "type", "format", "pattern", "multipleOf", "additionalProperties", "propertyNames", "unevaluatedItems", "unevaluatedProperties":
+		return chordjson.ObjectOf(e.Keyword, list(e.params.val1))
+	case "minLength", "maxLength", "minItems", "maxItems", "minProperties", "maxProperties":
+		return chordjson.ObjectOf("limit", e.params.val1)
+	case "const":
+		return chordjson.ObjectOf("allowedValue", e.params.val1)
+	case "enum":
+		return chordjson.ObjectOf("allowedValues", e.params.val1)
+	case "required":
+		return chordjson.ObjectOf("requiredProperties", list(e.params.val1))
+	case "uniqueItems":
+		return chordjson.ObjectOf("duplicateItems", e.params.val1)
+	case "oneOf":
+		return chordjson.ObjectOf("passingSchemas", e.params.val1)
+	case "if":
+		return chordjson.ObjectOf("failingKeyword", e.params.val1)
+	case RefineKey:
+		return chordjson.ObjectOf("index", e.params.val1, "message", e.params.val2)
+	case "exclusiveMaximum", "exclusiveMinimum", "maximum", "minimum":
+		return chordjson.ObjectOf("comparison", e.params.val1, "limit", e.params.val2)
+	case "dependencies", "dependentRequired":
+		return chordjson.ObjectOf("property", e.params.val1, "dependencies", e.params.val2)
+	case "contains":
+		if e.params.val2 != nil {
+			return chordjson.ObjectOf("minContains", e.params.val1, "maxContains", e.params.val2)
+		}
+		return chordjson.ObjectOf("minContains", e.params.val1)
+	}
+	return chordjson.NewObject(0)
 }
 
-type compiledSchema struct {
-	schema *jsonschema.Schema
-	err    error
-}
-
-func compile(schema any) (*jsonschema.Schema, error) {
-	if schema == nil {
-		schema = map[string]any{}
-	}
-	text, err := jsstring.MarshalJSON(Plain(schema))
-	if err != nil {
-		return nil, err
-	}
-	key := string(text)
-	compiled.Lock()
-	defer compiled.Unlock()
-	if entry, ok := compiled.byText[key]; ok {
-		return entry.schema, entry.err
-	}
-	var document any
-	//portlint:allow jsonclone chord schema.ts:39 Value.Check(schema, value) compiles TypeBox's schema; the text is the cache key anyway, the decode runs only on a cache miss (once per distinct schema), and it gives the cached validator strict JSON data (json.Number, RawMessage and struct members decoded) that no caller can mutate later
-	if err := json.Unmarshal(text, &document); err != nil { //perf:ok the compile cache fill: once per distinct schema text, which is also the cache key
-		return nil, err
-	}
-	compiler := jsonschema.NewCompiler()
-	RegisterFormats(compiler)
-	entry := &compiledSchema{}
-	if entry.err = compiler.AddResource("schema.json", CompilerSchema(document)); entry.err == nil {
-		entry.schema, entry.err = compiler.Compile("schema.json")
-	}
-	if compiled.byText == nil {
-		compiled.byText = map[string]*compiledSchema{}
-	} else if len(compiled.byText) >= compiledCacheLimit {
-		clear(compiled.byText)
-	}
-	compiled.byText[key] = entry
-	return entry.schema, entry.err
-}
-
-// Check is Value.Check: whether value matches schema. A schema the validator cannot compile matches nothing.
-func Check(schema, value any) bool {
-	validator, err := compile(schema)
-	return err == nil && validator.Validate(Plain(value)) == nil
-}
+// Check is Value.Check: whether value matches schema (the walk of RefineCheck, with no refinements to run). A walk of a schema that
+// refers to itself panics with a *StackOverflowError, as TypeBox ends in a RangeError.
+func Check(schema, value any) bool { return RefineCheck(schema, value, nil) }
 
 // Plain returns value with every *chordjson.Object as a map[string]any and every Go number as float64, the form the
-// validator reads. Other values are returned as they are.
+// walkers read. Other values are returned as they are.
 func Plain(value any) any {
 	switch typed := value.(type) {
+	case *Ordered:
+		if typed == nil {
+			return nil
+		}
+		out := make(map[string]any, len(typed.members))
+		for key, item := range typed.members {
+			out[key] = Plain(item)
+		}
+		return out
 	case *chordjson.Object:
 		if typed == nil {
 			return nil
@@ -131,7 +133,8 @@ func Plain(value any) any {
 	}
 }
 
-// Clone is Value.Clone: a deep copy of a JSON value; objects keep their kind (map or ordered object).
+// Clone is Value.Clone: a deep copy of a JSON value; objects keep their kind (map or ordered object). As system/memory/clone.mjs does for a prototype-pollution
+// defence, the copy of an object leaves out the members named "__proto__", "constructor" and "prototype".
 func Clone(value any) any {
 	switch typed := value.(type) {
 	case *chordjson.Object:
@@ -140,13 +143,17 @@ func Clone(value any) any {
 		}
 		out := chordjson.NewObject(typed.Len())
 		for key, item := range typed.All() {
-			out.Set(key, Clone(item))
+			if !isUnsafeKey(key) {
+				out.Set(key, Clone(item))
+			}
 		}
 		return out
 	case map[string]any:
 		out := make(map[string]any, len(typed))
 		for key, item := range typed {
-			out[key] = Clone(item)
+			if !isUnsafeKey(key) {
+				out[key] = Clone(item)
+			}
 		}
 		return out
 	case []any:
@@ -158,6 +165,11 @@ func Clone(value any) any {
 	default:
 		return value
 	}
+}
+
+// isUnsafeKey is Guard.IsUnsafePropertyKey.
+func isUnsafeKey(key string) bool {
+	return key == "__proto__" || key == "constructor" || key == "prototype"
 }
 
 // object is a mutable view of a JSON object value of either Go kind.
@@ -213,19 +225,41 @@ func (o object) remove(key string) {
 }
 
 func schemaMap(schema any) map[string]any {
-	typed, _ := schema.(map[string]any)
+	typed, _ := objectMap(schema)
 	return typed
+}
+
+// objectMap reads a schema node held as a Go map or as an ordered *chordjson.Object (members kept as they are: a nested
+// node of either kind stays one). An ordered node is copied to a map; callers that need its member order read it from the
+// *chordjson.Object (properties).
+func objectMap(value any) (map[string]any, bool) {
+	switch typed := value.(type) {
+	case map[string]any:
+		return typed, true
+	case *Ordered:
+		if typed == nil {
+			return nil, false
+		}
+		return typed.members, true
+	case *chordjson.Object:
+		if typed == nil {
+			return nil, false
+		}
+		out := maps.Collect(typed.All())
+		return out, true
+	}
+	return nil, false
 }
 
 func typeIs(schema map[string]any, name string) bool { return schema["type"] == name }
 
 func isObjectKind(schema map[string]any) bool {
-	_, ok := schema["properties"].(map[string]any)
+	_, ok := objectMap(schema["properties"])
 	return typeIs(schema, "object") && ok
 }
 
 func isRecordKind(schema map[string]any) bool {
-	patterns, ok := schema["patternProperties"].(map[string]any)
+	patterns, ok := objectMap(schema["patternProperties"])
 	return typeIs(schema, "object") && ok && len(patterns) == 1 && !isObjectKind(schema)
 }
 
@@ -235,12 +269,13 @@ func isTupleKind(schema map[string]any) bool {
 }
 
 func isArrayKind(schema map[string]any) bool {
-	_, ok := schema["items"].(map[string]any)
+	_, ok := objectMap(schema["items"])
 	return typeIs(schema, "array") && ok
 }
 
 func recordEntry(schema map[string]any) (*regexp.Regexp, any) {
-	for pattern, value := range schema["patternProperties"].(map[string]any) {
+	patterns, _ := objectMap(schema["patternProperties"])
+	for pattern, value := range patterns {
 		expression, err := CompilePattern(pattern)
 		if err != nil {
 			return nil, value
@@ -251,6 +286,14 @@ func recordEntry(schema map[string]any) (*regexp.Regexp, any) {
 }
 
 func properties(schema map[string]any) (map[string]any, []string) {
+	if ordered, ok := schema["properties"].(*Ordered); ok && ordered != nil {
+		return ordered.members, ordered.keys
+	}
+	if ordered, ok := schema["properties"].(*chordjson.Object); ok && ordered != nil {
+		// Members are visited in the order the schema declared them, as TypeBox's Object.keys does.
+		props, _ := objectMap(ordered)
+		return props, ordered.Keys()
+	}
 	props, _ := schema["properties"].(map[string]any)
 	keys := make([]string, 0, len(props))
 	for key := range props {
@@ -366,7 +409,8 @@ func evaluateIntersect(schema map[string]any) map[string]any {
 		if m == nil || !isObjectKind(m) {
 			return nil
 		}
-		maps.Copy(props, m["properties"].(map[string]any))
+		inner, _ := objectMap(m["properties"])
+		maps.Copy(props, inner)
 		if names, ok := m["required"].([]any); ok {
 			required = append(required, names...)
 		}

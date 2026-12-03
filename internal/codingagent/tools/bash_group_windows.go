@@ -4,17 +4,19 @@
 package tools
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"runtime"
-	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 
+	"github.com/MichaelKinsy/PiG/internal/jobgroup"
 	"github.com/MichaelKinsy/PiG/internal/nodespawn"
 )
 
@@ -24,18 +26,28 @@ import (
 // spawns bash with detached:false on win32; the tree is reaped by
 // killProcessGroup via taskkill and the job.
 // Ports packages/coding-agent/src/utils/shell.ts
-func setProcessGroup(cmd *exec.Cmd) {
-	if cmd.SysProcAttr == nil {
-		cmd.SysProcAttr = &syscall.SysProcAttr{}
-	}
-	cmd.SysProcAttr.CreationFlags |= windows.CREATE_SUSPENDED
-}
+func setProcessGroup(cmd *exec.Cmd) { jobgroup.Suspend(cmd) }
+
+// exitKillTimeout bounds the whole Windows exit-path kill (taskkill, job
+// termination, and waiting on job members) so a wedged child or taskkill cannot
+// block shutdown past Windows's ~5 s console-close window (Pi 31b407dc63, #11889).
+// upstream: packages/coding-agent/src/utils/shell.ts:killTrackedDetachedChildren
+const exitKillTimeout = 2000 * time.Millisecond
 
 // windowsTaskkillCommand detaches the hidden cleanup process from the caller's
 // console, as upstream's spawn with stdio "ignore", detached: true, and
 // windowsHide: true does.
 func windowsTaskkillCommand(pid int) *exec.Cmd {
-	command := newTaskkillCommand(pid)
+	return configureWindowsTaskkill(newTaskkillCommand(pid))
+}
+
+// windowsTaskkillCommandContext configures a bounded multi-PID taskkill for
+// the exit path (Pi 31b407dc63, #11889).
+func windowsTaskkillCommandContext(ctx context.Context, pids ...int) *exec.Cmd {
+	return configureWindowsTaskkill(newTaskkillCommandContext(ctx, pids...))
+}
+
+func configureWindowsTaskkill(command *exec.Cmd) *exec.Cmd {
 	command.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_NEW_PROCESS_GROUP | windows.DETACHED_PROCESS}
 	nodespawn.HideWindow(command, nodespawn.Ignore, nodespawn.Ignore, nodespawn.Ignore)
 	return command
@@ -51,7 +63,74 @@ func windowsTaskkillCommand(pid int) *exec.Cmd {
 // grandchild keeps its working directory open after the tool returns.
 func killProcessGroup(p *os.Process) error {
 	runTaskkill(windowsTaskkillCommand(p.Pid), (*exec.Cmd).Run)
-	v, ok := bashJobs.Load(p.Pid)
+	return terminateAndWaitBashJob(p.Pid)
+}
+
+// killTrackedProcessGroups ends every tracked shell tree on the exit path
+// within one shared exitKillTimeout budget: one bounded taskkill across all
+// PIDs, then TerminateJobObject for every tracked job, then bounded waits on
+// the job members using the remaining budget. When the deadline expires, exit
+// proceeds as in Pi (Pi 31b407dc63, #11889).
+// upstream: packages/coding-agent/src/utils/shell.ts:killTrackedDetachedChildren
+func killTrackedProcessGroups(processes []*os.Process) {
+	killTrackedProcessGroupsWithTimeout(processes, exitKillTimeout, (*exec.Cmd).Run, windows.WaitForSingleObject)
+}
+
+func killTrackedProcessGroupsWithTimeout(
+	processes []*os.Process,
+	budget time.Duration,
+	run func(*exec.Cmd) error,
+	waitHandle func(windows.Handle, uint32) (uint32, error),
+) {
+	if len(processes) == 0 {
+		return
+	}
+	//portlint:allow clock exitKillTimeout bounds the synchronous Windows shutdown kill against the ~5 s OS console-close deadline (Pi 31b407dc63, #11889)
+	deadline := time.Now().Add(budget)
+	pids := make([]int, len(processes))
+	for i, p := range processes {
+		pids[i] = p.Pid
+	}
+	//portlint:allow ctxbackground KillTrackedDetachedChildren is a synchronous shutdown exit hook with no caller context; its deadline is Pi's 2000 ms bound
+	ctx, cancel := context.WithDeadline(context.Background(), deadline)
+	defer cancel()
+	runTaskkill(windowsTaskkillCommandContext(ctx, pids...), run)
+	// Always issue TerminateJobObject for every tracked job (it is immediate),
+	// even if taskkill consumed the deadline, and collect member handles first.
+	var allMembers []windows.Handle
+	defer func() {
+		for _, h := range allMembers {
+			_ = windows.CloseHandle(h)
+		}
+	}()
+	for _, pid := range pids {
+		v, ok := bashJobs.Load(pid)
+		if !ok {
+			continue
+		}
+		job := v.(windows.Handle)
+		members, _ := openJobMembers(job)
+		allMembers = append(allMembers, members...)
+		_ = windows.TerminateJobObject(job, 1)
+	}
+	for _, h := range allMembers {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return
+		}
+		// Round up partial milliseconds so a sub-millisecond remainder does not spin as 0.
+		ms := uint32((remaining + time.Millisecond - 1) / time.Millisecond)
+		event, err := waitHandle(h, ms)
+		if err != nil || event == uint32(windows.WAIT_TIMEOUT) {
+			if time.Until(deadline) <= 0 {
+				return
+			}
+		}
+	}
+}
+
+func terminateAndWaitBashJob(pid int) error {
+	v, ok := bashJobs.Load(pid)
 	if !ok {
 		return nil
 	}
@@ -114,95 +193,17 @@ func openJobMembers(job windows.Handle) ([]windows.Handle, error) {
 }
 
 // bashJobs maps a shell's pid to the job object that holds its descendants.
-var bashJobs sync.Map
+var bashJobs = jobgroup.Jobs
 
-// attachProcessGroup puts the shell, started suspended, in a job object so
-// all its descendants join the job, then resumes it. A failure leaves taskkill
+// attachProcessGroup puts the shell, started suspended, in a job object so all its descendants join the job, then resumes it. A failure leaves taskkill
 // as the only reaper.
-func attachProcessGroup(p *os.Process) {
-	defer func() {
-		// A shell left suspended would hang the command forever; kill it so the run fails instead.
-		if !resumeProcess(p.Pid) {
-			_ = p.Kill()
-		}
-	}()
-	job, err := windows.CreateJobObject(nil, nil)
-	if err != nil {
-		return
-	}
-	h, err := windows.OpenProcess(windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE, false, uint32(p.Pid))
-	if err == nil {
-		err = windows.AssignProcessToJobObject(job, h)
-		_ = windows.CloseHandle(h)
-	}
-	if err != nil {
-		_ = windows.CloseHandle(job)
-		return
-	}
-	bashJobs.Store(p.Pid, job)
-}
-
-// resumeProcess resumes every thread of the suspended process pid (its main
-// thread, the only one a CREATE_SUSPENDED start creates). It reports whether
-// it resumed one.
-func resumeProcess(pid int) bool {
-	snapshot, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPTHREAD, 0)
-	if err != nil {
-		return false
-	}
-	defer func() { _ = windows.CloseHandle(snapshot) }()
-	resumed := false
-	entry := windows.ThreadEntry32{Size: uint32(unsafe.Sizeof(windows.ThreadEntry32{}))}
-	for err = windows.Thread32First(snapshot, &entry); err == nil; err = windows.Thread32Next(snapshot, &entry) {
-		if entry.OwnerProcessID != uint32(pid) {
-			continue
-		}
-		h, openErr := windows.OpenThread(windows.THREAD_SUSPEND_RESUME, false, entry.ThreadID)
-		if openErr != nil {
-			continue
-		}
-		if _, resumeErr := windows.ResumeThread(h); resumeErr == nil {
-			resumed = true
-		}
-		_ = windows.CloseHandle(h)
-	}
-	return resumed
-}
+func attachProcessGroup(p *os.Process) { jobgroup.Attach(p) }
 
 // releaseProcessGroup closes the job handle. Closing it does not kill the job.
-func releaseProcessGroup(p *os.Process) {
-	if v, ok := bashJobs.LoadAndDelete(p.Pid); ok {
-		_ = windows.CloseHandle(v.(windows.Handle))
-	}
-}
+func releaseProcessGroup(p *os.Process) { jobgroup.Release(p) }
 
-// processGroupMayHoldOutput reports whether a process of the shell's job is
-// still alive, and so may still hold the output pipe. Every descendant joins
-// the job and cannot break away (the job does not allow it), so an empty job
-// means every write end is closed. Without a job it reports true.
-func processGroupMayHoldOutput(p *os.Process) bool {
-	v, ok := bashJobs.Load(p.Pid)
-	if !ok {
-		return true
-	}
-	// The goroutine stack can move while the x/sys wrapper runs, before the system call, and the wrapper takes the buffer as a uintptr, so the buffer is pinned, which places it on the heap.
-	info := new(jobBasicAccounting)
-	var pinner runtime.Pinner
-	pinner.Pin(info)
-	defer pinner.Unpin()
-	if err := windows.QueryInformationJobObject(v.(windows.Handle), windows.JobObjectBasicAccountingInformation, uintptr(unsafe.Pointer(info)), uint32(unsafe.Sizeof(*info)), nil); err != nil { //nolint:gosec // G103: QueryInformationJobObject fills the pinned JOBOBJECT_BASIC_ACCOUNTING_INFORMATION jobBasicAccounting mirrors, and x/sys takes it as uintptr.
-		return true
-	}
-	return info.ActiveProcesses != 0
-}
-
-// jobBasicAccounting is JOBOBJECT_BASIC_ACCOUNTING_INFORMATION.
-type jobBasicAccounting struct {
-	TotalUserTime, TotalKernelTime                     int64
-	ThisPeriodTotalUserTime, ThisPeriodTotalKernelTime int64
-	TotalPageFaultCount, TotalProcesses                uint32
-	ActiveProcesses, TotalTerminatedProcesses          uint32
-}
+// processGroupMayHoldOutput reports whether a process of the shell's job is still alive, and so may still hold the output pipe.
+func processGroupMayHoldOutput(p *os.Process) bool { return jobgroup.MayHoldOutput(p) }
 
 // shellExitCode returns the process exit code. Windows processes end with an
 // exit code; upstream's fallback for a missing one is 1.

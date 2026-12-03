@@ -40,7 +40,8 @@ func tmuxKeyboardSetup(query func(string) string) string {
 	}
 
 	if extKeysFormat == "xterm" {
-		return "tmux extended-keys-format is xterm. Pi works best with csi-u. " +
+		// pig divergence (D2): the warning names PiG where Pi's names Pi ("Product name in messages").
+		return "tmux extended-keys-format is xterm. PiG works best with csi-u. " +
 			"Add `set -g extended-keys-format csi-u` to ~/.tmux.conf and restart tmux."
 	}
 
@@ -51,6 +52,7 @@ func tmuxKeyboardSetup(query func(string) string) string {
 func tmuxShowOption(option string) string {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second) // upstream: coding-agent/src/modes/interactive/interactive-mode.ts:runTmuxShow
 	defer cancel()
+	//nolint:gosec // G204 (class a): program is the literal tmux; args are fixed show -gv and one of two fixed option names.
 	cmd := exec.CommandContext(ctx, "tmux", "show", "-gv", option)
 	// Upstream's spawn finds tmux with libuv's search on Windows.
 	nodespawn.SetProgram(cmd)

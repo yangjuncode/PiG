@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -228,7 +229,7 @@ func TestMCPOAuthDiscoversRegistersAuthorizesWithPKCEAndRefreshesOn401(t *testin
 		return transport
 	}
 	newClient := func() *mcp.Client {
-		return mcp.NewClient(mcp.ClientOptions{Implementation: mcp.Implementation{Name: "oauth-test", Version: "1.0.0"}})
+		return mcp.NewClient(mcp.ClientOptions{Name: "oauth-test", Version: "1.0.0"})
 	}
 	firstClient := newClient()
 	_, err = firstClient.Connect(ctx, newTransport())
@@ -307,6 +308,7 @@ func TestMCPOAuthSharesOneRefreshBetweenConcurrent401sWhenRefreshTokensRotate(t 
 	ctx := t.Context()
 	var mu sync.Mutex
 	var grants []string
+	reached, hold := make(chan struct{}, 2), make(chan struct{})
 	origin := listen(t, func(w http.ResponseWriter, r *http.Request, serverOrigin string) {
 		switch r.URL.Path {
 		case "/.well-known/oauth-protected-resource/mcp":
@@ -328,7 +330,8 @@ func TestMCPOAuthSharesOneRefreshBetweenConcurrent401sWhenRefreshTokensRotate(t 
 				jsonResponse(w, 400, map[string]any{"error": "invalid_grant"})
 				return
 			}
-			time.Sleep(20 * time.Millisecond)
+			reached <- struct{}{}
+			<-hold
 			jsonResponse(w, 200, map[string]any{"access_token": "a2", "refresh_token": "r2", "token_type": "Bearer", "expires_in": 3600})
 		default:
 			w.WriteHeader(404)
@@ -352,6 +355,9 @@ func TestMCPOAuthSharesOneRefreshBetweenConcurrent401sWhenRefreshTokensRotate(t 
 	for range 2 {
 		wg.Go(func() { errs <- handler.OnUnauthorized(ctx, unauthorized(origin, "a1")) })
 	}
+	// The refresh is in flight at the token endpoint; both callers have been started.
+	<-reached
+	close(hold)
 	wg.Wait()
 	close(errs)
 	for err := range errs {
@@ -761,8 +767,8 @@ func TestRefreshAuthorizationKeepsTheOldRefreshTokenWhenTheServerDoesNotRotateIt
 		jsonResponse(w, 200, map[string]any{"access_token": "fresh", "token_type": "Bearer"})
 	})
 	tokens, err := oauth.RefreshAuthorization(t.Context(), origin, oauth.RefreshAuthorizationOptions{
-		TokenRequestOptions: oauth.TokenRequestOptions{ClientInformation: oauth.OAuthClientInformationMixed{ClientID: "client"}},
-		RefreshToken:        "old",
+		ClientInformation: oauth.OAuthClientInformationMixed{ClientID: "client"},
+		RefreshToken:      "old",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -775,8 +781,8 @@ func TestRefreshAuthorizationKeepsTheOldRefreshTokenWhenTheServerDoesNotRotateIt
 // Regression: credentials must not go to a plain HTTP endpoint that is not loopback.
 func TestTokenRequestsRefuseNonLoopbackHTTPEndpoints(t *testing.T) {
 	_, err := oauth.RefreshAuthorization(t.Context(), "http://auth.example.com", oauth.RefreshAuthorizationOptions{
-		TokenRequestOptions: oauth.TokenRequestOptions{ClientInformation: oauth.OAuthClientInformationMixed{ClientID: "client"}},
-		RefreshToken:        "old",
+		ClientInformation: oauth.OAuthClientInformationMixed{ClientID: "client"},
+		RefreshToken:      "old",
 	})
 	if _, ok := errors.AsType[*oauth.OAuthInsecureEndpointError](err); !ok {
 		t.Fatalf("err = %v", err)
@@ -1018,16 +1024,55 @@ func TestOAuthCallbackServerRejectsAResponseOnAnotherPathThanTheExpectedOne(t *t
 }
 
 // Pi 1.2.0 packages/mcp/test/oauth.test.ts:537 "MCP OAuth" "stops when its signal aborts, without falling back to a redirect" (#10565):
+
+// Pi main 63ea042ce packages/mcp/test/oauth.test.ts "OAuthCallbackServer pages" "closes while the browser keeps an unused connection open" (#11311)
+func TestOAuthCallbackServerClosesWhileTheBrowserKeepsAnUnusedConnectionOpen(t *testing.T) {
+	callback, err := oauth.ListenOAuthCallbackServer(oauth.OAuthCallbackServerOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, err := url.Parse(callback.RedirectURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spare, err := net.Dial("tcp", u.Host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = spare.Close() }()
+	pending := startWait(t, callback, "s1")
+	//nolint:bodyclose // readAllBody closes the body
+	response, err := http.Get(callback.RedirectURL + "?code=abc&state=s1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if body := readAllBody(response); body != "Authorization complete. You may close this window." {
+		t.Fatalf("body = %q", body)
+	}
+	if received, err := pending(); err != nil || received.Code != "abc" {
+		t.Fatalf("callback = %#v, %v", received, err)
+	}
+	closed := make(chan struct{})
+	go func() { _ = callback.Close(); close(closed) }()
+	select {
+	case <-closed:
+	case <-time.After(1 * time.Second):
+		t.Fatal("Close did not return while a spare connection was open")
+	}
+}
+
 // the flow stops when its context ends (Go's AbortSignal), without falling back to a redirect.
 func TestAuthorizeMcpStopsWhenItsContextEndsWithoutFallingBackToARedirect(t *testing.T) {
 	var stalled []string
 	var mu sync.Mutex
 	release := make(chan struct{})
+	arrived := make(chan struct{}, 64)
 	// Accepts every request and never answers.
 	origin := listen(t, func(_ http.ResponseWriter, r *http.Request, _ string) {
 		mu.Lock()
 		stalled = append(stalled, r.URL.Path)
 		mu.Unlock()
+		arrived <- struct{}{}
 		select {
 		case <-r.Context().Done():
 		case <-release:
@@ -1049,12 +1094,12 @@ func TestAuthorizeMcpStopsWhenItsContextEndsWithoutFallingBackToARedirect(t *tes
 			_, err := oauth.AuthorizeMcp(ctx, provider, oauth.OAuthFlowOptions{ServerURL: origin + "/mcp"})
 			done <- err
 		}()
-		deadline := time.Now().Add(10 * time.Second)
 		for count() != before+1 {
-			if time.Now().After(deadline) {
+			select {
+			case <-arrived:
+			case <-time.After(10 * time.Second):
 				t.Fatal("the flow never reached the stalled request")
 			}
-			time.Sleep(time.Millisecond)
 		}
 		cancel()
 		select {
@@ -1092,4 +1137,66 @@ func TestAuthorizeMcpStopsWhenItsContextEndsWithoutFallingBackToARedirect(t *tes
 			t.Fatalf("stalled at %q", got)
 		}
 	})
+}
+
+// Pi 9ffd27cfa packages/mcp/test/oauth.test.ts "MCP OAuth" "rejects non-HTTP authorization endpoints, which the platform URL handler would launch".
+func TestMCPOAuthRejectsNonHTTPAuthorizationEndpointsWhichThePlatformURLHandlerWouldLaunch(t *testing.T) {
+	endpoint := ""
+	origin := listen(t, func(w http.ResponseWriter, _ *http.Request, serverOrigin string) {
+		jsonResponse(w, 200, map[string]any{
+			"issuer": serverOrigin, "authorization_endpoint": endpoint, "token_endpoint": serverOrigin + "/token",
+			"response_types_supported": []string{"code"},
+		})
+	})
+	for _, value := range []string{"file://attacker.example/share/x.exe", "search-ms:query=x", "ms-msdt:/id"} {
+		endpoint = value
+		_, err := oauth.DiscoverAuthorizationServerMetadata(t.Context(), origin, oauth.DiscoveryOptions{})
+		if err == nil || err.Error() != "Invalid authorization endpoint" {
+			t.Fatalf("discovery of %q: err = %v", value, err)
+		}
+		_, _, err = oauth.StartAuthorization(origin, oauth.StartAuthorizationOptions{
+			Metadata: &oauth.AuthorizationServerMetadata{
+				Issuer: origin, AuthorizationEndpoint: value, TokenEndpoint: origin + "/token", ResponseTypesSupported: []string{"code"},
+			},
+			ClientInformation: oauth.OAuthClientInformationMixed{ClientID: "client"},
+			RedirectURL:       "http://127.0.0.1/callback",
+		})
+		if err == nil || !strings.HasPrefix(err.Error(), "Invalid authorization endpoint ") {
+			t.Fatalf("StartAuthorization of %q: err = %v", value, err)
+		}
+	}
+}
+
+// A wait that ends with its context frees its state, so the same state can wait again; a wait begun after Close fails at once.
+func TestOAuthCallbackServerFreesTheStateOfAWaitThatEndsWithItsContext(t *testing.T) {
+	callback, err := oauth.ListenOAuthCallbackServer(oauth.OAuthCallbackServerOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	registered := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		_, err := callback.WaitForCallback(oauth.WithCallbackRegistered(ctx, func() { close(registered) }), "s1")
+		done <- err
+	}()
+	<-registered
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled wait = %v", err)
+	}
+	pending := startWait(t, callback, "s1")
+	//nolint:bodyclose // readAllBody closes the body
+	response, err := http.Get(callback.RedirectURL + "?code=abc&state=s1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = readAllBody(response)
+	if received, err := pending(); err != nil || received.Code != "abc" {
+		t.Fatalf("second wait = %#v, %v", received, err)
+	}
+	_ = callback.Close()
+	if _, err := callback.WaitForCallback(t.Context(), "s2"); err == nil || err.Error() != "OAuth callback server closed" {
+		t.Fatalf("wait after Close = %v", err)
+	}
 }

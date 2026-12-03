@@ -3,6 +3,8 @@ package packagemanager
 
 import (
 	"fmt"
+	"os"
+	"strings"
 	"sync"
 
 	sourceref "github.com/MichaelKinsy/PiG/coding/source"
@@ -16,6 +18,9 @@ type npmUpdateTarget struct {
 	ref    sourceref.Ref
 	source string
 	local  bool
+	// installedVersion is the version installed before the update, if any; targetVersion is the newer version the registry reported, if the lookup succeeded.
+	installedVersion string
+	targetVersion    string
 }
 
 type npmUpdateBatch struct {
@@ -25,7 +30,7 @@ type npmUpdateBatch struct {
 	sources  []npmUpdateTarget
 }
 
-func updateConfiguredSources(cwd string, sm *codingagent.SettingsManager, packages []ConfiguredPackage, progress ProgressCallback) error {
+func updateConfiguredSources(cwd string, sm *codingagent.SettingsManager, packages []ConfiguredPackage, progress ProgressCallback, output CommandOutput) error {
 	if IsOfflineModeEnabled() || len(packages) == 0 {
 		return nil
 	}
@@ -41,7 +46,7 @@ func updateConfiguredSources(cwd string, sm *codingagent.SettingsManager, packag
 			if err != nil {
 				return err
 			}
-			npm = append(npm, npmUpdateTarget{ref, pkg.Source.Source, pkg.Scope == "project"})
+			npm = append(npm, npmUpdateTarget{ref: ref, source: pkg.Source.Source, local: pkg.Scope == "project"})
 		case "git":
 			git = append(git, pkg)
 		}
@@ -49,7 +54,12 @@ func updateConfiguredSources(cwd string, sm *codingagent.SettingsManager, packag
 	checks := make([]func() error, len(npm))
 	shouldUpdate := make([]bool, len(npm))
 	for i, target := range npm {
-		checks[i] = func() error { shouldUpdate[i] = shouldUpdateNpmSource(cwd, sm, target.ref, target.local); return nil }
+		checks[i] = func() error {
+			check := shouldUpdateNpmSource(cwd, sm, target.ref, target.local)
+			shouldUpdate[i] = check.shouldUpdate
+			npm[i].installedVersion, npm[i].targetVersion = check.installedVersion, check.targetVersion
+			return nil
+		}
 	}
 	if err := runPackageTasks(checks, nil); err != nil {
 		return err
@@ -82,6 +92,8 @@ func updateConfiguredSources(cwd string, sm *codingagent.SettingsManager, packag
 		defer progressMu.Unlock()
 		EmitProgress(progress, event)
 	}
+	// updatedGit collects the Git packages whose commit changed, keyed by source and scope, so the results can follow configured order.
+	var updatedGit sync.Map
 	var tasks []func() error
 	for _, batch := range batches {
 		label := "user npm packages"
@@ -93,7 +105,11 @@ func updateConfiguredSources(cwd string, sm *codingagent.SettingsManager, packag
 		}
 		report(ProgressEvent{Type: "start", Action: "update", Source: label, Message: new(fmt.Sprintf("Updating %s...", label))})
 		tasks = append(tasks, func() error {
-			return FinishPackageProgress(report, "update", label, installNpmBatch(sm, batch))
+			if err := FinishPackageProgress(report, "update", label, installNpmBatch(sm, batch, output)); err != nil {
+				return err
+			}
+			reportUnchangedNpmUpdates(cwd, sm, batch, report)
+			return nil
 		})
 	}
 	if len(git) > 0 {
@@ -112,9 +128,16 @@ func updateConfiguredSources(cwd string, sm *codingagent.SettingsManager, packag
 						if j > 0 {
 							start(pkg)
 						}
-						err := FinishPackageProgress(report, "update", pkg.Source.Source, InstallManagedGit(cwd, sm.AgentDir(), sm, pkg.Source.Source, pkg.Scope == "project"))
+						checkout, _ := GitCheckoutPath(cwd, sm.AgentDir(), pkg.Source.Source, pkg.Scope == "project")
+						from := gitHead(checkout)
+						err := FinishPackageProgress(report, "update", pkg.Source.Source, InstallManagedGit(cwd, sm.AgentDir(), sm, pkg.Source.Source, pkg.Scope == "project", WithProgressReporter(report), WithCommandOutput(output)))
 						if err != nil && first == nil {
 							first = err
+						}
+						if err == nil {
+							if to := gitHead(checkout); from != to {
+								updatedGit.Store(updatedPackageKey{source: pkg.Source.Source, scope: pkg.Scope}, updatedPackage{kind: "git", scope: pkg.Scope, source: pkg.Source.Source, from: from, to: to})
+							}
 						}
 					}
 					return first
@@ -123,7 +146,81 @@ func updateConfiguredSources(cwd string, sm *codingagent.SettingsManager, packag
 			return runPackageTasks(gitTasks, func(i int) { start(groups[i][0]) })
 		})
 	}
-	return runPackageTasks(tasks, nil)
+	if err := runPackageTasks(tasks, nil); err != nil {
+		return err
+	}
+
+	var updated []updatedPackage
+	for i, target := range npm {
+		if !shouldUpdate[i] {
+			continue
+		}
+		to := ReadInstalledNpmVersion(npmInstalledPath(cwd, sm, target.ref, target.local))
+		if to != target.installedVersion {
+			updated = append(updated, updatedPackage{kind: "npm", scope: scopeOf(target.local), source: target.source, from: target.installedVersion, to: to})
+		}
+	}
+	// Keep Git results in configured order, independent of completion order.
+	for _, pkg := range git {
+		if update, ok := updatedGit.Load(updatedPackageKey{source: pkg.Source.Source, scope: pkg.Scope}); ok {
+			updated = append(updated, update.(updatedPackage))
+		}
+	}
+	// Report each changed package, for example "npm:foo 1.2.0 -> 1.3.0".
+	for _, pkg := range updated {
+		report(ProgressEvent{Type: "result", Action: "update", Source: pkg.source, Message: new(pkg.message())})
+	}
+	return nil
+}
+
+// updatedPackageKey identifies a configured Git package.
+type updatedPackageKey struct{ source, scope string }
+
+// updatedPackage is a configured package whose installed npm version or Git commit changed during an update. from and to are empty when
+// the package was not installed before or has no version or commit now.
+type updatedPackage struct {
+	kind, scope, source string
+	from, to            string
+}
+
+func scopeOf(local bool) string {
+	if local {
+		return "project"
+	}
+	return "user"
+}
+
+// message is `<source>[ (project)] <from> -> <to>`, with Git commits shortened to 7 characters.
+func (p updatedPackage) message() string {
+	format := func(value string) string {
+		switch {
+		case value == "":
+			return "(none)"
+		case p.kind == "git":
+			return value[:min(len(value), 7)]
+		}
+		return value
+	}
+	scope := ""
+	if p.scope == "project" {
+		scope = " (project)"
+	}
+	return p.source + scope + " " + format(p.from) + " -> " + format(p.to)
+}
+
+// gitHead is the commit a managed checkout is on, or "" when it does not exist or cannot be read (package-manager.ts getGitHead).
+func gitHead(checkout string) string {
+	if checkout == "" {
+		return ""
+	}
+	if _, err := os.Stat(checkout); err != nil {
+		return ""
+	}
+	head, err := RunWithTimeout(gitCaptureCommand(checkout, "rev-parse", "HEAD"), UpdateCheckNetworkTimeout)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(head)
 }
 
 // groupGitUpdatesByCheckout collects Git packages that resolve to one managed checkout, in input order, with groups ordered by their first package. Pi's updateConfiguredSources gives each package its own task and so races two updates of one checkout (package-manager.ts:1171-1181, 1931-1945): both fetch into one FETCH_HEAD and both run `git reset --hard`, which fails on index.lock. A source whose checkout path cannot be computed stays alone, so InstallManagedGit reports its error for that package only.
@@ -144,7 +241,23 @@ func groupGitUpdatesByCheckout(cwd, agentDir string, git []ConfiguredPackage) []
 	return groups
 }
 
-func installNpmBatch(sm *codingagent.SettingsManager, batch npmUpdateBatch) error {
+// reportUnchangedNpmUpdates warns about every announced update that left the installed version unchanged. npm can resolve stale
+// registry metadata shortly after a publish and install the old version without an error (package-manager.ts reportUnchangedNpmUpdates,
+// 0d23d534, #11571).
+func reportUnchangedNpmUpdates(cwd string, sm *codingagent.SettingsManager, batch npmUpdateBatch, report ProgressCallback) {
+	for _, target := range batch.sources {
+		if target.installedVersion == "" || target.targetVersion == "" {
+			continue
+		}
+		versionAfter := ReadInstalledNpmVersion(npmInstalledPath(cwd, sm, target.ref, batch.local))
+		if versionAfter != target.installedVersion {
+			continue
+		}
+		report(ProgressEvent{Type: "progress", Action: "update", Source: target.source, Message: new(fmt.Sprintf("%s is still %s (registry reports %s); npm registry metadata may be stale, try again in a few minutes", target.source, versionAfter, target.targetVersion))})
+	}
+}
+
+func installNpmBatch(sm *codingagent.SettingsManager, batch npmUpdateBatch, output CommandOutput) error {
 	if batch.local && !sm.IsProjectTrusted() {
 		return fmt.Errorf("Project is not trusted; refusing to access project package storage")
 	}
@@ -165,11 +278,15 @@ func installNpmBatch(sm *codingagent.SettingsManager, batch npmUpdateBatch) erro
 	if err != nil {
 		return err
 	}
-	installArgs := NpmInstallArgs(manager, specs[0], batch.root, batch.registry)
+	root, err := RealInstallRoot(batch.root)
+	if err != nil {
+		return err
+	}
+	installArgs := NpmInstallArgs(manager, specs[0], root, batch.registry)
 	args = append(args, installArgs[0])
 	args = append(args, specs...)
 	args = append(args, installArgs[2:]...)
-	return RunPackageProcess("", command[0], args...)
+	return RunPackageProcess(output, "", command[0], args...)
 }
 
 // runPackageTasks joins every started operation and reports the first rejection. Start callbacks run in input order before work leaves the queue; metadata and Git pools use Pi's bounded concurrency.

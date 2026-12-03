@@ -21,18 +21,22 @@ import (
 // replicatedReadyOnly names the replicated fields that are written outside a state snapshot, with the reason: they never change within a connection or
 // have their own notify.
 var replicatedReadyOnly = map[string]string{
-	"cwd":    "fixed for the connection: the ready payload's working directory",
-	"mode":   "fixed for the connection: the ready payload's run mode",
-	"width":  "width_change notifies",
-	"height": "height_change notifies",
+	"cwd":                  "fixed for the connection: the ready payload's working directory",
+	"mode":                 "fixed for the connection: the ready payload's run mode",
+	"childSessionDepth":    "fixed for the connection: nesting depth stamped once in the ready payload (D664)",
+	"maxChildSessionDepth": "fixed for the connection: recursion ceiling stamped once in the ready payload (D664)",
+	"width":                "width_change notifies",
+	"height":               "height_change notifies",
 	// Fields the OnLoaded and subscription machinery keep beside the replicated state: no snapshot carries them.
-	"sourceInfo":      "the loader's provenance, stamped once in the ready payload and fixed for the connection",
-	"sourceInfoKnown": "set with sourceInfo from the ready payload",
-	"loadedMu":        "guards the OnLoaded handlers, which are not host state",
-	"loadedFuncs":     "the OnLoaded handlers registered before Run, not host state",
-	"loadedDone":      "closes when the OnLoaded handlers returned, not host state",
-	"themeFeed":       "delivers a theme change to the OnThemeChange handlers; the theme itself is assigned by setUITheme",
-	"expandedFeed":    "delivers a tool-expansion change to the OnToolsExpandedChange handlers; the state itself is assigned by setToolsExpanded",
+	"sourceInfo":        "the loader's provenance, stamped once in the ready payload and fixed for the connection",
+	"sourceInfoKnown":   "set with sourceInfo from the ready payload",
+	"loadedMu":          "guards the OnLoaded handlers, which are not host state",
+	"loadedFuncs":       "the OnLoaded handlers registered before Run, not host state",
+	"loadedDone":        "closes when the OnLoaded handlers returned, not host state",
+	"themeFeed":         "delivers a theme change to the OnThemeChange handlers; the theme itself is assigned by setUITheme",
+	"expandedFeed":      "delivers a tool-expansion change to the OnToolsExpandedChange handlers; the state itself is assigned by setToolsExpanded",
+	"branchFeed":        "delivers a Git branch change to the FooterData.OnBranchChange handlers; notifyFooterData publishes it when a footer update reports a branch change, and no snapshot field backs it",
+	"viewAbilitiesFeed": "delivers a change of the client abilities to the OnViewAbilities handlers; the abilities themselves (views.abilities) are assigned by viewState.applyAbilities, which handleNotifyAt calls for the ready state and every state_update",
 }
 
 func readRepoFile(t *testing.T, rel string) string {
@@ -56,7 +60,8 @@ func funcBody(t *testing.T, src string, start *regexp.Regexp) string {
 		end := i + 1
 		for ; end < len(lines); end++ {
 			l := lines[end]
-			if strings.TrimSpace(l) != "" && len(l)-len(strings.TrimLeft(l, " \t")) <= indent {
+			// A signature rustfmt wrapped over several lines closes its parameter list with ")" at the function's own indent.
+			if strings.TrimSpace(l) != "" && len(l)-len(strings.TrimLeft(l, " \t")) <= indent && !strings.HasPrefix(strings.TrimSpace(l), ")") {
 				break
 			}
 		}

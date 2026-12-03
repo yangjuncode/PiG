@@ -1,23 +1,13 @@
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { unlink } from "node:fs/promises";
-import * as os from "node:os";
 import { Container, getKeybindings, Input, Spacer, Text, truncateToWidth, visibleWidth, } from "../../../../../pi-tui.mjs";
 import { KeybindingsManager } from "../../../core/keybindings.js";
-import { canonicalizePath as _canonicalizePath } from "../../../utils/paths.js";
+import { canonicalizePath, getPathComparisonKey, shortenHomePath } from "../../../utils/paths.js";
 import { theme } from "../theme/theme.js";
 import { DynamicBorder } from "./dynamic-border.js";
 import { keyHint, keyText } from "./keybinding-hints.js";
 import { filterAndSortSessions, hasSessionName } from "./session-selector-search.js";
-function shortenPath(path) {
-    const home = os.homedir();
-    if (!path)
-        return path;
-    if (path.startsWith(home)) {
-        return `~${path.slice(home.length)}`;
-    }
-    return path;
-}
 function formatSessionDate(date) {
     const now = new Date();
     const diffMs = now.getTime() - date.getTime();
@@ -38,10 +28,9 @@ function formatSessionDate(date) {
         return `${Math.floor(diffDays / 30)}mo`;
     return `${Math.floor(diffDays / 365)}y`;
 }
-function canonicalizePath(path) {
-    if (!path)
-        return path;
-    return _canonicalizePath(path);
+/** Comparison key for a session file path; follows symlinks and ignores case on Windows. */
+function getSessionPathKey(path) {
+    return getPathComparisonKey(canonicalizePath(path));
 }
 class SessionSelectorHeader {
     scope;
@@ -167,14 +156,14 @@ class SessionSelectorHeader {
 function buildSessionTree(sessions) {
     const byPath = new Map();
     for (const session of sessions) {
-        const sessionPath = canonicalizePath(session.path) ?? session.path;
+        const sessionPath = getSessionPathKey(session.path);
         byPath.set(sessionPath, { session, children: [], latestActivity: session.modified.getTime() });
     }
     const roots = [];
     for (const session of sessions) {
-        const sessionPath = canonicalizePath(session.path) ?? session.path;
+        const sessionPath = getSessionPathKey(session.path);
         const node = byPath.get(sessionPath);
-        const parentPath = canonicalizePath(session.parentSessionPath);
+        const parentPath = session.parentSessionPath ? getSessionPathKey(session.parentSessionPath) : undefined;
         if (parentPath && byPath.has(parentPath)) {
             byPath.get(parentPath).children.push(node);
         }
@@ -234,6 +223,8 @@ class SessionList {
     filteredSessions = [];
     selectedIndex = 0;
     selectionTouched = false;
+    // Session to select once it appears, while a progressive reload has not yet delivered it
+    pendingSelectedPath;
     searchInput;
     showCwd = false;
     sortMode = "threaded";
@@ -241,7 +232,7 @@ class SessionList {
     keybindings;
     showPath = false;
     confirmingDeletePath = null;
-    currentSessionCanonicalPath;
+    currentSessionPathKey;
     onSelect;
     onCancel;
     onExit = () => { };
@@ -271,7 +262,7 @@ class SessionList {
         this.sortMode = sortMode;
         this.nameFilter = nameFilter;
         this.keybindings = keybindings;
-        this.currentSessionCanonicalPath = canonicalizePath(currentSessionFilePath);
+        this.currentSessionPathKey = currentSessionFilePath ? getSessionPathKey(currentSessionFilePath) : undefined;
         this.filterSessions("");
         // Handle Enter in search input - select current item
         this.searchInput.onSubmit = () => {
@@ -291,8 +282,13 @@ class SessionList {
         this.nameFilter = nameFilter;
         this.filterSessions(this.searchInput.getValue());
     }
-    setSessions(sessions, showCwd) {
-        const selectedPath = this.selectionTouched ? this.getSelectedSessionPath() : undefined;
+    /**
+     * @param partial true when more sessions are still loading; a selected session missing from a
+     * partial list stays the selection target until it arrives
+     */
+    setSessions(sessions, showCwd, partial = false) {
+        const pendingPath = this.selectionTouched ? this.pendingSelectedPath : undefined;
+        const selectedPath = this.selectionTouched ? (pendingPath ?? this.getSelectedSessionPath()) : undefined;
         this.allSessions = sessions;
         this.showCwd = showCwd;
         this.filterSessions(this.searchInput.getValue());
@@ -301,8 +297,18 @@ class SessionList {
         }
         else if (selectedPath) {
             const selectedIndex = this.filteredSessions.findIndex((node) => node.session.path === selectedPath);
-            if (selectedIndex >= 0)
+            if (selectedIndex >= 0) {
                 this.selectedIndex = selectedIndex;
+                this.pendingSelectedPath = undefined;
+            }
+            else if (partial) {
+                // The selected session may not have loaded yet: keep it as the target instead of
+                // adopting whichever session the index now points to.
+                this.pendingSelectedPath = selectedPath;
+            }
+            else {
+                this.pendingSelectedPath = undefined;
+            }
         }
     }
     filterSessions(query) {
@@ -341,9 +347,9 @@ class SessionList {
         this.setConfirmingDeletePath(selected.session.path);
     }
     isCurrentSessionPath(path) {
-        if (!this.currentSessionCanonicalPath)
+        if (!this.currentSessionPathKey)
             return false;
-        return (canonicalizePath(path) ?? path) === this.currentSessionCanonicalPath;
+        return getSessionPathKey(path) === this.currentSessionPathKey;
     }
     invalidate() { }
     render(width) {
@@ -359,7 +365,7 @@ class SessionList {
                     emptyMessage = `  No named sessions found. Press ${toggleKey} to show all.`;
                 }
                 else {
-                    emptyMessage = `  No named sessions in current folder. Press ${toggleKey} to show all, or Tab to view all.`;
+                    emptyMessage = `  No named sessions in current folder. Press ${toggleKey} to show all, or ${keyText("tui.input.tab")} to view all.`;
                 }
             }
             else if (this.showCwd) {
@@ -368,7 +374,7 @@ class SessionList {
             }
             else {
                 // "Current folder" scope - hint to try "all"
-                emptyMessage = "  No sessions in current folder. Press Tab to view all.";
+                emptyMessage = `  No sessions in current folder. Press ${keyText("tui.input.tab")} to view all.`;
             }
             lines.push(theme.fg("muted", truncateToWidth(emptyMessage, width, "…")));
             return lines;
@@ -394,10 +400,10 @@ class SessionList {
             const msgCount = String(session.messageCount);
             let rightPart = `${msgCount} ${age}`;
             if (this.showCwd && session.cwd) {
-                rightPart = `${shortenPath(session.cwd)} ${rightPart}`;
+                rightPart = `${shortenHomePath(session.cwd)} ${rightPart}`;
             }
             if (this.showPath) {
-                rightPart = `${shortenPath(session.path)} ${rightPart}`;
+                rightPart = `${shortenHomePath(session.path)} ${rightPart}`;
             }
             // Cursor
             const cursor = isSelected ? theme.fg("accent", "› ") : "  ";
@@ -502,14 +508,14 @@ class SessionList {
         // Only triggers deletion when the query is empty; otherwise it is forwarded to the input
         if (kb.matches(keyData, "app.session.deleteNoninvasive")) {
             if (this.searchInput.getValue().length > 0) {
-                this.searchInput.handleInput(keyData);
-                this.filterSessions(this.searchInput.getValue());
+                this.handleSearchInput(keyData);
                 return;
             }
             this.startDeleteConfirmationForSelectedSession();
             return;
         }
         this.selectionTouched = true;
+        this.pendingSelectedPath = undefined;
         // Up arrow
         if (kb.matches(keyData, "tui.select.up")) {
             this.selectedIndex = Math.max(0, this.selectedIndex - 1);
@@ -541,9 +547,24 @@ class SessionList {
         }
         // Pass everything else to search input
         else {
-            this.searchInput.handleInput(keyData);
-            this.filterSessions(this.searchInput.getValue());
+            this.handleSearchInput(keyData);
         }
+    }
+    /** Applies a key to the search query; a changed, non-empty query selects the top row, the best match. */
+    handleSearchInput(keyData) {
+        const previousQuery = this.searchInput.getValue();
+        this.searchInput.handleInput(keyData);
+        const query = this.searchInput.getValue();
+        // Cursor keys leave the query as it is and must not move the selection.
+        if (query === previousQuery)
+            return;
+        this.filterSessions(query);
+        if (!query.trim())
+            return;
+        this.selectedIndex = 0;
+        // Untouched, sessions that are still loading keep the selection on the top row instead of on this session.
+        this.selectionTouched = false;
+        this.pendingSelectedPath = undefined;
     }
 }
 /**
@@ -586,6 +607,9 @@ async function deleteSessionFile(sessionPath) {
  * Component that renders a session selector
  */
 export class SessionSelectorComponent extends Container {
+    get capturesViewportInput() {
+        return this.mode !== "rename";
+    }
     handleInput(data) {
         if (this.mode === "rename") {
             const kb = getKeybindings();
@@ -749,7 +773,7 @@ export class SessionSelectorComponent extends Container {
         panel.addChild(new Spacer(1));
         panel.addChild(this.renameInput);
         panel.addChild(new Spacer(1));
-        panel.addChild(new Text(theme.fg("muted", `${keyText("tui.select.confirm")} to save · ${keyText("tui.select.cancel")} to cancel`), 1, 0));
+        panel.addChild(new Text(theme.fg("muted", `${keyText("tui.input.submit")} to save · ${keyText("tui.select.cancel")} to cancel`), 1, 0));
         this.buildBaseLayout(panel, { showHeader: false });
         this.requestRender();
     }
@@ -809,7 +833,7 @@ export class SessionSelectorComponent extends Container {
                     this.allSessions = sessions;
                 }
                 if (scope === this.scope)
-                    this.sessionList.setSessions(sessions, showCwd);
+                    this.sessionList.setSessions(sessions, showCwd, true);
             }
             if (scope !== this.scope)
                 return;
@@ -881,7 +905,7 @@ export class SessionSelectorComponent extends Container {
         const loading = (this.scope === "current" ? this.currentLoad : this.allLoad) !== null;
         this.header.setScope(this.scope);
         this.header.setLoading(loading);
-        this.sessionList.setSessions(sessions ?? [], this.scope === "all");
+        this.sessionList.setSessions(sessions ?? [], this.scope === "all", loading || sessions === null);
         this.requestRender();
         if (sessions === null && !loading)
             void this.loadScope(this.scope);

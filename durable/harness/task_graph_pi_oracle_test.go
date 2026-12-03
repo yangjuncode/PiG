@@ -10,15 +10,16 @@ import (
 	"fmt"
 	"math/rand"
 	"os/exec"
-	"path/filepath"
 	"reflect"
 	"sync"
 	"testing"
 
+	"github.com/MichaelKinsy/PiG/chord"
+
 	"github.com/MichaelKinsy/PiG/durable"
 	"github.com/MichaelKinsy/PiG/durable/session"
 	"github.com/MichaelKinsy/PiG/durable/storage"
-	"github.com/MichaelKinsy/PiG/internal/testenv"
+	"github.com/MichaelKinsy/PiG/internal/pioracle"
 )
 
 // graphStep is one Session commit of a seeded program: "make" creates conversations and tasks, "advance" replaces one task's state.
@@ -77,14 +78,15 @@ func runPigTaskGraph(t *testing.T, program []graphStep) []graphOutcome {
 	ctx := context.Background()
 	store := storage.NewMemoryStorage()
 	line := session.CreateSession(store)
-	view := NewTaskGraphView(line, store, TaskGraphBlocking{Blocked: func(BlockedSubject) durable.BlockedReason { return "" }, SubscribeBlocked: func(func()) func() { return func() {} }})
+	view := NewTaskGraphView(line, TaskGraphBlocking{Blocked: func(BlockedSubject) durable.BlockedReason { return "" }, SubscribeBlocked: func(func()) func() { return func() {} }})
 	live, err := view.Watch(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var mu sync.Mutex
 	var deliveries []graphDelivery
-	live.Start(func(_ context.Context, _ TaskGraph, ops []durable.Op) error {
+	live.Start(onValue(func(_ context.Context, change chord.WatchCall[TaskGraph]) error {
+		ops := change.Ops
 		encoded, err := json.Marshal(ops)
 		if err != nil {
 			return err
@@ -93,7 +95,7 @@ func runPigTaskGraph(t *testing.T, program []graphStep) []graphOutcome {
 		deliveries = append(deliveries, graphDelivery{Ops: encoded})
 		mu.Unlock()
 		return nil
-	})
+	}))
 	var convs []durable.ConversationId
 	var tasks []durable.TaskId
 	var outcomes []graphOutcome
@@ -183,7 +185,7 @@ func runPigTaskGraph(t *testing.T, program []graphStep) []graphOutcome {
 			outcome.OK = encoded
 		}
 		line.WaitDeliveries()
-		fresh, err := NewTaskGraphView(line, store, TaskGraphBlocking{Blocked: func(BlockedSubject) durable.BlockedReason { return "" }, SubscribeBlocked: func(func()) func() { return func() {} }}).Watch(ctx)
+		fresh, err := NewTaskGraphView(line, TaskGraphBlocking{Blocked: func(BlockedSubject) durable.BlockedReason { return "" }, SubscribeBlocked: func(func()) func() { return func() {} }}).Watch(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -261,9 +263,8 @@ func TestTaskGraphViewMatchesPiOnSeededPrograms(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	root := testenv.ModuleRoot(t)
-	cmd := exec.CommandContext(t.Context(), "node", "--disable-warning=ExperimentalWarning", "testdata/taskgraph_oracle.mjs", filepath.Join(root, ".upstream", "current", "packages"))
-	cmd.Env = append(cmd.Environ(), "PI_INTEROP_DIR="+filepath.Join(root, "durable", "interop")+"/")
+	cmd := exec.CommandContext(t.Context(), "node", "--disable-warning=ExperimentalWarning", "testdata/taskgraph_oracle.mjs", pioracle.Packages(t))
+	cmd.Env = append(cmd.Environ(), "PI_INTEROP_DIR="+pioracle.Project(t))
 	cmd.Stdin = bytes.NewReader(payload)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr

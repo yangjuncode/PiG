@@ -17,12 +17,12 @@ import (
 
 // defaultTimeoutMs is the default deadline per execution.
 //
-// Ports packages/codemode/src/runtime/host.ts (DEFAULT_TIMEOUT_MS).
+// Ports packages/codemode/src/runtime/execution.ts (DEFAULT_TIMEOUT_MS).
 const defaultTimeoutMs = 300_000
 
 // reservedGlobals are the names a global may not shadow.
 //
-// Ports packages/codemode/src/runtime/host.ts (RESERVED_GLOBALS).
+// Ports packages/codemode/src/runtime/execution.ts (RESERVED_GLOBALS).
 var reservedGlobals = []string{"tools", "ALL_TOOLS", "console", "text", "image", "exit", "globalThis", "store", "load"}
 
 // Sandbox runs scripts in QuickJS VMs. Each Execute gets its own VM; the sandbox holds only the tool table and
@@ -60,7 +60,7 @@ func NewSandbox(options SandboxOptions) (*Sandbox, error) {
 //
 // Ports packages/codemode/src/runtime/execution.ts (CodemodeSandboxBase).
 func newSandbox(options SandboxOptions, launcher func(*Sandbox) vmLauncher) (*Sandbox, error) {
-	s := &Sandbox{options: options, running: map[*execution]struct{}{}, toolSet: make(map[string]struct{}, len(options.Tools)), prelude: PreludeSource, engines: &engineSource{wasm: options.Wasm, cacheDir: options.CacheDir}}
+	s := &Sandbox{options: options, running: map[*execution]struct{}{}, toolSet: make(map[string]struct{}, len(options.Tools)), prelude: PreludeSource, engines: &engineSource{wasm: options.Wasm, cacheDir: options.CacheDir, interpreter: options.Interpreter}}
 	s.launcher = launcher(s)
 	if s.options.TimeoutMs == 0 {
 		s.options.TimeoutMs = defaultTimeoutMs
@@ -95,10 +95,10 @@ func checkGlobals(globals []string) error {
 			valid = valid && isIdentifier(part)
 		}
 		if !valid || containsString(reservedGlobals, parts[0]) {
-			return fmt.Errorf("Invalid global name %q", name)
+			return fmt.Errorf("Invalid global name \"%s\"", name)
 		}
 		if names[name] {
-			return fmt.Errorf("Global %q is already registered", name)
+			return fmt.Errorf("Global \"%s\" is already registered", name)
 		}
 		if len(parts) == 2 && !namespaces[parts[0]] {
 			namespaces[parts[0]] = true
@@ -108,7 +108,7 @@ func checkGlobals(globals []string) error {
 	}
 	for _, name := range namespaceOrder {
 		if names[name] {
-			return fmt.Errorf("Global %q conflicts with the namespace %q", name, name)
+			return fmt.Errorf("Global \"%s\" conflicts with the namespace \"%s\"", name, name)
 		}
 	}
 	return nil
@@ -123,7 +123,7 @@ func (s *Sandbox) RegisterTool(tool Tool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, exists := s.toolSet[tool.Name]; exists {
-		return fmt.Errorf("Tool %q is already registered", tool.Name)
+		return fmt.Errorf("Tool \"%s\" is already registered", tool.Name)
 	}
 	s.toolSet[tool.Name] = struct{}{}
 	s.tools = append(s.tools, tool)
@@ -202,9 +202,11 @@ func (s *Sandbox) Close() error {
 	return nil
 }
 
-// engineKey identifies a shared engine: the compilation cache location and the heap limit its runtime is sized for.
+// engineKey identifies a shared engine: the compilation cache location (empty on the interpreter), whether it runs on the interpreter, and the heap
+// limit its runtime is sized for.
 type engineKey struct {
 	cacheDir    string
+	interpreter bool
 	memoryLimit uint32
 }
 
@@ -215,8 +217,9 @@ var (
 
 // engineSource loads the compiled QuickJS module, the embedded one or a custom one.
 type engineSource struct {
-	wasm     func() ([]byte, error)
-	cacheDir string
+	wasm        func() ([]byte, error)
+	cacheDir    string
+	interpreter bool
 
 	mu sync.Mutex
 	// loaded is the shared engine of a custom module per heap limit, kept after the first successful load. The process
@@ -224,9 +227,10 @@ type engineSource struct {
 	loaded map[uint32]*engine
 }
 
-// wasmEngineLoader loads the module wasm returns (nil: the embedded module) with its on-disk compilation cache in cacheDir.
-func wasmEngineLoader(wasm func() ([]byte, error), cacheDir string) engineLoader {
-	return (&engineSource{wasm: wasm, cacheDir: cacheDir}).load
+// wasmEngineLoader loads the module wasm returns (nil: the embedded module) with its on-disk compilation cache in cacheDir,
+// or on the interpreter when interpreter is set.
+func wasmEngineLoader(wasm func() ([]byte, error), cacheDir string, interpreter bool) engineLoader {
+	return (&engineSource{wasm: wasm, cacheDir: cacheDir, interpreter: interpreter}).load
 }
 
 // engineFor returns the compiled module for VMs with the given heap limit.
@@ -240,11 +244,12 @@ func (s *engineSource) load(ctx context.Context, memoryLimit uint32) (*engine, e
 	if s.wasm == nil {
 		defaultEnginesMu.Lock()
 		defer defaultEnginesMu.Unlock()
-		key := engineKey{s.cacheDir, memoryLimit}
+		cacheDir := s.compilationCache()
+		key := engineKey{cacheDir, s.interpreter, memoryLimit}
 		if e := defaultEngines[key]; e != nil {
 			return e, nil
 		}
-		e, err := newEngine(context.WithoutCancel(ctx), QuickJSWasm(), s.cacheDir, memoryLimit)
+		e, err := newEngine(context.WithoutCancel(ctx), QuickJSWasm(), cacheDir, memoryLimit, s.interpreter)
 		if err != nil {
 			return nil, err
 		}
@@ -260,7 +265,7 @@ func (s *engineSource) load(ctx context.Context, memoryLimit uint32) (*engine, e
 	if err != nil {
 		return nil, err
 	}
-	e, err := customEngine(context.WithoutCancel(ctx), wasm, s.cacheDir, memoryLimit)
+	e, err := customEngine(context.WithoutCancel(ctx), wasm, s.compilationCache(), memoryLimit, s.interpreter)
 	if err != nil {
 		return nil, err
 	}
@@ -271,6 +276,15 @@ func (s *engineSource) load(ctx context.Context, memoryLimit uint32) (*engine, e
 	return e, nil
 }
 
+// compilationCache is the compilation cache directory the engine is built with: none on the interpreter, which keeps no
+// compiled code, so interpreter sandboxes that differ only in CacheDir share one engine.
+func (s *engineSource) compilationCache() string {
+	if s.interpreter {
+		return ""
+	}
+	return s.cacheDir
+}
+
 // release forgets the custom engines the source holds; the process-wide set keeps them for other sandboxes.
 func (s *engineSource) release() {
 	s.mu.Lock()
@@ -278,10 +292,12 @@ func (s *engineSource) release() {
 	s.mu.Unlock()
 }
 
-// customEngineKey identifies a compiled custom module: its content, the compilation cache location and the heap limit.
+// customEngineKey identifies a compiled custom module: its content, the compilation cache location, whether it runs on
+// the interpreter, and the heap limit.
 type customEngineKey struct {
 	digest      [sha256.Size]byte
 	cacheDir    string
+	interpreter bool
 	memoryLimit uint32
 }
 
@@ -292,14 +308,14 @@ var (
 
 // customEngine compiles a custom module once per process and shares it between the sandboxes that load the same bytes, as Pi's loadQuickJSWasm compiles a module once per process (wasm.ts:14-35) and every
 // sandbox given that module uses the one compilation. A failed compile is not kept, so the next call retries it.
-func customEngine(ctx context.Context, wasm []byte, cacheDir string, memoryLimit uint32) (*engine, error) {
-	key := customEngineKey{sha256.Sum256(wasm), cacheDir, memoryLimit}
+func customEngine(ctx context.Context, wasm []byte, cacheDir string, memoryLimit uint32, interpreter bool) (*engine, error) {
+	key := customEngineKey{sha256.Sum256(wasm), cacheDir, interpreter, memoryLimit}
 	customEnginesMu.Lock()
 	defer customEnginesMu.Unlock()
 	if e := customEngines[key]; e != nil {
 		return e, nil
 	}
-	e, err := newEngine(ctx, wasm, cacheDir, memoryLimit)
+	e, err := newEngine(ctx, wasm, cacheDir, memoryLimit, interpreter)
 	if err != nil {
 		return nil, err
 	}

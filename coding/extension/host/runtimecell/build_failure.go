@@ -8,12 +8,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
 
-	"github.com/MichaelKinsy/PiG/extensions/sdk/upgrade"
+	"github.com/MichaelKinsy/PiG/internal/sortx"
 )
 
 // BuildFailure is a compiler failure reduced to what a person reads: one line, a
@@ -36,7 +35,7 @@ type BuildFailure struct {
 	// run again because none of its inputs changed.
 	Cached bool
 	// Drift lists the SDK changes the extension was written for the old shape of. It is empty unless every compile error is such a change.
-	Drift []upgrade.Drift
+	Drift []Drift
 
 	// cause is the error the failure was recorded from, when it was not already a report, so errors.Is and errors.As reach it.
 	cause error
@@ -151,7 +150,7 @@ func trimBuildLogs(directory string) {
 	if len(logs) <= maxBuildLogs {
 		return
 	}
-	slices.SortFunc(logs, func(a, b logFile) int { return b.when.Compare(a.when) })
+	sortx.Func(logs, func(a, b logFile) int { return b.when.Compare(a.when) })
 	for _, old := range logs[maxBuildLogs:] {
 		_ = os.Remove(old.path)
 	}

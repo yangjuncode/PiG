@@ -32,7 +32,7 @@
 			"source": "models_json_key"
 		},
 		"storedStatus": {
-			"configured": true,
+			"configured": false,
 			"source": "stored"
 		},
 		"subscription": false,
@@ -189,6 +189,8 @@
 			}
 		}
 	},
+	"settled": true,
+	"pending": {"keyAtSettle": "sk-pending", "login": true, "waited": true},
 	"stored": {
 		"stored-prov": {
 			"key": "sk-stored",

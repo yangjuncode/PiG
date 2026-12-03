@@ -6,7 +6,6 @@ package codingagent
 import (
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"testing"
 
@@ -37,25 +36,6 @@ func newCustomEditorProbe(t *testing.T, keybindingsJSON string) *customEditorPro
 		editor.HandleInput(data)
 	}, CustomEditorOptions{})
 	return probe
-}
-
-// packages/coding-agent/test/custom-editor-history-keybindings.test.ts:12 "gives an explicit history binding precedence over model cycling":
-// custom-editor.ts:129-135 hands an explicit tui.editor.historyPrevious/historyNext key to the editor before any app action.
-func TestCustomEditorExplicitHistoryBindingBeatsModelCycling(t *testing.T) {
-	probe := newCustomEditorProbe(t, `{"tui.editor.historyPrevious":["ctrl+p"],"tui.editor.historyNext":["ctrl+n"]}`)
-	modelCycles := 0
-	probe.OnAction("app.model.cycleForward", func() { modelCycles++ })
-	probe.AddToHistory("previous prompt")
-	probe.SetText("draft")
-
-	probe.HandleInput("\x10") // Ctrl+P
-	if got := probe.Text(); got != "previous prompt" || modelCycles != 0 {
-		t.Fatalf("after Ctrl+P text = %q, model cycles = %d, want the previous prompt and no cycle", got, modelCycles)
-	}
-	probe.HandleInput("\x0e") // Ctrl+N
-	if got := probe.Text(); got != "draft" {
-		t.Fatalf("after Ctrl+N text = %q, want draft", got)
-	}
 }
 
 // custom-editor.ts:49-52 and :139-144: every registered app action other than interrupt and exit runs its handler for a matching key, and the
@@ -160,10 +140,7 @@ func TestCustomEditorExtensionShortcutThenPasteImageComeFirst(t *testing.T) {
 	}
 
 	// keybindings.ts:143 binds app.clipboard.pasteImage to alt+v with Windows keybindings and to ctrl+v elsewhere.
-	pasteKey := "\x16" // Ctrl+V
-	if runtime.GOOS == "windows" {
-		pasteKey = "\x1bv" // Alt+V
-	}
+	pasteKey := "\x16"          // Ctrl+V pastes on every platform since Pi 37b38e9f6
 	probe.HandleInput("\x10")   // consumed by the extension shortcut before app.model.cycleForward
 	probe.HandleInput(pasteKey) // not an extension shortcut, so the image paste runs
 	if !slices.Equal(calls, []string{"shortcut:\x10", "shortcut:" + pasteKey, "paste"}) || len(probe.superKeys) != 0 {

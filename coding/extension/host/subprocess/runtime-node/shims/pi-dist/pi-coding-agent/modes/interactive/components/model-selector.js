@@ -1,14 +1,16 @@
 import { modelsAreEqual } from "../../../../pi-ai/sdk-bundle/index.js";
-import { Container, fuzzyFilter, getKeybindings, Input, Spacer, Text, } from "../../../../../pi-tui.mjs";
+import { Container, fuzzyFilter, getKeybindings, getSelectPageIndex, Input, Spacer, Text, } from "../../../../../pi-tui.mjs";
 import { refreshModelCatalogs } from "../model-catalog-refresh.js";
-import { getModelSelectorSearchText } from "../model-search.js";
+import { getDistinctModelName, getModelSelectorSearchText } from "../model-search.js";
 import { theme } from "../theme/theme.js";
 import { DynamicBorder } from "./dynamic-border.js";
 import { keyDisplayText, keyHint } from "./keybinding-hints.js";
+const MAX_VISIBLE = 10;
 /**
  * Component that renders a model selector with search
  */
 export class ModelSelectorComponent extends Container {
+    capturesViewportInput = true;
     searchInput;
     // Focusable implementation - propagate to searchInput for IME cursor positioning
     _focused = false;
@@ -150,8 +152,10 @@ export class ModelSelectorComponent extends Container {
                     this.refreshStatusSuccess = true;
                 }
             }
+            const selectedModel = this.filteredModels[this.selectedIndex]?.model;
             this.loadModelsFromSnapshot();
-            this.filterModels(this.searchInput.getValue());
+            // The user may have moved while the refresh was in flight, and the refresh can shift rows.
+            this.filterModels(this.searchInput.getValue(), selectedModel);
             this.tui.requestRender();
         }
         catch (error) {
@@ -224,7 +228,7 @@ export class ModelSelectorComponent extends Container {
             this.scopeText.setText(this.getScopeText());
         }
     }
-    filterModels(query) {
+    filterModels(query, preferredModel) {
         if (query) {
             const filtered = fuzzyFilter(this.activeModels, query, (item) => {
                 const defaultText = this.isDefaultModel(item.model) ? " default" : "";
@@ -245,17 +249,22 @@ export class ModelSelectorComponent extends Container {
         else {
             this.filteredModels = this.activeModels;
         }
-        // When filtering by a query, move the selector to the top row so the best
-        // match is highlighted. When the query is cleared, keep the current position
-        // clamped to the (restored) list length.
-        this.selectedIndex = query ? 0 : Math.min(this.selectedIndex, Math.max(0, this.filteredModels.length - 1));
+        // Keep the preferred model selected if it is still listed. Otherwise, when filtering
+        // by a query, move the selector to the top row so the best match is highlighted.
+        // When the query is cleared, keep the current position clamped to the (restored) list length.
+        const preferredIndex = preferredModel
+            ? this.filteredModels.findIndex((item) => modelsAreEqual(preferredModel, item.model))
+            : -1;
+        if (preferredIndex >= 0)
+            this.selectedIndex = preferredIndex;
+        else
+            this.selectedIndex = query ? 0 : Math.min(this.selectedIndex, Math.max(0, this.filteredModels.length - 1));
         this.updateList();
     }
     updateList() {
         this.listContainer.clear();
-        const maxVisible = 10;
-        const startIndex = Math.max(0, Math.min(this.selectedIndex - Math.floor(maxVisible / 2), this.filteredModels.length - maxVisible));
-        const endIndex = Math.min(startIndex + maxVisible, this.filteredModels.length);
+        const startIndex = Math.max(0, Math.min(this.selectedIndex - Math.floor(MAX_VISIBLE / 2), this.filteredModels.length - MAX_VISIBLE));
+        const endIndex = Math.min(startIndex + MAX_VISIBLE, this.filteredModels.length);
         // Show visible slice of filtered models
         for (let i = startIndex; i < endIndex; i++) {
             const item = this.filteredModels[i];
@@ -268,8 +277,10 @@ export class ModelSelectorComponent extends Container {
             const cursor = isSelected ? theme.fg("accent", "→ ") : "  ";
             const currentMarker = isCurrent ? theme.fg("accent", "✓ ") : "  ";
             const modelText = isSelected ? theme.fg("accent", item.id) : item.id;
+            const name = getDistinctModelName({ id: item.id, name: item.model.name });
+            const nameText = name ? theme.fg("muted", ` (${name})`) : "";
             const providerBadge = theme.fg("muted", `[${item.provider}]`);
-            const line = `${cursor}${currentMarker}${modelText} ${providerBadge}${defaultBadge}`;
+            const line = `${cursor}${currentMarker}${modelText}${nameText} ${providerBadge}${defaultBadge}`;
             this.listContainer.addChild(new Text(line, 0, 0));
         }
         // Add scroll indicator if needed
@@ -300,6 +311,7 @@ export class ModelSelectorComponent extends Container {
     }
     handleInput(keyData) {
         const kb = getKeybindings();
+        const pageIndex = getSelectPageIndex(kb, keyData, this.selectedIndex, this.filteredModels.length, MAX_VISIBLE);
         if (kb.matches(keyData, "tui.input.tab")) {
             if (this.scopedModelItems.length > 0) {
                 const nextScope = this.scope === "all" ? "scoped" : "all";
@@ -324,6 +336,13 @@ export class ModelSelectorComponent extends Container {
             this.selectedIndex = this.selectedIndex === this.filteredModels.length - 1 ? 0 : this.selectedIndex + 1;
             this.updateList();
         }
+        // Page up/down
+        else if (pageIndex !== undefined) {
+            if (this.filteredModels.length === 0)
+                return;
+            this.selectedIndex = pageIndex;
+            this.updateList();
+        }
         // Enter
         else if (kb.matches(keyData, "tui.select.confirm")) {
             const selectedModel = this.filteredModels[this.selectedIndex];
@@ -344,10 +363,13 @@ export class ModelSelectorComponent extends Container {
                 this.onSelectAsDefaultCallback(selectedModel.model);
             }
         }
-        // Pass everything else to search input
+        // Pass everything else to search input. Cursor keys leave the query as it is and must not move the selection.
         else {
+            const previousQuery = this.searchInput.getValue();
             this.searchInput.handleInput(keyData);
-            this.filterModels(this.searchInput.getValue());
+            const query = this.searchInput.getValue();
+            if (query !== previousQuery)
+                this.filterModels(query);
         }
     }
     handleSelect(model) {

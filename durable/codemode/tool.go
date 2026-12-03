@@ -47,6 +47,7 @@ import (
 	cm "github.com/MichaelKinsy/PiG/codemode"
 	"github.com/MichaelKinsy/PiG/durable"
 	"github.com/MichaelKinsy/PiG/durable/harness"
+	"github.com/MichaelKinsy/PiG/internal/jsstring"
 )
 
 // Sandbox runs the scripts: a *codemode.Sandbox, or anything that starts deterministic runs as it does.
@@ -66,8 +67,6 @@ type Global struct {
 type ToolOptions struct {
 	// Sandbox runs the scripts.
 	Sandbox Sandbox
-	// Namespaces are groups of tools by name prefix, such as MCP servers, for the `codemode` section and tool search.
-	Namespaces []Namespace
 	// InlineBudget is the estimated tokens the tool declarations in the `codemode` section may use. Nil: 3000.
 	InlineBudget *int
 	// Models gives scripts `models.*`: the model catalog, classifiers, and image generation. Nil: true.
@@ -134,7 +133,7 @@ func CreateExtension(options ToolOptions) *durable.Extension {
 					callable = append(callable, tool)
 				}
 			}
-			return Section(callable, options.Namespaces, budget)
+			return Section(callable, input.Agent.Extensions, budget)
 		}),
 	}}
 }
@@ -249,7 +248,8 @@ func (stored storedResult) result() durable.ToolExecutionResult {
 	result := durable.ToolExecutionResult{Output: output, IsError: &isError}
 	if stored.Details != nil {
 		var details any
-		if json.Unmarshal(stored.Details, &details) == nil {
+		// A decode with JavaScript string semantics: a lone surrogate escape is kept (as WTF-8), not replaced by U+FFFD.
+		if jsstring.UnmarshalKeepingSurrogates(stored.Details, &details) == nil {
 			result.Details, result.HasDetails = details, true
 		}
 	}

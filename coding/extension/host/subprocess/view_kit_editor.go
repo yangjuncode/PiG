@@ -49,9 +49,19 @@ func init() {
 				}
 			}
 		},
-		build:     buildEditor,
 		focusable: true,
 	})
+}
+
+// EnableEditorViews lets the view kit build `editor` nodes. The `pig` command calls it before it runs a command, so every
+// mode serves editor views. The editor has a call of its own because it brings the terminal editor and the
+// word-segmentation dictionaries behind it (2.8 MB): an embedder that never draws an extension's editor leaves it out and
+// does not link them, also when it enables the other widgets (EnableViewWidgets); one that serves views to its own
+// terminal calls it once before the first view is built. Until then a view with an editor fails with a message that names
+// the call; validation (check above) does not need the editor, so a malformed node is rejected the same way. It is safe to
+// call more than once and from any goroutine.
+func EnableEditorViews() {
+	enableViewWidgetBuilders(map[string]widgetBuildFunc{ViewKindEditor: buildEditor})
 }
 
 // viewEditorComponent is the Editor the tree holds. It asks the surface for the terminal's rows before it renders or

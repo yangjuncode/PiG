@@ -21,6 +21,7 @@ import (
 	"github.com/MichaelKinsy/PiG/coding"
 	"github.com/MichaelKinsy/PiG/coding/extension"
 	"github.com/MichaelKinsy/PiG/coding/extension/host/inproc"
+	"github.com/MichaelKinsy/PiG/coding/extension/host/subprocess"
 	"github.com/MichaelKinsy/PiG/test/extension-conformance/sdkscenarios"
 )
 
@@ -71,10 +72,16 @@ func (r *scenarioRig) runStep(step sdkscenarios.Step, lines *[]string) {
 		}
 	case "load-peer":
 		r.loadPeer(lines)
+	case "drop-member":
+		r.dropMember()
+	case "loaded":
+		r.observeLoaded(lines)
 	case "command":
 		r.runCommand(ctx, step, lines)
 	case "reload":
 		r.reload(step, lines)
+	case "reject-reload":
+		r.reloadRejection = step.Args
 	case "end-input":
 		r.endInput(ctx, step, lines)
 	case "abort-tool":
@@ -83,6 +90,8 @@ func (r *scenarioRig) runStep(step sdkscenarios.Step, lines *[]string) {
 		r.observeRegistrations(lines)
 	case "tool":
 		r.runTool(ctx, step, lines)
+	case "tool-wire":
+		r.runToolWire(ctx, step, lines)
 	case "tool-call-event":
 		r.runToolCallEvent(ctx, step, lines)
 	case "footer-state":
@@ -246,6 +255,8 @@ func loadCause(err error) string {
 		text = after
 	}
 	cause, _, _ := strings.Cut(text, " (packed")
+	// A Go, Rust, Python or Lisp runner reports why it failed on its stderr, whose log path differs on every run; the note before it is the host's.
+	cause, _, _ = strings.Cut(cause, " (register handshake")
 	return cause
 }
 
@@ -298,6 +309,34 @@ func (r *scenarioRig) loginThroughCarrier(ctx context.Context, step sdkscenarios
 	return credential, err
 }
 
+// dropMember removes the scenario's member from what a reload loads, as the removal of its file does in a mode that rediscovers its extensions on reload.
+func (r *scenarioRig) dropMember() {
+	name := "scenario-member-" + string(r.sdk)
+	before := len(r.configs)
+	r.configs = slices.DeleteFunc(r.configs, func(config subprocess.ExtConfig) bool { return config.Name == name })
+	if len(r.configs) != before-1 {
+		r.t.Fatalf("the scenario has no member %s to drop", name)
+	}
+}
+
+// observeLoaded records how many extensions the host holds and whether the driver is among them, and goes on with the extensions the host holds now (a reload a
+// command asked for replaces them without the rig seeing it).
+func (r *scenarioRig) observeLoaded(lines *[]string) {
+	r.loaded = r.host.Extensions()
+	name := "scenario-driver-" + string(r.sdk)
+	driver := "the driver is not loaded"
+	for _, ext := range r.loaded {
+		if ext.Name == name {
+			driver = "the driver is loaded"
+		}
+	}
+	noun := "extensions"
+	if len(r.loaded) == 1 {
+		noun = "extension"
+	}
+	scenariof(lines, "loaded %d %s, %s", len(r.loaded), noun, driver)
+}
+
 // loadPeer loads the scenario's second extension after the first, as another
 // process registering later.
 //
@@ -311,6 +350,8 @@ func (r *scenarioRig) loadPeer(lines *[]string) {
 		r.t.Fatalf("load the peer extension: %v", err)
 	}
 	r.loaded = append(r.loaded, *loaded)
+	// A mode applies the registrations a load queued once it has loaded (agent-session-services.ts, runner.ts bindCore).
+	applyQueuedRegistrations(r.host)
 	scenariof(lines, "peer loaded")
 }
 
@@ -325,6 +366,7 @@ func (r *scenarioRig) runCommand(ctx context.Context, step sdkscenarios.Step, li
 		return
 	}
 	path := filepath.Join(r.dir, "result-"+step.Name)
+	_ = os.Remove(path) // a command that runs twice must write its result again
 	// A step with Args runs the command with them as its arguments and records what the echo op wrote.
 	args := path
 	if step.Args != "" {
@@ -441,9 +483,9 @@ func (r *scenarioRig) runTool(ctx context.Context, step sdkscenarios.Step, lines
 // a block with its reason, or that the call goes ahead.
 func (r *scenarioRig) runToolCallEvent(ctx context.Context, step sdkscenarios.Step, lines *[]string) {
 	event := extension.CustomToolCallEvent{
-		ToolCallEventBase: extension.ToolCallEventBase{Type: "tool_call", ToolCallID: "call-1"},
-		ToolName:          step.Name,
-		Input:             map[string]any{},
+		Type: "tool_call", ToolCallID: "call-1",
+		ToolName: step.Name,
+		Input:    map[string]any{},
 	}
 	result, err := r.runner().EmitToolCall(ctx, event)
 	switch {
@@ -606,10 +648,8 @@ func (r *scenarioRig) runBeforeAgentStartEvent(ctx context.Context, step sdkscen
 // text, the error flag and the details, or that no handler changed anything.
 func (r *scenarioRig) runToolResultEvent(ctx context.Context, step sdkscenarios.Step, lines *[]string) {
 	event := extension.CustomToolResultEvent{
-		ToolResultEventBase: extension.ToolResultEventBase{
-			Type: "tool_result", ToolCallID: "call-1", Input: map[string]any{},
-			Content: []any{map[string]any{"type": "text", "text": "original"}},
-		},
+		Type: "tool_result", ToolCallID: "call-1", Input: map[string]any{},
+		Content:  []any{map[string]any{"type": "text", "text": "original"}},
 		ToolName: step.Name,
 	}
 	result, err := r.runner().EmitToolResult(ctx, event)
@@ -782,6 +822,7 @@ func (r *scenarioRig) reload(step sdkscenarios.Step, lines *[]string) {
 		return
 	}
 	r.loaded = loaded
+	applyQueuedRegistrations(r.host)
 	scenariof(lines, "reload loaded=%d", len(loaded))
 }
 

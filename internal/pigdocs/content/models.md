@@ -1,8 +1,20 @@
 # Models
 
-A model in pig is identified by a **provider-qualified spec**: `provider/modelID`. Model-selection APIs such as `--model`, `/model`, `Ctrl+P` cycling, and `Context.SetModel()` use provider-qualified specs. Scoped model entries in settings also use that form. The saved default is an exception: set `defaultProvider` to the provider and `defaultModel` to the model ID without the provider prefix. A provider-qualified `defaultModel` does not select that model at startup. Bare model IDs passed to model-selection APIs are accepted for backward compatibility but can route to `openai/<id>` instead of the intended provider.
+For a built-in provider, run `/login`, then choose a model with `/model`. Use `models.json` only when PiG does not already include the provider or endpoint you need.
+
+## Choose a connection
+
+| What you have | Recommended setup |
+|---|---|
+| A supported subscription | Sign in with `/login`. See [Providers](providers.md). |
+| A provider API key | Store it with `/login` or set the provider's environment variable. See [Providers](providers.md). |
+| A local GGUF model | Connect PiG to the llama.cpp router. See [Connect local models](#connect-local-models). |
+| An OpenAI-, Anthropic-, or Google-compatible endpoint | Add it to `models.json`. See [Configure models.json](#configure-modelsjson). |
+| A provider with a custom protocol or sign-in flow | Build or install a provider extension. See [Add a custom provider](#add-a-custom-provider). |
 
 ## Selecting a model
+
+A model in pig is identified by a **provider-qualified spec**: `provider/modelID`. Model-selection APIs such as `--model`, `/model`, `Ctrl+P` cycling, and `Context.SetModel()` use provider-qualified specs. Scoped model entries in settings also use that form. The saved default is an exception: set `defaultProvider` to the provider and `defaultModel` to the model ID without the provider prefix. A provider-qualified `defaultModel` does not select that model at startup. Bare model IDs passed to model-selection APIs are accepted for backward compatibility but can route to `openai/<id>` instead of the intended provider.
 
 | Mechanism | Effect |
 |---|---|
@@ -15,6 +27,10 @@ A model in pig is identified by a **provider-qualified spec**: `provider/modelID
 
 The selector lists models from providers with configured authentication. It uses `GEMINI_API_KEY` for Google Gemini, not `GOOGLE_API_KEY`. Providers without configured authentication are omitted.
 
+### OpenRouter routing variants
+
+PiG lists two OpenRouter routing variants beside every `openrouter` model: `<id>:nitro` sorts the model's providers by throughput and `<id>:floor` sorts them by price (for example `openrouter/openai/gpt-5.2:nitro`). Pi does not list them, because OpenRouter's model listing does not (OpenRouter accepts them on any model ID; see [Model Variants](https://openrouter.ai/docs/guides/routing/model-variants/overview)). A variant repeats its base model's limits, capabilities and listed prices, as OpenRouter documents, so the listed price is the base rate; a request served by a priority (`:nitro`) or flex (`:floor`) endpoint is billed at that endpoint's rate. `--list-models` and the selector show them as `<name> (nitro)` and `<name> (floor)`. This is divergence D199 in `docs/parity/DIVERGENCES.md`.
+
 ## Scoped models
 
 Scoped models are the list `Ctrl+P` cycles through. They are stored in settings as provider-qualified IDs; pig accepts legacy bare IDs and rewrites them on next save.
@@ -26,6 +42,8 @@ Cycling preserves both `provider` and `id`. The `generatedModelSpec` helper prod
 - `openrouter/openai/gpt-5.5` - trailing slash inside `id` is preserved.
 
 If a custom helper or extension passes only `model.ID` to `BuildModel()`, pig falls back to `openai/<id>` - never do this in cycling code paths.
+
+`BuildModel()` builds only a model that a catalog, a `models.json` definition or an extension registration lists. For an id nothing lists it returns the error `Model not found: <provider>/<id>`, as Pi does, and no model. A program that wants a custom id on a provider uses `BuildFallbackModel()`, the copy of one of the provider's models under that id that `--model` makes.
 
 ## Thinking levels
 
@@ -114,6 +132,20 @@ Each `models[]` entry needs an `id`; it adds a model or replaces the model with 
 
 The first provider gives the built-in `openai/gpt-5.5` a 200000-token window and a 32000-token output cap; everything else about it stays as shipped. The second adds a local model. To change compaction for one model instead, see `compaction.modelOverrides` in [compaction](compaction.md).
 
+## Map thinking levels
+
+Use `thinkingLevelMap` to choose which thinking levels `/thinking` offers and which provider value PiG sends for each:
+
+```json
+{
+  "id": "reasoning-model",
+  "reasoning": true,
+  "thinkingLevelMap": { "minimal": null, "xhigh": "xhigh", "max": "max" }
+}
+```
+
+A string is sent to the provider as the effort value, and `null` hides the level. Levels left out use the provider's default value for `off` through `high`. `xhigh` and `max` are opt-in: PiG offers them only when the map gives them a string, which must be a value the provider accepts. Set the map in `models.json`, on a custom model or in a `modelOverrides` entry for a built-in model, not in `settings.json`.
+
 ## Configure sampling by thinking level
 
 OpenAI-compatible APIs support free-form `samplingParams` model defaults and `samplingParamsByThinkingLevel` overrides in `models.json`. The keys of `samplingParamsByThinkingLevel` are PiG thinking levels (`off`, `minimal`, `low`, `medium`, `high`, `xhigh` and `max`), not the provider values from `thinkingLevelMap`:
@@ -140,7 +172,7 @@ OpenAI-compatible APIs support free-form `samplingParams` model defaults and `sa
 
 PiG first clamps an unsupported thinking level to a supported one. It then merges the model's `samplingParams`, the effective level's entry and the request's `samplingParams`, in that order; a later value wins per key. A level without an entry uses the model defaults. A `modelOverrides` entry merges each level per key with the base model's entry. These fields apply only to `openai-completions`, `openai-responses` and `azure-openai-responses`; other APIs ignore them.
 
-## Use classifier models
+## Use decision models
 
 Classifier models do not chat. They answer typed questions about JSON state: pick one of several choices, answer yes or no, or give a score, each with probabilities. The built-in classifiers come from TypeSafe (Jev), Cloudflare Workers AI (Clef and Clef Flash), and OpenAI (GPT-6 Luna, through the [Decisions API](https://developers.openai.com/api/docs/guides/decisions)). The `openai` provider authenticates GPT-6 Luna with `OPENAI_API_KEY`.
 
@@ -171,7 +203,11 @@ Extensions generate images through `ctx.modelRegistry.generateImages()`, without
 
 An extension's registered model can include `cost.tiers`. Each tier supplies `inputTokensAbove` and the `input`, `output`, `cacheRead` and `cacheWrite` rates per million tokens. PiG keeps these thresholds and rates through Provider registration and model lookup, and the cost calculation picks the tier from total input usage.
 
-## Adding a model
+## Add a custom provider
+
+Use an extension when the provider needs custom streaming, model discovery, or sign-in behavior. See [Custom providers](custom-provider.md) for the extension workflow. To add a model for an endpoint PiG can already talk to, use [Configure models.json](#configure-modelsjson).
+
+### Add a built-in model (PiG contributors)
 
 New built-in models go into `ai/models_generated.go` and are committed in source. Extensions cannot add new built-in models, but they can register a new **provider** whose model catalog is independent (see `providers.md` and `extension-api.md`).
 

@@ -12,6 +12,7 @@ import (
 	"github.com/MichaelKinsy/PiG/extensions/sdk/json"
 
 	"github.com/MichaelKinsy/PiG/coding/extension"
+	"github.com/MichaelKinsy/PiG/tui"
 )
 
 type autocompleteReference struct {
@@ -67,7 +68,7 @@ func autocompleteInvoke(ctx context.Context, provider *extension.AutocompletePro
 	}
 }
 
-func (b *UIBridge) handleAutocompleteInvoke(ctx context.Context, owner *Conn, args json.RawMessage) (*CallResultPayload, error) {
+func (b *UIBridge) handleAutocompleteInvoke(ctx context.Context, owner *Conn, parentRequestID string, args json.RawMessage) (*CallResultPayload, error) {
 	var request autocompleteInvocation
 	if err := json.Unmarshal(args, &request); err != nil {
 		return nil, err
@@ -77,6 +78,17 @@ func (b *UIBridge) handleAutocompleteInvoke(ctx context.Context, owner *Conn, ar
 	b.mu.RUnlock()
 	if !ok || ref.owner != owner {
 		return nil, errors.New("autocomplete provider is no longer available")
+	}
+	// A captured provider the wrapper chain of an editor request calls shares that request's input hold: when the base provider waits on
+	// real I/O, the chain has left Pi's microtask checkpoint, and it is the host that knows.
+	unhold := owner.autocompleteUnhold(parentRequestID)
+	if unhold == nil && request.SuggestRequestID != "" {
+		b.mu.RLock()
+		unhold = b.autocompleteSuggests[request.SuggestRequestID]
+		b.mu.RUnlock()
+	}
+	if unhold != nil {
+		ctx = tui.WithAutocompleteUnhold(ctx, unhold)
 	}
 	// A captured provider can call a preceding subprocess provider which can itself make host calls.
 	if request.QueryID != "" {
@@ -104,11 +116,17 @@ func (b *UIBridge) handleAutocompleteInvoke(ctx context.Context, owner *Conn, ar
 }
 
 func autocompleteRequest(ctx context.Context, conn *Conn, method string, args any, result any) error {
+	return requestWithID(ctx, conn, "", method, args, result)
+}
+
+// requestWithID is autocompleteRequest for a request whose id the caller chose (empty: the connection assigns one), so that it can name the request before
+// it is sent.
+func requestWithID(ctx context.Context, conn *Conn, id string, method string, args any, result any) error {
 	data, err := json.Marshal(args)
 	if err != nil {
 		return err
 	}
-	response, err := conn.Request(ctx, &Envelope{Type: MsgRequest, Request: &RequestPayload{Method: method, Args: data}})
+	response, err := conn.Request(ctx, &Envelope{Type: MsgRequest, ID: id, Request: &RequestPayload{Method: method, Args: data}})
 	if err != nil {
 		return err
 	}
@@ -157,7 +175,26 @@ func (b *UIBridge) handleAddAutocompleteProvider(ctx context.Context, name strin
 		provider := &extension.AutocompleteProvider{TriggerCharacters: desc.TriggerCharacters}
 		provider.GetSuggestions = func(ctx context.Context, lines []string, line, col int, force bool) (*extension.AutocompleteSuggestions, error) {
 			var result *extension.AutocompleteSuggestions
-			err := lease.request(ctx, "autocomplete.suggest", autocompleteInvocation{Operation: "getSuggestions", Lines: lines, CursorLine: line, CursorCol: col, Force: force}, &result)
+			// An editor request holds the host's input until its chain settles or announces that it awaits I/O; the runtime's
+			// ui.autocomplete.pending notice names this request by its id, which the request's nested calls also name as their parent.
+			// pig divergence (D213): the request fails when the runtime's connection ends, which releases the hold; Pi's extensions share its process.
+			var requestID string
+			if unhold := tui.AutocompleteUnhold(ctx); unhold != nil {
+				requestID = "ac-" + rand.Text()
+				defer owner.watchAutocomplete(requestID, unhold)()
+				b.mu.Lock()
+				if b.autocompleteSuggests == nil {
+					b.autocompleteSuggests = make(map[string]func())
+				}
+				b.autocompleteSuggests[requestID] = unhold
+				b.mu.Unlock()
+				defer func() {
+					b.mu.Lock()
+					delete(b.autocompleteSuggests, requestID)
+					b.mu.Unlock()
+				}()
+			}
+			err := lease.requestWithID(ctx, requestID, "autocomplete.suggest", autocompleteInvocation{Operation: "getSuggestions", Lines: lines, CursorLine: line, CursorCol: col, Force: force}, &result)
 			return result, err
 		}
 		provider.ApplyCompletion = func(ctx context.Context, lines []string, line, col int, item extension.AutocompleteItem, prefix string) (extension.AutocompleteCompletion, error) {
@@ -200,15 +237,19 @@ type autocompleteRemoteLease struct {
 }
 
 func (l *autocompleteRemoteLease) request(ctx context.Context, method string, args autocompleteInvocation, result any) error {
+	return l.requestWithID(ctx, "", method, args, result)
+}
+func (l *autocompleteRemoteLease) requestWithID(ctx context.Context, requestID, method string, args autocompleteInvocation, result any) error {
 	defer runtime.KeepAlive(l)
 	args.ID = l.id
-	return autocompleteRequest(ctx, l.owner, method, args, result)
+	return requestWithID(ctx, l.owner, requestID, method, args, result)
 }
 func releaseRemoteAutocomplete(origin autocompleteOrigin) {
 	data, _ := json.Marshal(map[string]string{"id": origin.id})
 	// The connection's close path releases all owned references if this advisory release cannot be delivered.
 	_ = origin.owner.Send(&Envelope{Type: MsgNotify, Notify: &NotifyPayload{Method: "autocomplete.release", Args: data}})
 }
+
 func (b *UIBridge) releaseAutocompleteReference(owner *Conn, args json.RawMessage) {
 	var request struct {
 		ID string `json:"id"`
@@ -287,7 +328,17 @@ type autocompleteProviderSource interface {
 	AutocompleteProvider(context.Context) (*extension.AutocompleteProvider, error)
 }
 
+// autocompletePendingSource is a UI that has a provider chain to give once Pi's first setupAutocompleteProvider has run.
+type autocompletePendingSource interface {
+	AutocompletePending(context.Context) (bool, error)
+}
+
+// handleAutocompleteCurrent answers the provider an editor installed now is handed (Pi's `this.autocompleteProvider`, which is undefined until
+// the first setupAutocompleteProvider after the bind): null for a UI with no editor, {} for an interactive UI whose first setup has not run, so
+// that an editor installed from the first session_start gets no provider call there, as in Pi, and hears the provider from the setup that follows.
 func (b *UIBridge) handleAutocompleteCurrent(ctx context.Context, name string, owner *Conn, ui extension.UIContext) (*CallResultPayload, error) {
+	// Each answer replaces the last: only {} leaves the editor the process builds from it without a provider.
+	owner.autocompletePending.Store(false)
 	source, ok := ui.(autocompleteProviderSource)
 	if !ok {
 		return &CallResultPayload{Result: json.RawMessage("null")}, nil
@@ -297,6 +348,16 @@ func (b *UIBridge) handleAutocompleteCurrent(ctx context.Context, name string, o
 		return nil, err
 	}
 	if provider == nil {
+		if pending, ok := ui.(autocompletePendingSource); ok {
+			wait, err := pending.AutocompletePending(ctx)
+			if err != nil {
+				return nil, err
+			}
+			if wait {
+				owner.autocompletePending.Store(true)
+				return &CallResultPayload{Result: json.RawMessage("{}")}, nil
+			}
+		}
 		return &CallResultPayload{Result: json.RawMessage("null")}, nil
 	}
 	data, err := json.Marshal(b.autocompleteReference(name, owner, provider))
@@ -304,6 +365,7 @@ func (b *UIBridge) handleAutocompleteCurrent(ctx context.Context, name string, o
 }
 
 // SyncAutocomplete gives an installed subprocess editor the same provider as the default editor. It runs off the UI loop and awaits the editor's synchronous setter.
+// The editor's own failure is an [extension.EditorSyncError] naming its extension: Pi's setupAutocompleteProvider throws it to whichever caller rebuilt the provider.
 func (b *UIBridge) SyncAutocomplete(ctx context.Context, provider *extension.AutocompleteProvider) error {
 	b.mu.RLock()
 	editor := b.editor
@@ -311,6 +373,29 @@ func (b *UIBridge) SyncAutocomplete(ctx context.Context, provider *extension.Aut
 	if editor == nil || !editor.live() {
 		return nil
 	}
+	editor.conn.autocompletePending.Store(false)
+	return b.syncEditor(ctx, editor, provider)
+}
+
+// SyncPendingAutocomplete is the provider hand-over of Pi's setCustomEditorComponent (`newEditor.setAutocompleteProvider(this.autocompleteProvider)`,
+// interactive-mode.ts:3015-3017) for an editor whose process was answered {} by ui.autocomplete.current, so was built without one, and which the host
+// installs after the provider exists. An editor that was handed a provider at its build, or that a sync has reached since, is not synced again: Pi calls
+// its setter once at the install, not twice. The editor's own failure is the one [SyncAutocomplete] returns.
+func (b *UIBridge) SyncPendingAutocomplete(ctx context.Context, provider *extension.AutocompleteProvider) error {
+	b.mu.RLock()
+	editor := b.editor
+	b.mu.RUnlock()
+	if editor == nil || !editor.live() || !editor.conn.autocompletePending.CompareAndSwap(true, false) {
+		return nil
+	}
+	return b.syncEditor(ctx, editor, provider)
+}
+
+func (b *UIBridge) syncEditor(ctx context.Context, editor *editorProxy, provider *extension.AutocompleteProvider) error {
 	desc := b.autocompleteReference(editor.ext, editor.conn, provider)
-	return autocompleteRequest(ctx, editor.conn, "autocomplete.sync", map[string]any{"operation": "changed", "current": desc}, nil)
+	err := autocompleteRequest(ctx, editor.conn, "autocomplete.sync", map[string]any{"operation": "changed", "current": desc}, nil)
+	if err == nil || ctx.Err() != nil {
+		return err
+	}
+	return &extension.EditorSyncError{ExtensionPath: b.extensionPathOf(editor.ext), Err: err}
 }

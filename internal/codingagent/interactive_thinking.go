@@ -1,9 +1,10 @@
 // 中文导读：交互模式 thinking 级别处理。对应上游 upstream interactive-mode.ts:3292-3301。
 package codingagent
 
+// Ports packages/coding-agent/src/modes/interactive/interactive-mode.ts (cycleThinkingLevel).
+
 import (
 	"errors"
-	"slices"
 
 	"github.com/MichaelKinsy/PiG/ai"
 	"github.com/MichaelKinsy/PiG/tui"
@@ -25,6 +26,20 @@ func levelsForModel(model *ai.Model) []string {
 	return out
 }
 
+// sessionThinkingLevel is the thinking level of the Session's agent state, "off" when there is no Session or no level. Pi's footer and editor border read
+// session.state.thinkingLevel on every render (footer.ts:236, interactive-mode.ts:2351), so the first frame, painted by ui.start() before the extension bind,
+// already shows it; the footer and the editor are seeded with this level when they are built, as the render-time read would give.
+func (m *InteractiveMode) sessionThinkingLevel() string {
+	a := m.agent
+	if a == nil && m.opts.SessionHandle != nil {
+		a = m.opts.SessionHandle.Agent()
+	}
+	if a == nil || a.ThinkingLevel() == "" {
+		return string(ai.ThinkingOff)
+	}
+	return string(a.ThinkingLevel())
+}
+
 // refreshThinkingLevel synchronizes the footer and editor with the Session's effective agent state at startup and after a model or thinking-level change.
 func (m *InteractiveMode) refreshThinkingLevel() {
 	if m.agent == nil {
@@ -44,21 +59,6 @@ func (m *InteractiveMode) refreshThinkingLevel() {
 	}
 }
 
-// maxThinkingIndex returns the highest index in the model's level slice that
-// the model supports. 0 means no thinking support (level is always "off").
-// Uses slices.Index so adding new levels never requires updating this function.
-func maxThinkingIndex(model *ai.Model) int {
-	if model == nil {
-		return 0
-	}
-	levels := levelsForModel(model)
-	idx := slices.Index(levels, string(model.Capabilities.MaxThinking))
-	if idx < 0 {
-		return 0
-	}
-	return idx
-}
-
 // initThinkingLevel binds the UI to the Session's already selected and clamped level, including restored session state.
 func (m *InteractiveMode) initThinkingLevel() {
 	m.hideThinking = m.opts.Settings.HideThinkingBlock
@@ -68,18 +68,16 @@ func (m *InteractiveMode) initThinkingLevel() {
 // cycleThinkingLevel advances to the next thinking level and updates state.
 // Mirrors upstream interactive-mode.ts:3292-3301.
 func (m *InteractiveMode) cycleThinkingLevel() {
-	maxIdx := maxThinkingIndex(m.opts.Model)
-	if maxIdx == 0 {
+	if _, ok := ai.NextThinkingLevel(m.opts.Model, ai.ModelThinkingLevel(m.sessionThinkingLevel())); !ok {
 		m.showStatus("Current model does not support thinking")
 		return
 	}
 
-	levels := levelsForModel(m.opts.Model)
 	// Pi's session.cycleThinkingLevel reads the Session's level when it runs, so a cycle made before an earlier one settles advances from the
 	// level that one set.
 	m.requestThinkingLevel(func() string {
-		cur := max(slices.Index(levels, string(m.agent.ThinkingLevel())), 0)
-		return levels[(cur+1)%(maxIdx+1)]
+		next, _ := ai.NextThinkingLevel(m.opts.Model, m.agent.ThinkingLevel())
+		return string(next)
 	}, false)
 }
 

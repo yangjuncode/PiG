@@ -53,7 +53,7 @@ func TestInlineSandboxWithoutABudgetUsesTheDefaultOf100000(t *testing.T) {
 // Pi 1.2.0 packages/codemode/test/portable.test.ts:48 describe("InlineCodemodeSandbox") "counts the budget across waits on tools"
 func TestInlineSandboxCountsTheBudgetAcrossWaitsOnTools(t *testing.T) {
 	tick := codemode.Tool{Name: "tick", Execute: func(context.Context, json.RawMessage) (json.RawMessage, error) { return js("1"), nil }}
-	sandbox := newInlineSandbox(t, codemode.InlineSandboxOptions{InterruptBudget: 1_000, SandboxOptions: codemode.SandboxOptions{Tools: []codemode.Tool{tick}}})
+	sandbox := newInlineSandbox(t, codemode.InlineSandboxOptions{InterruptBudget: 1_000, Tools: []codemode.Tool{tick}})
 	result := run(t, sandbox.Sandbox, "for (;;) { for (let i = 0; i < 1e5; i++); await tools.tick(); }")
 	wantFailure(t, result, codemode.ErrorTimeout)
 	if len(result.Calls) <= 1 {
@@ -68,8 +68,10 @@ func TestInlineSandboxCountsTheBudgetAcrossWaitsOnTools(t *testing.T) {
 //   - wait 10 ms, spin 500 ms, deadline 300 ms: ok (the deadline fires after the segment delivered its result);
 //   - spin 500 ms, deadline 300 ms: ok.
 //
-// The durations are scaled so that a loaded host cannot move a deadline across a segment boundary. spin is a busy loop on the
-// wall clock.
+// The second probe is TestAnInlineLaterSegmentDeliversItsResultBeforeAnExpiredDeadline (package codemode): the deadline is
+// armed before the VM starts, which a starved host takes longer than the probe's deadline to do, so it needs the deadline
+// armed once the VM has started. The probes here hold on a loaded host: a deadline that has to expire during the first
+// segment, or while the script waits on a tool, does so however slowly the VM starts. spin is a busy loop on the wall clock.
 func TestInlineSandboxChecksTheDeadlineBetweenTurnsLikePi(t *testing.T) {
 	const spin = "const spin = (ms) => { const t = Date.now(); while (Date.now() - t < ms) {} };"
 	wait := codemode.Tool{Name: "wait", Execute: func(_ context.Context, args json.RawMessage) (json.RawMessage, error) {
@@ -84,11 +86,10 @@ func TestInlineSandboxChecksTheDeadlineBetweenTurnsLikePi(t *testing.T) {
 		wantValue  string
 	}{
 		{"the first segment counts toward the deadline", spin + "spin(400); await tools.wait(400); return 1", 600, false, ""},
-		{"a deadline that expires while a later segment computes waits for its result", spin + "await tools.wait(10); spin(800); return 2", 400, true, "2"},
 		{"a deadline that expires during the first segment waits for its result", spin + "spin(800); return 3", 400, true, "3"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			sandbox := newInlineSandbox(t, codemode.InlineSandboxOptions{InterruptBudget: 10_000_000, SandboxOptions: codemode.SandboxOptions{Tools: []codemode.Tool{wait}}})
+			sandbox := newInlineSandbox(t, codemode.InlineSandboxOptions{InterruptBudget: 10_000_000, Tools: []codemode.Tool{wait}})
 			wantOK(t, run(t, sandbox.Sandbox, "return 0"), "0")
 			result := run(t, sandbox.Sandbox, tc.code, codemode.ExecuteOptions{TimeoutMs: tc.timeoutMs})
 			if tc.wantOK {
@@ -115,7 +116,7 @@ func TestWorkerSandboxPreemptsAComputingScriptOnTheDeadline(t *testing.T) {
 // sandbox error Failed to load QuickJS.
 func TestInlineSandboxUsesItsWasmLoader(t *testing.T) {
 	loads := 0
-	ok := newInlineSandbox(t, codemode.InlineSandboxOptions{SandboxOptions: codemode.SandboxOptions{Wasm: func() ([]byte, error) { loads++; return codemode.QuickJSWasm(), nil }}})
+	ok := newInlineSandbox(t, codemode.InlineSandboxOptions{Wasm: func() ([]byte, error) { loads++; return codemode.QuickJSWasm(), nil }})
 	result, err := ok.Execute(t.Context(), "return 1 + 1", codemode.ExecuteOptions{})
 	if err != nil || !result.OK || string(result.Value) != "2" {
 		t.Fatalf("result = %+v, err = %v", result, err)
@@ -123,7 +124,7 @@ func TestInlineSandboxUsesItsWasmLoader(t *testing.T) {
 	if loads != 1 {
 		t.Fatalf("the loader ran %d times, want 1", loads)
 	}
-	failing := newInlineSandbox(t, codemode.InlineSandboxOptions{SandboxOptions: codemode.SandboxOptions{Wasm: func() ([]byte, error) { return nil, errors.New("no wasm") }}})
+	failing := newInlineSandbox(t, codemode.InlineSandboxOptions{Wasm: func() ([]byte, error) { return nil, errors.New("no wasm") }})
 	result, err = failing.Execute(t.Context(), "return 1", codemode.ExecuteOptions{})
 	if err != nil || result.OK || result.Error == nil || result.Error.Kind != codemode.ErrorSandbox || result.Error.Message != "Failed to load QuickJS: no wasm" {
 		t.Fatalf("result = %+v (%+v), err = %v", result, result.Error, err)

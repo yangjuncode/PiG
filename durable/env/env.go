@@ -250,24 +250,24 @@ type WatchTarget struct {
 	Exclude   *WatchExclude
 }
 
-// WatchChange is what changed. It is WatchChangePaths, WatchChangeOverflow, or WatchChangeError.
-type WatchChange interface{ watchChange() }
+// FileChange is what changed, tagged by its type (Pi's `kind`). It is FileChangePaths, FileChangeOverflow, or FileChangeFailed.
+type FileChange interface{ fileChange() }
 
-// WatchChangePaths reports that something at or below each path may have changed (a directory path covers its whole
+// FileChangePaths reports that something at or below each path may have changed (a directory path covers its whole
 // subtree). Calls may be spurious; a change is never missed while the watcher is healthy.
-type WatchChangePaths struct{ Paths []string }
+type FileChangePaths struct{ Paths []string }
 
-// WatchChangeOverflow reports that coverage was uncertain for a while (lost events, reconnect): rescan everything that
+// FileChangeOverflow reports that coverage was uncertain for a while (lost events, reconnect): rescan everything that
 // is watched.
-type WatchChangeOverflow struct{}
+type FileChangeOverflow struct{}
 
-// WatchChangeError reports that the watcher stopped, for example because the watched tree grew past the environment's
-// limit; no calls follow.
-type WatchChangeError struct{ Error *FileError }
+// FileChangeFailed reports that the watcher stopped with Error, for example because the watched tree grew past the
+// environment's limit; no calls follow.
+type FileChangeFailed struct{ Error *FileError }
 
-func (WatchChangePaths) watchChange()    {}
-func (WatchChangeOverflow) watchChange() {}
-func (WatchChangeError) watchChange()    {}
+func (FileChangePaths) fileChange()    {}
+func (FileChangeOverflow) fileChange() {}
+func (FileChangeFailed) fileChange()   {}
 
 // WatchMode is how a FileWatcher learns of changes.
 type WatchMode string
@@ -283,8 +283,8 @@ const (
 // FileWatcher is a running watch.
 type FileWatcher interface {
 	Mode() WatchMode
-	// Close stops watching; no onChange call starts after it returns. It is idempotent.
-	Close(ctx context.Context) error
+	// Stop stops watching; no onChange call starts after it returns. It is idempotent.
+	Stop(ctx context.Context) error
 }
 
 // ReadTextLinesOptions bounds FileSystem.ReadTextLines; nil MaxLines reads every line.
@@ -346,8 +346,8 @@ type FileSystem interface {
 	OpenDirReader(ctx context.Context, path string) (DirReader, error)
 	// Watch reports changes to files and directories, for hosts that load resources from the environment. When it
 	// returns a watcher, coverage is established: a host that watches before it loads cannot miss a change made during
-	// the load. See WatchChange for what is reported and FileWatcher.Mode for how reliably.
-	Watch(ctx context.Context, targets []WatchTarget, onChange func(WatchChange)) (FileWatcher, error)
+	// the load. See FileChange for what is reported and FileWatcher.Mode for how reliably.
+	Watch(ctx context.Context, targets []WatchTarget, onChange func(FileChange)) (FileWatcher, error)
 	CanonicalPath(ctx context.Context, path string) (string, error)
 	Exists(ctx context.Context, path string) (bool, error)
 	CreateDir(ctx context.Context, path string, options *CreateDirOptions) error

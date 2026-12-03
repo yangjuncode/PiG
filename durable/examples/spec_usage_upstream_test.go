@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/MichaelKinsy/PiG/ai"
+	"github.com/MichaelKinsy/PiG/chord"
 	"github.com/MichaelKinsy/PiG/chord/delta"
 	"github.com/MichaelKinsy/PiG/durable"
 	"github.com/MichaelKinsy/PiG/durable/env"
@@ -44,8 +45,8 @@ type (
 )
 
 var specPlanModeDoc = durable.DefineDoc(durable.DocDefinition[specPlanMode]{
-	CommonDocDefinition: durable.CommonDocDefinition[specPlanMode]{Kind: "app.plan-mode", Version: 1, Initial: func() specPlanMode { return specPlanMode{Enabled: false} }, CheckpointWhen: func(specPlanMode, []durable.Op, durable.CheckpointInfo) bool { return false }},
-	DocumentSemantics:   durable.DocumentSemantics{Scope: durable.ScopeConversation, History: durable.HistoryLatest, Fork: durable.ForkCurrent},
+	Kind: "app.plan-mode", Version: 1, Initial: func() specPlanMode { return specPlanMode{Enabled: false} }, CheckpointWhen: func(specPlanMode, []durable.Op, durable.CheckpointInfo) bool { return false },
+	Scope: durable.ScopeConversation, History: durable.HistoryLatest, Fork: durable.ForkCurrent,
 })
 
 // specNames are the names the spec leaves to the application (spec-usage.test.ts:49-80).
@@ -54,6 +55,8 @@ type specNames struct {
 	models         durable.Models
 	session        durable.Session
 	conversationId durable.ConversationId
+	conversation   harness.Conversation
+	render         func(view *harness.TranscriptView)
 	message        durable.EntryDraft
 	haiku          durable.ModelRef
 	sonnet         durable.ModelRef
@@ -67,7 +70,7 @@ type specNames struct {
 	renderSkills      func() *string
 	isDangerous       func(call ai.ToolCall) bool
 	writes            func(call ai.ToolCall) bool
-	requestSecondPass func(ctx context.Context, answer ai.AssistantMessage, api harness.HookApi) (*harness.YieldContinue, error)
+	requestSecondPass func(ctx context.Context, answer ai.AssistantMessage, api harness.HookApi) (harness.YieldResult, error)
 	metrics           interface{ record(name string, ms int64) }
 	answerText        func(ctx context.Context, api durable.ToolExecutionApi, entry durable.EntryId) (string, error)
 	manager           interface {
@@ -187,14 +190,12 @@ func specUsageHarnessExamples(names specNames) map[string]func(context.Context) 
 		Name: "subagent",
 		Tools: []*durable.ToolRegistration{
 			new(durable.ToolRegistration{
-				ToolSchema: ai.ToolSchema{
-					Name:        "subagent",
-					Description: "Delegate a self-contained task to a subagent and get its answer back.",
-					Parameters: map[string]any{
-						"type":       "object",
-						"properties": map[string]any{"task": map[string]any{"type": "string"}},
-						"required":   []any{"task"},
-					},
+				Name:        "subagent",
+				Description: "Delegate a self-contained task to a subagent and get its answer back.",
+				Parameters: map[string]any{
+					"type":       "object",
+					"properties": map[string]any{"task": map[string]any{"type": "string"}},
+					"required":   []any{"task"},
 				},
 				Replay: durable.ReplaySafe,
 				Execute: func(ctx context.Context, args any, api durable.ToolExecutionApi) (durable.ToolExecutionResult, error) {
@@ -287,8 +288,8 @@ func specUsageHarnessExamples(names specNames) map[string]func(context.Context) 
 			// Absent: the conversation runs locally. Only conversations with this document run in a container.
 			// Subagents do not copy it: their creator writes it too when they should run in the container.
 			containerDoc := durable.DefineDoc(durable.DocDefinition[specContainer]{
-				CommonDocDefinition: durable.CommonDocDefinition[specContainer]{Kind: "app.container", Version: 1, Initial: func() specContainer { return specContainer{Image: "node:22"} }, CheckpointWhen: func(specContainer, []durable.Op, durable.CheckpointInfo) bool { return false }},
-				DocumentSemantics:   durable.DocumentSemantics{Scope: durable.ScopeConversation, History: durable.HistoryLatest, Fork: durable.ForkCurrent},
+				Kind: "app.container", Version: 1, Initial: func() specContainer { return specContainer{Image: "node:22"} }, CheckpointWhen: func(specContainer, []durable.Op, durable.CheckpointInfo) bool { return false },
+				Scope: durable.ScopeConversation, History: durable.HistoryLatest, Fork: durable.ForkCurrent,
 			})
 			_, err := harness.OpenHarness(ctx, names.storage, harness.HarnessOptions{
 				Models:   names.models,
@@ -439,6 +440,37 @@ func specUsageHarnessExamples(names specNames) map[string]func(context.Context) 
 			return err
 		},
 
+		// Section 9.3: a client's transcript over the windowed view.
+		"transcript": func(ctx context.Context) error {
+			transcript, err := harness.NewConversationTranscript(func(ctx context.Context, query durable.EntryQuery, limit int) (durable.Page[durable.EntryRecord, durable.Cursor], error) {
+				return names.conversation.Entries(ctx, query, limit, nil)
+			}, nil)
+			if err != nil {
+				return err
+			}
+			watch, err := names.conversation.Watch(ctx, nil)
+			if err != nil {
+				return err
+			}
+			names.render(transcript.Merge(watch.Value()))
+			watch.Start(func(_ context.Context, change chord.WatchCall[harness.ConversationView]) error {
+				if change.Kind != chord.WatchCallValue {
+					return nil
+				}
+				names.render(transcript.Merge(change.Value))
+				return nil
+			})
+			// A marker scrolled into view:
+			earlier, err := transcript.LoadEarlier(ctx)
+			if err != nil {
+				return err
+			}
+			names.render(earlier)
+			// Reconnect after a drop:
+			_, err = names.conversation.Watch(ctx, transcript.Resume())
+			return err
+		},
+
 		// Section 4: table reads before the first table write; documents stay usable.
 		"tableRules": func(ctx context.Context) error {
 			_, err := names.session.Commit(ctx, func(tx durable.Tx) (any, error) {
@@ -479,7 +511,7 @@ func specUsageHarnessExamples(names specNames) map[string]func(context.Context) 
 // spec-usage.test.ts:377 it("compiles the spec's usage examples"), the durable/harness and durable/tools half.
 func TestSpecUsageCompilesTheHarnessExamples(t *testing.T) {
 	sequences := specUsageHarnessExamples(specNames{})
-	want := []string{"childInToolCommit", "containerEnv", "liveSettings", "host", "spawn", "tableRules", "revokedDraft"}
+	want := []string{"childInToolCommit", "containerEnv", "liveSettings", "host", "spawn", "transcript", "tableRules", "revokedDraft"}
 	got := make([]string, 0, len(sequences))
 	for name := range sequences {
 		got = append(got, name)

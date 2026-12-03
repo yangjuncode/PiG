@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/MichaelKinsy/PiG/chord"
 	"github.com/MichaelKinsy/PiG/durable"
 )
 
@@ -134,8 +135,8 @@ func TestExample03OwnedConversations(t *testing.T) {
 		},
 	})
 	registryDoc := durable.DefineDoc(durable.DocDefinition[agentRegistry]{
-		CommonDocDefinition: durable.CommonDocDefinition[agentRegistry]{Kind: "example.agent-registry", Version: 1, Initial: func() agentRegistry { return agentRegistry{Agents: map[string]agentRef{}} }, CheckpointWhen: func(agentRegistry, []durable.Op, durable.CheckpointInfo) bool { return false }},
-		DocumentSemantics:   durable.DocumentSemantics{Scope: durable.ScopeConversation, History: durable.HistoryLatest, Fork: durable.ForkInitial},
+		Kind: "example.agent-registry", Version: 1, Initial: func() agentRegistry { return agentRegistry{Agents: map[string]agentRef{}} }, CheckpointWhen: func(agentRegistry, []durable.Op, durable.CheckpointInfo) bool { return false },
+		Scope: durable.ScopeConversation, History: durable.HistoryLatest, Fork: durable.ForkInitial,
 	})
 
 	main := commit(t, session, func(tx durable.Tx) (durable.ConversationRecord, error) { return tx.CreateConversation(ownerless) })
@@ -200,7 +201,11 @@ func TestExample04Watches(t *testing.T) {
 		t.Fatalf("watch baseline: %q", baseline)
 	}
 	updates := make(chan string, 1)
-	notesWatch.Start(func(_ context.Context, value durable.JsonObject, _ []durable.Op) error {
+	notesWatch.Start(func(_ context.Context, change chord.WatchCall[durable.JsonObject]) error {
+		if change.Kind != chord.WatchCallValue {
+			return nil
+		}
+		value := change.Value
 		text, _ := value.Value("text").(string)
 		select {
 		case updates <- text:

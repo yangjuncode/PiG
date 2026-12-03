@@ -4,7 +4,7 @@
 //! coding-agent's `BorderedLoader` and message components. Each is a
 //! [`Node`](super::Node) through [`Widget`].
 
-use super::{put, put_opt, put_nonempty, Encoder, Node};
+use super::{Encoder, Node, put, put_nonempty, put_opt};
 use serde_json::{Map, Value};
 
 /// A widget node of the kit.
@@ -20,6 +20,7 @@ pub enum Widget {
     Editor(Editor),
     ScrollView(ScrollView),
     MouseRegion(MouseRegion),
+    Grid(Grid),
     // widget-variants
 }
 
@@ -43,6 +44,7 @@ widget_from!(
     Editor,
     ScrollView,
     MouseRegion,
+    Grid,
     /* widget-from */
 );
 
@@ -59,11 +61,17 @@ impl Widget {
             Widget::Editor(_) => "editor",
             Widget::ScrollView(_) => "scroll-view",
             Widget::MouseRegion(_) => "mouse-region",
+            Widget::Grid(_) => "grid",
             // widget-kinds
         }
     }
 
-    pub(super) fn encode(&self, enc: &mut Encoder, map: &mut Map<String, Value>, depth: usize) -> Result<(), String> {
+    pub(super) fn encode(
+        &self,
+        enc: &mut Encoder,
+        map: &mut Map<String, Value>,
+        depth: usize,
+    ) -> Result<(), String> {
         let _ = (&enc, depth);
         match self {
             Widget::BranchSummary(n) => {
@@ -136,7 +144,11 @@ impl Widget {
                     put(map, "disableSubmit", true);
                 }
                 if !n.history.is_empty() {
-                    put(map, "history", Value::Array(n.history.iter().map(|h| Value::String(h.clone())).collect()));
+                    put(
+                        map,
+                        "history",
+                        Value::Array(n.history.iter().map(|h| Value::String(h.clone())).collect()),
+                    );
                 }
                 if let Some(a) = &n.autocomplete {
                     put(map, "autocomplete", a.wire());
@@ -144,7 +156,11 @@ impl Widget {
             }
             Widget::ScrollView(n) => {
                 put(map, "id", n.id.as_str());
-                put(map, "children", enc.children(std::slice::from_ref(&*n.child), depth)?);
+                put(
+                    map,
+                    "children",
+                    enc.children(std::slice::from_ref(&*n.child), depth)?,
+                );
                 put_nonempty(map, "follow", &n.follow);
                 if n.primary {
                     put(map, "primary", true);
@@ -158,10 +174,18 @@ impl Widget {
             }
             Widget::MouseRegion(n) => {
                 put(map, "id", n.id.as_str());
-                put(map, "children", enc.children(std::slice::from_ref(&*n.child), depth)?);
+                put(
+                    map,
+                    "children",
+                    enc.children(std::slice::from_ref(&*n.child), depth)?,
+                );
                 let mut region = Map::new();
                 if !n.types.is_empty() {
-                    put(&mut region, "types", Value::Array(n.types.iter().map(|t| Value::String(t.clone())).collect()));
+                    put(
+                        &mut region,
+                        "types",
+                        Value::Array(n.types.iter().map(|t| Value::String(t.clone())).collect()),
+                    );
                 }
                 put_opt(&mut region, "handled", &n.handled);
                 if n.capture {
@@ -173,7 +197,26 @@ impl Widget {
                 put_opt(&mut region, "render", &n.render);
                 put(map, "region", Value::Object(region));
             }
-            // widget-encode
+            Widget::Grid(n) => {
+                put(map, "id", n.id.as_str());
+                put(map, "columns", n.columns);
+                put_opt(map, "chipRows", &n.chip_rows);
+                if !n.head.is_empty() {
+                    put(
+                        map,
+                        "head",
+                        Value::Array(n.head.iter().map(|h| Value::String(h.clone())).collect()),
+                    );
+                }
+                if !n.cells.is_empty() {
+                    put(
+                        map,
+                        "cells",
+                        Value::Array(n.cells.iter().map(GridCell::wire).collect()),
+                    );
+                }
+                put_opt(map, "selected", &n.selected);
+            } // widget-encode
         }
         Ok(())
     }
@@ -197,7 +240,10 @@ pub struct Cursor {
 impl Cursor {
     pub(super) fn from_wire(value: &Value) -> Option<Cursor> {
         let field = |key: &str| value.get(key).and_then(Value::as_u64).map(|n| n as usize);
-        Some(Cursor { line: field("line")?, col: field("col")? })
+        Some(Cursor {
+            line: field("line")?,
+            col: field("col")?,
+        })
     }
 }
 
@@ -224,7 +270,13 @@ impl Mouse {
     pub(super) fn from_wire(value: &Value) -> Option<Mouse> {
         let int = |key: &str| value.get(key).and_then(Value::as_i64).unwrap_or(0);
         let flag = |key: &str| value.get(key).and_then(Value::as_bool).unwrap_or(false);
-        let text = |key: &str| value.get(key).and_then(Value::as_str).unwrap_or("").to_string();
+        let text = |key: &str| {
+            value
+                .get(key)
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string()
+        };
         value.get("type")?;
         Some(Mouse {
             kind: text("type"),
@@ -261,7 +313,12 @@ pub struct BranchSummary {
 impl BranchSummary {
     /// A collapsed summary with upstream's outputPad 1.
     pub fn new(summary: impl Into<String>) -> Self {
-        Self { id: None, summary: summary.into(), output_pad: 1, expanded: false }
+        Self {
+            id: None,
+            summary: summary.into(),
+            output_pad: 1,
+            expanded: false,
+        }
     }
 
     /// Keeps the host component across frames.
@@ -300,7 +357,13 @@ impl CompactionSummary {
     /// A collapsed summary of a context of `tokens_before` tokens with
     /// upstream's outputPad 1.
     pub fn new(summary: impl Into<String>, tokens_before: u64) -> Self {
-        Self { id: None, summary: summary.into(), tokens_before, output_pad: 1, expanded: false }
+        Self {
+            id: None,
+            summary: summary.into(),
+            tokens_before,
+            output_pad: 1,
+            expanded: false,
+        }
     }
 
     /// Keeps the host component across frames.
@@ -339,7 +402,13 @@ impl SkillInvocation {
     /// A collapsed invocation of the skill `name` with `content`, with
     /// upstream's outputPad 1.
     pub fn new(name: impl Into<String>, content: impl Into<String>) -> Self {
-        Self { id: None, name: name.into(), content: content.into(), output_pad: 1, expanded: false }
+        Self {
+            id: None,
+            name: name.into(),
+            content: content.into(),
+            output_pad: 1,
+            expanded: false,
+        }
     }
 
     /// Keeps the host component across frames.
@@ -378,7 +447,13 @@ impl CustomMessage {
     /// A message of `custom_type` with `text` (a content array's text blocks
     /// joined with newlines) and upstream's outputPad 1.
     pub fn new(custom_type: impl Into<String>, text: impl Into<String>) -> Self {
-        Self { id: None, custom_type: custom_type.into(), text: text.into(), output_pad: 1, expanded: false }
+        Self {
+            id: None,
+            custom_type: custom_type.into(),
+            text: text.into(),
+            output_pad: 1,
+            expanded: false,
+        }
     }
 
     /// Keeps the host component across frames.
@@ -414,7 +489,10 @@ impl CancellableLoader {
     /// A cancellable loader named `id` (required, unique within the view) with
     /// the loader's arguments.
     pub fn new(id: impl Into<String>, loader: super::Loader) -> Self {
-        Self { id: id.into(), loader }
+        Self {
+            id: id.into(),
+            loader,
+        }
     }
 }
 
@@ -431,7 +509,6 @@ fn put_loader(map: &mut Map<String, Value>, n: &super::Loader) {
     }
     put_opt(map, "frame", &n.frame);
 }
-
 
 /// Coding-agent's `BorderedLoader(tui, theme, message, {cancellable})`: a
 /// loader between two borders with, when cancellable (the default), a cancel
@@ -450,7 +527,12 @@ impl BorderedLoader {
     /// A cancellable loader named `id` (required, unique within the view)
     /// showing `message`.
     pub fn new(id: impl Into<String>, message: impl Into<String>) -> Self {
-        Self { id: id.into(), message: message.into(), cancellable: true, frame: None }
+        Self {
+            id: id.into(),
+            message: message.into(),
+            cancellable: true,
+            frame: None,
+        }
     }
 
     /// Upstream's `{cancellable}` option.
@@ -486,7 +568,13 @@ impl Input {
     /// An empty input named `id` (required, unique within the view) with
     /// upstream's defaults.
     pub fn new(id: impl Into<String>) -> Self {
-        Self { id: id.into(), value: String::new(), prompt: None, placeholder: String::new(), placeholder_color: None }
+        Self {
+            id: id.into(),
+            value: String::new(),
+            prompt: None,
+            placeholder: String::new(),
+            placeholder_color: None,
+        }
     }
 
     /// `setValue`'s argument, applied when it differs from the value the
@@ -611,7 +699,11 @@ pub struct SlashCommand {
 
 impl SlashCommand {
     pub fn new(name: impl Into<String>) -> Self {
-        Self { name: name.into(), description: String::new(), argument_hint: String::new() }
+        Self {
+            name: name.into(),
+            description: String::new(),
+            argument_hint: String::new(),
+        }
     }
 
     pub fn description(mut self, description: impl Into<String>) -> Self {
@@ -637,7 +729,10 @@ pub struct Autocomplete {
 
 impl Autocomplete {
     pub fn new(commands: impl IntoIterator<Item = SlashCommand>) -> Self {
-        Self { commands: commands.into_iter().collect(), base_path: String::new() }
+        Self {
+            commands: commands.into_iter().collect(),
+            base_path: String::new(),
+        }
     }
 
     /// The directory path completion starts from.
@@ -779,7 +874,15 @@ impl MouseRegion {
     /// A region named `id` (required, unique within the view) over `child`
     /// that handles every event.
     pub fn new(id: impl Into<String>, child: impl Into<Node>) -> Self {
-        Self { id: id.into(), child: Box::new(child.into()), types: Vec::new(), handled: None, capture: false, focus: false, render: None }
+        Self {
+            id: id.into(),
+            child: Box::new(child.into()),
+            types: Vec::new(),
+            handled: None,
+            capture: false,
+            focus: false,
+            render: None,
+        }
     }
 
     /// The event types the handler answers: `"press"`, `"release"`, `"click"`,
@@ -810,6 +913,166 @@ impl MouseRegion {
     /// The result's `render`; absent takes upstream's per-type default.
     pub fn render(mut self, render: bool) -> Self {
         self.render = Some(render);
+        self
+    }
+}
+
+/// The grid node of D614 (the cell form): a calendar-style grid of equal
+/// columns whose cells are data, not nodes, so a month of events is one node.
+/// The host is its only validator and answers a mount or an update that breaks
+/// a rule with code `invalid`: 1 to 16 columns, no head or one label a column
+/// (64 bytes each), 1 to 8 chip rows, at most 128 cells in at most 32 rows,
+/// cell values unique and `selected` one of them. An intent whose `node_key`
+/// is the grid's id is raised with `{"value": <the cell's value>}` when the
+/// user chooses a cell.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Grid {
+    id: String,
+    columns: u32,
+    head: Vec<String>,
+    chip_rows: Option<u32>,
+    selected: Option<String>,
+    cells: Vec<GridCell>,
+}
+
+impl Grid {
+    /// A grid named `id` (required, unique within the view) of `columns`
+    /// equal columns over `cells`, row by row; the last row may be short.
+    pub fn new(id: impl Into<String>, columns: u32, cells: Vec<GridCell>) -> Self {
+        Self {
+            id: id.into(),
+            columns,
+            head: Vec::new(),
+            chip_rows: None,
+            selected: None,
+            cells,
+        }
+    }
+
+    /// The column labels: as many as the columns.
+    pub fn head(mut self, head: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.head = head.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// The most chip lines a cell draws; absent takes the host's 3.
+    pub fn chip_rows(mut self, chip_rows: u32) -> Self {
+        self.chip_rows = Some(chip_rows);
+        self
+    }
+
+    /// The value of the cell the cursor starts on.
+    pub fn selected(mut self, value: impl Into<String>) -> Self {
+        self.selected = Some(value.into());
+        self
+    }
+}
+
+/// One cell of a [`Grid`]. `value` names it in the intent a choice raises (at
+/// most 256 bytes; a cell without one cannot be chosen), `label` is its first
+/// line (at most 64 bytes), `mark` `"current"` draws it as today, `dim` as
+/// outside the shown range, and `color` tints the label (a theme token,
+/// `#rrggbb` or `#rrggbbaa`). `chips` are the events it shows (at most 8) and
+/// `more` counts the events the sender left out (0 to 9999). A member left
+/// `None`, `false` or empty is not sent.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GridCell {
+    pub value: Option<String>,
+    pub label: Option<String>,
+    pub mark: Option<String>,
+    pub dim: bool,
+    pub color: Option<String>,
+    pub chips: Vec<GridChip>,
+    pub more: Option<u32>,
+}
+
+impl GridCell {
+    /// A cell with no member set.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn value(mut self, value: impl Into<String>) -> Self {
+        self.value = Some(value.into());
+        self
+    }
+
+    pub fn label(mut self, label: impl Into<String>) -> Self {
+        self.label = Some(label.into());
+        self
+    }
+
+    pub fn mark(mut self, mark: impl Into<String>) -> Self {
+        self.mark = Some(mark.into());
+        self
+    }
+
+    pub fn dim(mut self, dim: bool) -> Self {
+        self.dim = dim;
+        self
+    }
+
+    pub fn color(mut self, color: impl Into<String>) -> Self {
+        self.color = Some(color.into());
+        self
+    }
+
+    /// Appends a chip.
+    pub fn chip(mut self, chip: GridChip) -> Self {
+        self.chips.push(chip);
+        self
+    }
+
+    pub fn more(mut self, more: u32) -> Self {
+        self.more = Some(more);
+        self
+    }
+
+    fn wire(&self) -> Value {
+        let mut cell = Map::new();
+        put_opt(&mut cell, "value", &self.value);
+        put_opt(&mut cell, "label", &self.label);
+        put_opt(&mut cell, "mark", &self.mark);
+        if self.dim {
+            put(&mut cell, "dim", true);
+        }
+        put_opt(&mut cell, "color", &self.color);
+        if !self.chips.is_empty() {
+            let chips = self
+                .chips
+                .iter()
+                .map(|chip| {
+                    let mut c = Map::new();
+                    put(&mut c, "text", chip.text.as_str());
+                    put_opt(&mut c, "color", &chip.color);
+                    Value::Object(c)
+                })
+                .collect();
+            put(&mut cell, "chips", Value::Array(chips));
+        }
+        put_opt(&mut cell, "more", &self.more);
+        Value::Object(cell)
+    }
+}
+
+/// One event of a cell: its text (at most 256 bytes) and its colour (a theme
+/// token, `#rrggbb` or `#rrggbbaa`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GridChip {
+    pub text: String,
+    pub color: Option<String>,
+}
+
+impl GridChip {
+    pub fn new(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            color: None,
+        }
+    }
+
+    pub fn color(mut self, color: impl Into<String>) -> Self {
+        self.color = Some(color.into());
         self
     }
 }

@@ -66,6 +66,46 @@ func knownYAMLKeys(t reflect.Type) map[string]bool {
 	return out
 }
 
+// SettingsDefaults declares safe Piglet-level UX/display defaults applied beneath
+// global/project settings.json and CLI flags (never persisted).
+// pig additive (D665): Piglet manifest UX/display defaults, bundled themes, and keybindings.
+type SettingsDefaults struct {
+	QuietStartup any               `yaml:"quietStartup,omitempty"` // bool | "header"
+	TuiMode      string            `yaml:"tuiMode,omitempty"`      // "regular" | "fullscreen"
+	Theme        string            `yaml:"theme,omitempty"`
+	Markdown     *MarkdownDefaults `yaml:"markdown,omitempty"`
+}
+
+// MarkdownDefaults declares Piglet-level default markdown settings.
+type MarkdownDefaults struct {
+	CodeBlockIndent *string `yaml:"codeBlockIndent,omitempty"`
+}
+
+// ThemeEntry represents a bundled theme with an origin file/package or inlined JSON content.
+type ThemeEntry struct {
+	Name    string   `yaml:"name"`
+	Origins []string `yaml:"origins,omitempty"` // file path or package:alias
+	Content string   `yaml:"content,omitempty"` // inlined theme JSON when baked
+}
+
+// UnmarshalYAML enforces strict known keys on ThemeEntry.
+func (t *ThemeEntry) UnmarshalYAML(node *yaml.Node) error {
+	if node.Kind == yaml.ScalarNode {
+		t.Name = node.Value
+		return nil
+	}
+	if err := checkKnownKeys(node, ThemeEntry{}); err != nil {
+		return err
+	}
+	type raw ThemeEntry
+	var r raw
+	if err := node.Decode(&r); err != nil {
+		return err
+	}
+	*t = ThemeEntry(r)
+	return nil
+}
+
 // SkillEntry represents a skill with an origin.
 type SkillEntry struct {
 	Name        string   `yaml:"name"`
@@ -102,6 +142,9 @@ type Piglet struct {
 	Extensions       []ExtensionEntry    `yaml:"extensions,omitempty"`
 	Skills           []SkillEntry        `yaml:"skills,omitempty"`
 	Discovery        *Discovery          `yaml:"discovery,omitempty"`
+	ContextFiles     string              `yaml:"contextFiles,omitempty"` // pig additive (D211): trusted-only withholds an untrusted project's context files.
+	ViewClient       string              `yaml:"viewClient,omitempty"`   // pig additive (D614): terminal attaches the TUI as a view client of an interactive session.
+	ViewEndpoint     string              `yaml:"viewEndpoint,omitempty"` // pig additive (D614): socket serves the view carrier of an interactive session on a Unix socket.
 	SystemPrompt     *PromptRef          `yaml:"systemPrompt,omitempty"`
 	AgentEnv         *AgentEnvironment   `yaml:"agentEnv,omitempty"`
 	Model            *ModelConfig        `yaml:"model,omitempty"`
@@ -109,7 +152,10 @@ type Piglet struct {
 	Build            *BuildSpec          `yaml:"build,omitempty"`
 	Release          *ReleaseSpec        `yaml:"release,omitempty"`
 	Secrets          []SecretDeclaration `yaml:"secrets,omitempty"`
-	Strip            *StripSpec          `yaml:"strip,omitempty"` // pig additive (D92): built-ins this Piglet disables at runtime.
+	Strip            *StripSpec          `yaml:"strip,omitempty"`       // pig additive (D92): built-ins this Piglet disables at runtime.
+	Settings         *SettingsDefaults   `yaml:"settings,omitempty"`    // Piglet-level UX/display default settings beneath user/project settings.json.
+	Themes           []ThemeEntry        `yaml:"themes,omitempty"`      // Themes bundled with this Piglet (inlined on piglet build, like Skills).
+	Keybindings      map[string][]string `yaml:"keybindings,omitempty"` // Piglet-level default keybinding overrides beneath user keybindings.json.
 	sourceDir        string              // Parse(path) anchor for relative origins; never serialized.
 	sourcePath       string              // Canonical parsed Piglet path; never serialized.
 	installScripts   bool                // lets the package manager run lifecycle scripts while the Packages install; never serialized.
@@ -120,14 +166,17 @@ type Piglet struct {
 	lineage          []LineageEntry  // exact resolved lineage; never serialized
 	effectiveDigest  string
 	graphDigest      string
-	workspaceRoot    string // invocation-selected workspace; never serialized
-	devContainerPath string // resolved workspace-anchored path; never serialized
+	workspaceRoot    string          // invocation-selected workspace; never serialized
+	bakedSkills      map[string]bool // skills a Piglet Binary baked that an overlay left unchanged; never serialized
+	devContainerPath string          // resolved workspace-anchored path; never serialized
 }
 
 // ExtendsSpec selects one base Piglet source plus an optional author version
-// constraint. Resolution pins the exact content digest in lineage.
+// constraint. Resolution pins the exact content digest in lineage. A block
+// without a source extends the Piglet Binary that runs the Piglet as an
+// overlay (D202), so it carries only remove and allowWiden.
 type ExtendsSpec struct {
-	Source     string      `yaml:"source"`
+	Source     string      `yaml:"source,omitempty"`
 	Version    string      `yaml:"version,omitempty"`
 	AllowWiden bool        `yaml:"allowWiden,omitempty"`
 	Remove     *RemoveSpec `yaml:"remove,omitempty"`
@@ -139,6 +188,7 @@ type RemoveSpec struct {
 	Packages   []string `yaml:"packages,omitempty"`
 	Extensions []string `yaml:"extensions,omitempty"`
 	Skills     []string `yaml:"skills,omitempty"`
+	Themes     []string `yaml:"themes,omitempty"`
 	// Slots names inherited slots whose member is removed, so PiG's own
 	// part applies again.
 	// pig additive (D91): a Piglet frontend member draws the interactive mode.
@@ -376,7 +426,24 @@ type BuildSpec struct {
 	Targets              []string `yaml:"targets,omitempty"`
 	OutputName           string   `yaml:"outputName,omitempty"`
 	ExtensionRealization string   `yaml:"extensionRealization,omitempty"`
+	// FusedReload selects what the Piglet Binary built from this Piglet does with a fused member whose source changed after the
+	// build. Absent: the compiled copy runs. FusedReloadSource: the build bakes each fused member's source digest, and a start
+	// or a /reload that is given the member's source (a configuration of the same name, such as `-e ./member`) with another
+	// digest runs the member as a subprocess built from that source, until `pig piglet build` fuses it again.
+	//
+	// pig additive (D31): a fused member whose source changed runs from its source.
+	FusedReload string `yaml:"fusedReload,omitempty"`
+	// Closed makes the Piglet Binary built from this Piglet run only its baked Piglet: it refuses a Piglet selected at
+	// launch (--piglet, PIG_PIGLET_PATH, PIG_PIGLET_NAME) and --system-prompt, and discovers no ambient extensions or
+	// skills. Default false: the Binary behaves as stock pig started with its Piglet. Like all of build it is authored on
+	// the Piglet that is built and is not inherited through extends.
+	//
+	// pig additive (D202): a Piglet Binary accepts overlay Piglets unless built closed.
+	Closed bool `yaml:"closed,omitempty"`
 }
+
+// FusedReloadSource is the build.fusedReload value that runs a fused member whose source changed from that source.
+const FusedReloadSource = "source"
 
 // ReleaseSpec carries Piglet release identity, separate from portable build
 // defaults. release.version is the distributed artifact's SemVer.
@@ -477,6 +544,15 @@ func (p *Piglet) Validate() error {
 	if err := validateDiscovery(p.Discovery); err != nil {
 		return err
 	}
+	if err := validateContextFiles(p.ContextFiles); err != nil {
+		return err
+	}
+	if err := validateViewClient(p.ViewClient); err != nil {
+		return err
+	}
+	if err := validateViewEndpoint(p.ViewEndpoint); err != nil {
+		return err
+	}
 	if err := validateStrip("strip", p.Strip); err != nil {
 		return err
 	}
@@ -487,12 +563,19 @@ func (p *Piglet) Validate() error {
 		return err
 	}
 	if p.Extends != nil {
-		ref, err := validateTypedSource(p.Extends.Source, sourceref.BareReject)
-		if err != nil {
-			return fmt.Errorf("extends.source: %w", err)
-		}
-		if ref.Kind == sourceref.KindContributed && !installresolver.SupportsSourceScheme(ref.Scheme) {
-			return fmt.Errorf("extends.source: source scheme %q has no installed resolver", ref.Scheme)
+		// pig additive (D202): no source means the Piglet Binary that runs this Piglet as an overlay. Resolution refuses it anywhere else.
+		if p.Extends.Source == "" {
+			if p.Extends.Version != "" {
+				return fmt.Errorf("extends.version requires extends.source: an extends block without a source extends a Piglet Binary, which has no release version to constrain")
+			}
+		} else {
+			ref, err := validateTypedSource(p.Extends.Source, sourceref.BareReject)
+			if err != nil {
+				return fmt.Errorf("extends.source: %w", err)
+			}
+			if ref.Kind == sourceref.KindContributed && !installresolver.SupportsSourceScheme(ref.Scheme) {
+				return fmt.Errorf("extends.source: source scheme %q has no installed resolver", ref.Scheme)
+			}
 		}
 		if p.Extends.Version != strings.TrimSpace(p.Extends.Version) {
 			return fmt.Errorf("extends.version must not have surrounding whitespace")
@@ -593,6 +676,15 @@ func (p *Piglet) Validate() error {
 	if err := validateReleaseSpec(p.Release); err != nil {
 		return err
 	}
+	if err := validateSettingsDefaults(p.Settings); err != nil {
+		return err
+	}
+	if err := validateThemes(p.Themes, packageAliases, p.Extends != nil, p.sourcePath != ""); err != nil {
+		return err
+	}
+	if err := validateKeybindingsDefaults(p.Keybindings); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -608,8 +700,14 @@ var (
 	agentRuntimeModes = []string{"inject", "image"}
 	// agentPolicyPresets are the agentEnv.policy.preset values.
 	agentPolicyPresets = []string{"minimal", "standard", "elevated"}
+	// viewClients are the viewClient values.
+	viewClients = []string{ViewClientNone, ViewClientTerminal}
+	// viewEndpoints are the viewEndpoint values.
+	viewEndpoints = []string{ViewEndpointNone, ViewEndpointSocket}
 	// extensionRealizations are the build.extensionRealization values.
 	extensionRealizations = []string{"fused"}
+	// fusedReloads are the build.fusedReload values.
+	fusedReloads = []string{FusedReloadSource}
 )
 
 // validateSlots checks that each member is a relative path inside the
@@ -659,6 +757,64 @@ func validateToolAllowlist(location string, values *[]string, allowed []string) 
 		seen[name] = struct{}{}
 	}
 	return nil
+}
+
+// Context file modes a Piglet may set. ContextFilesAll is Pi's behaviour: every project context file loads. ContextFilesTrustedOnly withholds the project's context files until the project is trusted.
+const (
+	ContextFilesAll         = "all"
+	ContextFilesTrustedOnly = "trusted-only"
+)
+
+func validateContextFiles(mode string) error {
+	switch mode {
+	case "", ContextFilesAll, ContextFilesTrustedOnly:
+		return nil
+	}
+	return fmt.Errorf("contextFiles must be %q or %q, got %q", ContextFilesAll, ContextFilesTrustedOnly, mode)
+}
+
+// View clients a Piglet may select. ViewClientNone is Stock PiG: an interactive session attaches no client to its view
+// registry, so an extension's mount fails unsupported. ViewClientTerminal attaches the TUI.
+const (
+	ViewClientNone     = "none"
+	ViewClientTerminal = "terminal"
+)
+
+func validateViewClient(client string) error {
+	if client == "" || slices.Contains(viewClients, client) {
+		return nil
+	}
+	return fmt.Errorf("viewClient must be %q or %q, got %q", ViewClientNone, ViewClientTerminal, client)
+}
+
+// TerminalViewClient reports whether the Piglet attaches the TUI as a view client. A nil Piglet does not.
+func (p *Piglet) TerminalViewClient() bool {
+	return p != nil && p.ViewClient == ViewClientTerminal
+}
+
+// View endpoints a Piglet may select. ViewEndpointNone is Stock PiG: an interactive session serves its view registry to
+// no other process. ViewEndpointSocket serves the view carrier on a Unix socket only this user can connect to.
+const (
+	ViewEndpointNone   = "none"
+	ViewEndpointSocket = "socket"
+)
+
+func validateViewEndpoint(endpoint string) error {
+	if endpoint == "" || slices.Contains(viewEndpoints, endpoint) {
+		return nil
+	}
+	return fmt.Errorf("viewEndpoint must be %q or %q, got %q", ViewEndpointNone, ViewEndpointSocket, endpoint)
+}
+
+// ViewEndpointSocket reports whether an interactive session of the Piglet serves its view carrier on a Unix socket. A
+// nil Piglet's does not.
+func (p *Piglet) ViewEndpointSocket() bool {
+	return p != nil && p.ViewEndpoint == ViewEndpointSocket
+}
+
+// WithholdsUntrustedContextFiles reports whether the Piglet withholds an untrusted project's context files. A nil Piglet does not.
+func (p *Piglet) WithholdsUntrustedContextFiles() bool {
+	return p != nil && p.ContextFiles == ContextFilesTrustedOnly
 }
 
 func validateDiscovery(discovery *Discovery) error {
@@ -854,6 +1010,9 @@ func validateBuildSpec(build *BuildSpec) error {
 	if build.ExtensionRealization != "" && !slices.Contains(extensionRealizations, build.ExtensionRealization) {
 		return fmt.Errorf("build.extensionRealization %q must be fused", build.ExtensionRealization)
 	}
+	if build.FusedReload != "" && !slices.Contains(fusedReloads, build.FusedReload) {
+		return fmt.Errorf("build.fusedReload %q must be %s", build.FusedReload, FusedReloadSource)
+	}
 	if build.OutputName != "" {
 		if build.OutputName == "." || build.OutputName == ".." || filepath.Base(build.OutputName) != build.OutputName || strings.ContainsAny(build.OutputName, `/\\`) {
 			return fmt.Errorf("build.outputName %q must be a binary basename", build.OutputName)
@@ -935,4 +1094,78 @@ func validateOrigin(location, origin string, packageAliases map[string]struct{},
 
 func validateTypedSource(raw string, bare sourceref.BarePolicy) (sourceref.Ref, error) {
 	return sourceref.Parse(raw, sourceref.Options{Bare: bare, AllowContributed: true})
+}
+
+// ResolvedTheme pairs a ThemeEntry with its resolved filesystem path.
+type ResolvedTheme struct {
+	Entry  ThemeEntry
+	Path   string
+	Origin string
+}
+
+func validateSettingsDefaults(sd *SettingsDefaults) error {
+	if sd == nil {
+		return nil
+	}
+	if sd.QuietStartup != nil {
+		switch v := sd.QuietStartup.(type) {
+		case bool:
+		case string:
+			if v != "header" {
+				return fmt.Errorf(`settings.quietStartup: invalid value %q (must be bool or "header")`, v)
+			}
+		default:
+			return fmt.Errorf(`settings.quietStartup: invalid type %T (must be bool or "header")`, sd.QuietStartup)
+		}
+	}
+	if sd.TuiMode != "" && sd.TuiMode != "regular" && sd.TuiMode != "fullscreen" {
+		return fmt.Errorf(`settings.tuiMode: invalid value %q (must be "regular" or "fullscreen")`, sd.TuiMode)
+	}
+	return nil
+}
+
+func validateThemes(themes []ThemeEntry, packageAliases map[string]struct{}, allowInheritedPackage, allowResolvedLocal bool) error {
+	seen := make(map[string]struct{}, len(themes))
+	for i, th := range themes {
+		if th.Name == "" {
+			return fmt.Errorf("themes[%d]: name is required", i)
+		}
+		if _, dup := seen[th.Name]; dup {
+			return fmt.Errorf("themes[%d]: duplicate name %q", i, th.Name)
+		}
+		seen[th.Name] = struct{}{}
+		seenOrigins := make(map[string]struct{}, len(th.Origins))
+		for j, origin := range th.Origins {
+			if _, dup := seenOrigins[origin]; dup {
+				return fmt.Errorf("themes[%d].origins[%d] duplicates %q", i, j, origin)
+			}
+			seenOrigins[origin] = struct{}{}
+			if err := validateOrigin(fmt.Sprintf("themes[%d].origins[%d]", i, j), origin, packageAliases, allowInheritedPackage, allowResolvedLocal); err != nil { //perf:ok cold manifest validation for a handful of theme entries
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func validateKeybindingsDefaults(bindings map[string][]string) error {
+	for action, keys := range bindings {
+		if strings.TrimSpace(action) == "" {
+			return fmt.Errorf("keybindings: action name must not be empty")
+		}
+		for i, key := range keys {
+			if strings.TrimSpace(key) == "" {
+				return fmt.Errorf("keybindings[%q][%d]: key must not be empty", action, i)
+			}
+		}
+	}
+	return nil
+}
+
+// QuietStartupDefault reports the Piglet's declared quietStartup setting if any.
+func (p *Piglet) QuietStartupDefault() (any, bool) {
+	if p == nil || p.Settings == nil || p.Settings.QuietStartup == nil {
+		return nil, false
+	}
+	return p.Settings.QuietStartup, true
 }

@@ -60,6 +60,7 @@ type viewNode struct {
 	MimeType         string            `json:"mimeType,omitempty"`
 	MaxWidthCells    *int              `json:"maxWidthCells,omitempty"`
 	MaxHeightCells   *int              `json:"maxHeightCells,omitempty"`
+	ImageID          *int              `json:"imageId,omitempty"`
 	Filename         string            `json:"filename,omitempty"`
 	FallbackColor    string            `json:"fallbackColor,omitempty"`
 	// Message is a loader's message (a string) or an assistant-message's
@@ -141,10 +142,11 @@ type viewToolResult struct {
 }
 
 type viewBashComplete struct {
-	ExitCode       *int   `json:"exitCode,omitempty"`
-	Cancelled      bool   `json:"cancelled,omitempty"`
-	Truncated      bool   `json:"truncated,omitempty"`
-	FullOutputPath string `json:"fullOutputPath,omitempty"`
+	ExitCode        *int   `json:"exitCode,omitempty"`
+	Cancelled       bool   `json:"cancelled,omitempty"`
+	Truncated       bool   `json:"truncated,omitempty"`
+	FullOutputPath  string `json:"fullOutputPath,omitempty"`
+	FullOutputError string `json:"fullOutputError,omitempty"`
 }
 
 type viewStackEntry struct {

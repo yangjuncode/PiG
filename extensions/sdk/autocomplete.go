@@ -146,6 +146,14 @@ func (e *Extension) dispatchAutocomplete(ctx Context, raw json.RawMessage) (any,
 	if err := json.Unmarshal(raw, &request); err != nil {
 		return nil, err
 	}
+	if request.Operation == "changed" {
+		// The host rebuilt the provider chain (Pi's setupAutocompleteProvider hands it to the installed editor, interactive-mode.ts:848-850).
+		// An editor component here is a proxy of the host's editor, which already holds the rebuilt provider; nothing in this SDK keeps the descriptor, so its host reference is released at once.
+		if request.Current.ID != "" {
+			releaseAutocompleteLease(autocompleteLeaseCleanup{conn: e.conn, id: request.Current.ID})
+		}
+		return nil, nil
+	}
 	registry := &e.autocomplete
 	registry.mu.Lock()
 	factory, provider := registry.factories[request.FactoryID], registry.providers[request.ID]
@@ -178,6 +186,7 @@ func (e *Extension) dispatchAutocomplete(ctx Context, raw json.RawMessage) (any,
 	}
 	switch request.Operation {
 	case "getSuggestions":
+		// a blocking provider is settled when it returns, as a synchronous Pi provider holds the loop until it returns; this SDK never sends ui.autocomplete.pending (only the async Node runtime does).
 		return provider.GetSuggestions(ctx, request.Lines, request.CursorLine, request.CursorCol, request.Force)
 	case "applyCompletion":
 		return provider.ApplyCompletion(ctx, request.Lines, request.CursorLine, request.CursorCol, request.Item, request.Prefix)

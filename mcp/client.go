@@ -204,7 +204,7 @@ func objectFields(raw json.RawMessage) (map[string]json.RawMessage, bool) {
 		return nil, false
 	}
 	var fields map[string]json.RawMessage
-	if json.Unmarshal(raw, &fields) != nil {
+	if deepFallback(json.Unmarshal(raw, &fields), raw, &fields, func(shallow []byte) error { return json.Unmarshal(shallow, &fields) }) != nil {
 		return nil, false
 	}
 	return fields, true
@@ -229,7 +229,7 @@ func validateInitializeResult(raw json.RawMessage) (*InitializeResult, error) {
 		return nil, fail
 	}
 	var result InitializeResult
-	if err := json.Unmarshal(raw, &result); err != nil {
+	if err := deepFallback(json.Unmarshal(raw, &result), raw, &result, func(shallow []byte) error { return json.Unmarshal(shallow, &result) }); err != nil {
 		return nil, fail
 	}
 	return &result, nil
@@ -250,7 +250,7 @@ func validateListPage(method, key string, value json.RawMessage, isItem func(map
 		return nil, invalidError("Invalid MCP " + method + " result")
 	}
 	var raws []json.RawMessage
-	if err := json.Unmarshal(fields[key], &raws); err != nil {
+	if err := deepFallback(json.Unmarshal(fields[key], &raws), fields[key], &raws, func(shallow []byte) error { return json.Unmarshal(shallow, &raws) }); err != nil {
 		return nil, invalidError("Invalid MCP " + method + " result")
 	}
 	page := &listPage{raws: raws}
@@ -289,7 +289,8 @@ func isResourceTemplate(template map[string]json.RawMessage) bool {
 
 func decodeItem[T any](raw json.RawMessage, method string) (T, error) {
 	var out T
-	if err := json.Unmarshal(raw, &out); err != nil {
+	decode := func(data []byte) error { return json.Unmarshal(data, &out) }
+	if err := deepFallback(decode(raw), raw, &out, decode); err != nil {
 		return out, invalidError("Invalid entry in MCP " + method + " result")
 	}
 	return out, nil
@@ -301,7 +302,7 @@ func validateReadResourceResult(raw json.RawMessage) (*ReadResourceResult, error
 		return nil, invalidError("Invalid MCP resources/read result")
 	}
 	var contents []json.RawMessage
-	if err := json.Unmarshal(fields["contents"], &contents); err != nil {
+	if err := deepFallback(json.Unmarshal(fields["contents"], &contents), fields["contents"], &contents, func(shallow []byte) error { return json.Unmarshal(shallow, &contents) }); err != nil {
 		return nil, invalidError("Invalid MCP resources/read result")
 	}
 	for _, item := range contents {
@@ -311,7 +312,7 @@ func validateReadResourceResult(raw json.RawMessage) (*ReadResourceResult, error
 		}
 	}
 	var result ReadResourceResult
-	if err := json.Unmarshal(raw, &result); err != nil {
+	if err := deepFallback(json.Unmarshal(raw, &result), raw, &result, func(shallow []byte) error { return json.Unmarshal(shallow, &result) }); err != nil {
 		return nil, invalidError("Invalid contents in MCP resources/read result")
 	}
 	for i := range result.Contents {
@@ -333,7 +334,7 @@ func validateCallToolResult(raw json.RawMessage) (*CallToolResult, error) {
 		return nil, fail
 	}
 	var result CallToolResult
-	if err := json.Unmarshal(raw, &result); err != nil {
+	if err := deepFallback(json.Unmarshal(raw, &result), raw, &result, func(shallow []byte) error { return json.Unmarshal(shallow, &result) }); err != nil {
 		return nil, fail
 	}
 	result.Raw = raw
@@ -926,13 +927,14 @@ func (c *Client) handleMessage(message JSONRPCMessage) {
 }
 
 func (c *Client) handleResponse(message JSONRPCResponse) {
-	id := message.ResponseID()
+	rawID := message.ResponseID()
+	id := normalizeOwnRequestID(rawID)
 	key := id.key()
 	c.mu.Lock()
 	entry := c.pending[key]
 	if entry == nil {
 		c.mu.Unlock()
-		c.emitError(fmt.Errorf("Received response for unknown MCP request %s", id.String()))
+		c.emitError(fmt.Errorf("Received response for unknown MCP request %s", rawID.String()))
 		return
 	}
 	c.removePendingLocked(key, entry)
@@ -1062,7 +1064,7 @@ func (c *Client) handleProgress(params json.RawMessage) {
 		return
 	}
 	c.mu.Lock()
-	requestKey, ok := c.progressRequests[token.key()]
+	requestKey, ok := c.progressRequests[normalizeOwnRequestID(token).key()]
 	entry := c.pending[requestKey]
 	if !ok || entry == nil {
 		c.mu.Unlock()
@@ -1075,7 +1077,7 @@ func (c *Client) handleProgress(params json.RawMessage) {
 		return
 	}
 	var notification ProgressNotification
-	if json.Unmarshal(params, &notification) != nil {
+	if deepFallback(json.Unmarshal(params, &notification), params, &notification, func(shallow []byte) error { return json.Unmarshal(shallow, &notification) }) != nil {
 		notification = ProgressNotification{ProgressToken: token, Progress: progress}
 	}
 	if err := callListener(func() { onProgress(notification) }); err != nil {

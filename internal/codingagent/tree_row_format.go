@@ -30,6 +30,7 @@ import (
 	"github.com/MichaelKinsy/PiG/extensions/sdk/json"
 	"github.com/MichaelKinsy/PiG/internal/jsonstringify"
 	"github.com/MichaelKinsy/PiG/internal/jsstring"
+	"github.com/MichaelKinsy/PiG/internal/resolvepath"
 	"github.com/MichaelKinsy/PiG/tui"
 )
 
@@ -272,7 +273,7 @@ func (f *treeRowFormatter) FormatTreeRow(e SessionEntry) string {
 		_ = json.Unmarshal(e.Raw(), &ent)
 		cmd := ent.Command
 		if jsstring.Length(cmd) > 50 {
-			cmd = jsstring.StreamText(jsstring.Slice(cmd, 0, 50)) + "…"
+			cmd = jsstring.Slice(cmd, 0, 50) + "…"
 		}
 		prefix := "!"
 		if ent.ExcludeFromContext != nil && *ent.ExcludeFromContext {
@@ -417,10 +418,7 @@ func (f *treeRowFormatter) formatToolCall(call ai.ToolCall) string {
 
 // shortenPath replaces $HOME prefix with "~" (tree-selector.ts:851).
 func (f *treeRowFormatter) shortenPath(p string) string {
-	if f.home != "" && strings.HasPrefix(p, f.home) {
-		return "~" + p[len(f.home):]
-	}
-	return p
+	return resolvepath.ShortenHomePath(p, f.home)
 }
 
 // strArg returns the first string-valued arg matching any of `keys`,

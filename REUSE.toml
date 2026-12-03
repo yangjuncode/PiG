@@ -19,10 +19,30 @@ SPDX-FileCopyrightText = [
 ]
 SPDX-License-Identifier = "MIT"
 
+# The Chord tutorial adapts Pi's tutorial (packages/chord/docs/tutorial/book.md); PiG-authored revisions retain the same MIT license.
+[[annotations]]
+path = "docs/chord/**"
+precedence = "closest"
+SPDX-FileCopyrightText = [
+  "Copyright Michael Kinsy",
+  "Copyright (c) 2025 Mario Zechner",
+]
+SPDX-License-Identifier = "MIT"
+
 # The project banner contains an adapted Go gopher. The remaining composition
 # is PiG-authored artwork.
 [[annotations]]
 path = "docs/assets/pig-project-banner.png"
+precedence = "closest"
+SPDX-FileCopyrightText = [
+  "Copyright Michael Kinsy",
+  "Go gopher designed by Renee French",
+]
+SPDX-License-Identifier = "MIT AND CC-BY-4.0"
+
+# The release-herd Skill's gopher sprite adapts the Go gopher (CC-BY-4.0).
+[[annotations]]
+path = ".agents/skills/release-herd/assets/gopher.png"
 precedence = "closest"
 SPDX-FileCopyrightText = [
   "Copyright Michael Kinsy",
@@ -63,7 +83,7 @@ precedence = "closest"
 SPDX-FileCopyrightText = "Copyright Michael Kinsy"
 SPDX-License-Identifier = "MIT"
 
-# The Mermaid renderer is a Go port of grok-mermaid 0.2.2. Files with more
+# The Mermaid renderer is a Go port of lovely-mermaid 0.3.3. Files with more
 # exact in-file declarations, including unicode-width data, take precedence.
 [[annotations]]
 path = "internal/mermaid/**"
@@ -133,13 +153,13 @@ SPDX-License-Identifier = "MIT"
 
 # Pinned export vendor assets remain unmodified so the complete exported page matches Pi; the .gz files are the same bytes compressed for the binary.
 [[annotations]]
-path = ["internal/codingagent/export/assets/vendor/highlight.min.js", "internal/codingagent/export/assets/vendor/highlight.min.js.gz"]
+path = ["internal/codingagent/export/assets/src/highlight.min.js", "internal/codingagent/export/assets/vendor/highlight.min.js.gz"]
 precedence = "override"
 SPDX-FileCopyrightText = "Copyright (c) 2006, Ivan Sagalaev"
 SPDX-License-Identifier = "BSD-3-Clause"
 
 [[annotations]]
-path = ["internal/codingagent/export/assets/vendor/marked.min.js", "internal/codingagent/export/assets/vendor/marked.min.js.gz"]
+path = ["internal/codingagent/export/assets/src/marked.min.js", "internal/codingagent/export/assets/vendor/marked.min.js.gz"]
 precedence = "override"
 SPDX-FileCopyrightText = [
   "Copyright (c) 2018+, MarkedJS",
@@ -149,7 +169,7 @@ SPDX-FileCopyrightText = [
 SPDX-License-Identifier = "MIT AND BSD-3-Clause"
 
 [[annotations]]
-path = ["internal/codingagent/export/assets/vendor/marked-cjk-friendly.min.js", "internal/codingagent/export/assets/vendor/marked-cjk-friendly.min.js.gz"]
+path = ["internal/codingagent/export/assets/src/marked-cjk-friendly.min.js", "internal/codingagent/export/assets/vendor/marked-cjk-friendly.min.js.gz"]
 precedence = "override"
 SPDX-FileCopyrightText = "Copyright (c) 2024 Tatsunori Uchino, and authors and contributors of original packages"
 SPDX-License-Identifier = "MIT"
@@ -169,12 +189,67 @@ precedence = "override"
 SPDX-FileCopyrightText = "Copyright (c) 2025 Mario Zechner"
 SPDX-License-Identifier = "MIT"
 
+# Verbatim copies of Pi's chord sources and the two packages they run on (pi-schema, pi-telemetry), run by the Node subprocess of the plugins
+# component (automation/gen/vendor-chord-plugins-node.sh).
+[[annotations]]
+path = "chord/nextnode/plugins/node/pi/chord/**"
+precedence = "override"
+SPDX-FileCopyrightText = "Copyright (c) 2025 Mario Zechner"
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = "chord/nextnode/plugins/node/pi/node_modules/@earendil-works/pi-telemetry/**"
+precedence = "override"
+SPDX-FileCopyrightText = "Copyright (c) 2025 Mario Zechner"
+SPDX-License-Identifier = "MIT"
+
+# The vendored `npm pack` outputs of the pinned Pi build's durable closure and Pi's LICENSE (automation/pin/vendor.py).
+[[annotations]]
+path = "third_party/pi-packs/**"
+precedence = "override"
+SPDX-FileCopyrightText = "Copyright (c) 2025 Mario Zechner"
+SPDX-License-Identifier = "MIT"
+
+# The data-only module file of that directory is PiG-authored.
+[[annotations]]
+path = "third_party/pi-packs/go.mod"
+precedence = "override"
+SPDX-FileCopyrightText = "Copyright Michael Kinsy"
+SPDX-License-Identifier = "MIT"
+
+# The pinned Pi build's declarations as ambient modules, generated from the installed build (extensions/sdk-ts/scripts/pin-bundle.mjs).
+[[annotations]]
+path = "extensions/sdk-ts/pi-pin.d.ts"
+precedence = "override"
+SPDX-FileCopyrightText = "Copyright (c) 2025 Mario Zechner"
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = "chord/nextnode/plugins/node/pi/schema/**"
+precedence = "override"
+SPDX-FileCopyrightText = "Copyright (c) 2025 Mario Zechner"
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = "chord/nextnode/plugins/node/pi/schema/THIRD_PARTY_NOTICES/typebox-LICENSE"
+precedence = "override"
+SPDX-FileCopyrightText = "Copyright (c) 2017-2026 Haydn Paterson"
+SPDX-License-Identifier = "MIT"
+
 # The unmodified ES module build of yaml 2.9.0, the YAML library Pi uses.
 [[annotations]]
 path = "coding/extension/host/subprocess/runtime-node/shims/yaml/**"
 precedence = "override"
 SPDX-FileCopyrightText = "Copyright Eemeli Aro <eemeli@gmail.com>"
 SPDX-License-Identifier = "ISC"
+
+# The three enum declarations of @google/genai 2.32.0 that Pi's api/google-shared module uses, copied byte for byte
+# (automation/gen/vendor-pi-ai-apis.mjs).
+[[annotations]]
+path = "coding/extension/host/subprocess/runtime-node/shims/google-genai-enums.mjs"
+precedence = "override"
+SPDX-FileCopyrightText = "Copyright 2025 Google LLC"
+SPDX-License-Identifier = "Apache-2.0"
 
 # The unmodified ES module build of marked 18.0.11, the Markdown parser
 # pi-tui's Markdown component uses.
@@ -231,7 +306,8 @@ SPDX-License-Identifier = "MIT AND PSF-2.0"
 # automation/gen/import-highlight-corpus.mjs, and Pi's output for them.
 [[annotations]]
 path = [
-  "tui/internal/hljs/grammars_*.json.gz",
+  "tui/internal/hljs/grammars_eager.json.gz",
+  "tui/internal/hljs/grammars_all.json.zst",
   "tui/internal/hljs/testdata/corpus.json",
   "tui/internal/hljs/testdata/oracle.json.gz",
 ]
@@ -333,6 +409,18 @@ SPDX-FileCopyrightText = "minimatch contributors"
 SPDX-License-Identifier = "BlueOak-1.0.0"
 
 [[annotations]]
+path = "test/parity/dependency-sources/@isaacs/**"
+precedence = "override"
+SPDX-FileCopyrightText = "nonrecursive-glob-match contributors"
+SPDX-License-Identifier = "BlueOak-1.0.0"
+
+[[annotations]]
+path = "test/parity/dependency-sources/node/**"
+precedence = "override"
+SPDX-FileCopyrightText = "minimatch contributors"
+SPDX-License-Identifier = "BlueOak-1.0.0"
+
+[[annotations]]
 path = "test/parity/dependency-sources/brace-expansion/**"
 precedence = "override"
 SPDX-FileCopyrightText = "Copyright Julian Gruber <julian@juliangruber.com>"
@@ -363,7 +451,7 @@ SPDX-FileCopyrightText = "lru-cache contributors"
 SPDX-License-Identifier = "BlueOak-1.0.0"
 
 [[annotations]]
-path = "coding/extension/host/subprocess/runtime-node/shims/grok-mermaid/**"
+path = "coding/extension/host/subprocess/runtime-node/shims/lovely-mermaid/**"
 precedence = "override"
 SPDX-FileCopyrightText = ["Copyright 2023-2026 SpaceXAI", "Copyright 2026 Alexey Zaytsev"]
 SPDX-License-Identifier = "Apache-2.0"
@@ -398,6 +486,37 @@ precedence = "override"
 SPDX-FileCopyrightText = "Copyright (c) 2015, Contributors"
 SPDX-License-Identifier = "ISC"
 
+# The unmodified quickjs-wasi 3.6.2 package vendored for the Node runtime closure (same quickjs.wasm as codemode/assets/raw/quickjs.wasm, sha256 d4c9375f2b1ca4dc95f72c8aa2982a7a9951ac8011490d79c6582df732b4bbd9; see codemode/assets/PROVENANCE.md and runtime-node/shims/vendor-manifest.json).
+# The JS/TS wrapper, package metadata, and README are MIT (Vercel, Inc.).
+[[annotations]]
+path = "coding/extension/host/subprocess/runtime-node/shims/quickjs-wasi/**"
+precedence = "override"
+SPDX-FileCopyrightText = [
+  "Copyright (c) 2026 Vercel, Inc.",
+]
+SPDX-License-Identifier = "MIT"
+
+# Compiled WebAssembly binaries in quickjs-wasi 3.6.2 embed QuickJS-NG (MIT) and wasi-libc from wasi-sdk 30 (WebAssembly/wasi-libc@ec0effd769df5f05b647216578bcf5d3b5449725).
+[[annotations]]
+path = [
+  "coding/extension/host/subprocess/runtime-node/shims/quickjs-wasi/quickjs.wasm",
+  "coding/extension/host/subprocess/runtime-node/shims/quickjs-wasi/extensions/*/*.so",
+]
+precedence = "override"
+SPDX-FileCopyrightText = [
+  "Copyright (c) 2026 Vercel, Inc.",
+  "Copyright (c) 2017-2021 Fabrice Bellard",
+  "Copyright (c) 2017-2021 Charlie Gordon",
+  "Copyright (c) 2023 Ben Noordhuis",
+  "Copyright (c) 2023 Saul Ibarra Corretge",
+  "Copyright (c) wasi-libc contributors",
+  "Copyright (c) 2005-2020 Rich Felker, et al.",
+  "Copyright (c) 2015-2017 Nuxi (https://nuxi.nl/) and contributors.",
+  "Copyright (c) 1989, 1993 The Regents of the University of California.",
+  "Copyright 2018 The Emscripten Authors.",
+]
+SPDX-License-Identifier = "MIT AND (Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT) AND BSD-2-Clause AND BSD-3-Clause AND CC0-1.0"
+
 # The word segmenter translates ICU's dictionary engines and embeds their pinned data.
 # Dictionary notices are reproduced in LICENSES/LicenseRef-ICU-{CJK,SEA}.txt.
 [[annotations]]
@@ -415,8 +534,9 @@ SPDX-FileCopyrightText = [
 SPDX-License-Identifier = "MIT AND Unicode-3.0 AND LicenseRef-ICU-CJK AND LicenseRef-ICU-SEA"
 
 # The QuickJS WebAssembly module and the codemode prelude are Pi's, embedded byte for byte.
+# quickjs.wasm (and quickjs.wasm.zst) embeds QuickJS-NG (MIT) and wasi-libc from wasi-sdk 30 (WebAssembly/wasi-libc@ec0effd769df5f05b647216578bcf5d3b5449725).
 [[annotations]]
-path = ["codemode/assets/quickjs.wasm", "codemode/assets/quickjs.wasm.gz"]
+path = ["codemode/assets/raw/quickjs.wasm", "codemode/assets/quickjs.wasm.zst"]
 precedence = "closest"
 SPDX-FileCopyrightText = [
   "Copyright (c) 2026 Vercel, Inc.",
@@ -424,14 +544,73 @@ SPDX-FileCopyrightText = [
   "Copyright (c) 2017-2021 Charlie Gordon",
   "Copyright (c) 2023 Ben Noordhuis",
   "Copyright (c) 2023 Saul Ibarra Corretge",
+  "Copyright (c) wasi-libc contributors",
+  "Copyright (c) 2005-2020 Rich Felker, et al.",
+  "Copyright (c) 2015-2017 Nuxi (https://nuxi.nl/) and contributors.",
+  "Copyright (c) 1989, 1993 The Regents of the University of California.",
+  "Copyright 2018 The Emscripten Authors.",
 ]
-SPDX-License-Identifier = "MIT"
+SPDX-License-Identifier = "MIT AND (Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT) AND BSD-2-Clause AND BSD-3-Clause AND CC0-1.0"
 
 [[annotations]]
 path = "codemode/assets/prelude.js"
 precedence = "closest"
 SPDX-FileCopyrightText = "Copyright (c) 2025 Mario Zechner"
 SPDX-License-Identifier = "MIT"
+
+# schema is a Go port of Pi's packages/schema. Its format checks are translated
+# from TypeBox 1.3.27 (MIT); the test suite and meta-schemas under testdata are
+# the JSON Schema organization's files, unmodified.
+[[annotations]]
+path = "schema/**"
+precedence = "closest"
+SPDX-FileCopyrightText = [
+  "Copyright Michael Kinsy",
+  "Copyright (c) 2025 Mario Zechner",
+]
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = [
+  "schema/formats/typebox_*.go",
+  "schema/formats/internal/idna/**",
+]
+precedence = "closest"
+SPDX-FileCopyrightText = [
+  "Copyright Michael Kinsy",
+  "Copyright (c) 2017-2026 Haydn Paterson",
+]
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = "schema/testdata/json-schema-test-suite/**"
+precedence = "closest"
+SPDX-FileCopyrightText = "Copyright (c) 2012 Julian Berman"
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = "schema/testdata/meta-schemas/**"
+precedence = "closest"
+SPDX-FileCopyrightText = "Copyright the JSON Schema organization"
+SPDX-License-Identifier = "BSD-3-Clause"
+
+# The schema-switch fixtures of Chord v2 (chord/next/host/testdata/schema-switch) are Pi's test files, byte for byte
+# (packages/chord/test/schema at b556cfe5): the recorded fingerprints and the stored SQLite store and archive.
+[[annotations]]
+path = "chord/next/host/testdata/schema-switch/**"
+precedence = "closest"
+SPDX-FileCopyrightText = [
+  "Copyright Michael Kinsy",
+  "Copyright (c) 2025 Mario Zechner",
+]
+SPDX-License-Identifier = "MIT"
+
+# PiG fork of the modernc.org/sqlite v1.62.0 driver layer (third_party/sqlite/FORK.md).
+[[annotations]]
+path = "third_party/sqlite/**"
+precedence = "closest"
+SPDX-FileCopyrightText = "Copyright (c) 2017 The Sqlite Authors"
+SPDX-License-Identifier = "BSD-3-Clause"
 
 # PiG fork of santhosh-tekuri/jsonschema v6.0.2 (third_party/jsonschema/FORK.md).
 [[annotations]]
@@ -454,3 +633,69 @@ precedence = "closest"
 SPDX-FileCopyrightText = "Copyright (C) 2014-2019 Matt Butcher and Matt Farina"
 SPDX-License-Identifier = "MIT"
 
+# PiG fork of the root-locale part of golang.org/x/text v0.43.0 collate (third_party/collate/FORK.md).
+[[annotations]]
+path = "third_party/collate/**"
+precedence = "closest"
+SPDX-FileCopyrightText = [
+  "Copyright Michael Kinsy",
+  "Copyright 2009 The Go Authors",
+]
+SPDX-License-Identifier = "MIT AND BSD-3-Clause"
+
+
+# Test bitmaps of the image-rs repository (tests/images/bmp, v0.24.9), several of them files of Jason Summers' BMP Suite (public domain),
+# which the Photon BMP decoder corpus reads (internal/photonimage/testdata/bmp-real).
+[[annotations]]
+path = "internal/photonimage/testdata/bmp-real/**"
+precedence = "closest"
+SPDX-FileCopyrightText = "The image-rs Developers"
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+# Test GIF files of the image-rs repository (tests/images/gif, v0.24.9) and of the Go repository (src/image/testdata, in the go directory), which the Photon GIF
+# decoder corpus reads (internal/photonimage/testdata/gif-real).
+[[annotations]]
+path = "internal/photonimage/testdata/gif-real/*.gif"
+precedence = "closest"
+SPDX-FileCopyrightText = "The image-rs Developers"
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "internal/photonimage/testdata/gif-real/go/*.gif"
+precedence = "closest"
+SPDX-FileCopyrightText = "The Go Authors"
+SPDX-License-Identifier = "BSD-3-Clause"
+
+# The PNG files of the Photon PNG decoder corpus (internal/photonimage/testdata/png-real): PngSuite by Willem van Schaik, the PNG test files of the
+# image-rs repository (tests/images/png, v0.24.9) and those of the Go repository (src/image/png/testdata and src/image/testdata).
+[[annotations]]
+path = "internal/photonimage/testdata/png-real/pngsuite/**"
+precedence = "closest"
+SPDX-FileCopyrightText = "Willem van Schaik, 1996, 2011"
+SPDX-License-Identifier = "LicenseRef-PngSuite"
+
+[[annotations]]
+path = "internal/photonimage/testdata/png-real/image-rs/*.png"
+precedence = "closest"
+SPDX-FileCopyrightText = "The image-rs Developers"
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "internal/photonimage/testdata/png-real/go/*.png"
+precedence = "closest"
+SPDX-FileCopyrightText = "The Go Authors"
+SPDX-License-Identifier = "BSD-3-Clause"
+
+# internal/sortx/zsortfunc.go is Go 1.27.3's src/sort/zsortfunc.go with the helper declarations it needs, under the Go Authors' license.
+[[annotations]]
+path = "internal/sortx/zsortfunc.go"
+precedence = "override"
+SPDX-FileCopyrightText = "The Go Authors"
+SPDX-License-Identifier = "BSD-3-Clause"
+
+# internal/yaml12/testdata/v3diff/piglet-corpus.json holds Piglet YAML documents as JSON strings. Each embedded document starts with its own SPDX header, which REUSE must not read as the file's license: the annotation gives the file one and overrides the text.
+[[annotations]]
+path = "internal/yaml12/testdata/**"
+precedence = "override"
+SPDX-FileCopyrightText = "Copyright Michael Kinsy"
+SPDX-License-Identifier = "MIT"

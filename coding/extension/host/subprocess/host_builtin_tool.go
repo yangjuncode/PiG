@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -53,7 +54,38 @@ func BuiltinToolDefinitionJSON(argsJSON []byte) ([]byte, error) {
 	if definition.RenderShell == extension.ToolRenderShellSelf {
 		result.RenderShell = string(extension.ToolRenderShellSelf)
 	}
+	result.PreparesArguments = definition.PrepareArguments != nil
 	return json.Marshal(result)
+}
+
+// BuiltinToolPrepareArgumentsJSON is CallBuiltinToolPrepareArguments over JSON: the built-in definition's prepareArguments applied to the arguments. The handler
+// and the fused extensions' SDK hook share it.
+func BuiltinToolPrepareArgumentsJSON(argsJSON []byte) ([]byte, error) {
+	var args BuiltinToolPrepareArgumentsArgs
+	if err := json.Unmarshal(argsJSON, &args); err != nil {
+		return nil, fmt.Errorf("decode %s: %w", CallBuiltinToolPrepareArguments, err)
+	}
+	tool, err := newBuiltinTool(args.Name, args.Cwd, args.Options, "", nil)
+	if err != nil {
+		return nil, err
+	}
+	definition, err := tools.BuiltinToolDefinition(tool)
+	if err != nil {
+		return nil, err
+	}
+	if definition.PrepareArguments == nil {
+		return nil, fmt.Errorf("tool %s has no prepareArguments", args.Name)
+	}
+	return definition.PrepareArguments(args.Args)
+}
+
+// handleBuiltinToolPrepareArguments serves CallBuiltinToolPrepareArguments.
+func (h *Host) handleBuiltinToolPrepareArguments(call *CallPayload) (*CallResultPayload, error) {
+	data, err := BuiltinToolPrepareArgumentsJSON(call.Args)
+	if err != nil {
+		return nil, err
+	}
+	return &CallResultPayload{Result: data}, nil
 }
 
 // handleBuiltinToolDefinition serves CallBuiltinToolDefinition. The definition does not depend on the managed tools directory.
@@ -158,7 +190,24 @@ func (o directBashOperations) Exec(ctx context.Context, command, cwd string, opt
 			options.OnData(data)
 		}
 	})
-	return extension.BashOperationsResult{ExitCode: exitCode}, err
+	return extension.BashOperationsResult{ExitCode: exitCode}, localShellTimeout(err)
+}
+
+// localShellTimeout is the local shell backend's timeout when err is the error a fused extension's local operations returned, unchanged, for a command whose
+// shell had exited before the deadline: Pi's bash tool tells that error by class (bash.ts), and the SDK's error is of its own package's type.
+func localShellTimeout(err error) error {
+	reporter, ok := err.(interface {
+		ShellExitReport() (exitCode int, afterSeconds float64, ok bool)
+	})
+	if !ok {
+		return err
+	}
+	timeout, isTimeout := strings.CutPrefix(err.Error(), "timeout:")
+	exitCode, afterSeconds, exited := reporter.ShellExitReport()
+	if !isTimeout || !exited {
+		return err
+	}
+	return &tools.ShellTimeoutError{Timeout: timeout, ShellExit: &tools.ShellExit{ExitCode: exitCode, AfterSeconds: afterSeconds}}
 }
 
 // builtinCallbacks are the callbacks of one CallBuiltinToolExecute, which stay in the extension. A callback runs under the call's context.
@@ -263,7 +312,7 @@ type writeArgs struct {
 
 // The operations builders turn the members the extension announced into the tool's operations. Pi's `operations` objects are complete (each required member is
 // a required property of the TypeScript interface), so the SDKs refuse a partial one before the call; an optional member the extension left out is Pi's
-// undefined: read treats every file as text and grep streams the file.
+// undefined: read treats every file as text.
 
 func (c *builtinCallbacks) readFile(path string) ([]byte, error) {
 	encoded, err := callString(c.call("operations.readFile", pathArgs{path}))
@@ -294,7 +343,58 @@ func (c *builtinCallbacks) readOperations(members []string) *tools.ReadOperation
 			return callString(c.call("operations.detectImageMimeType", pathArgs{path}))
 		}
 	}
+	if slices.Contains(members, "createReadStream") {
+		ops.CreateReadStream = c.createReadStream
+	}
 	return ops
+}
+
+// createReadStream opens the extension's stream of the file (Pi's createReadStream) and reads it a chunk per call; Close ends it in the extension.
+func (c *builtinCallbacks) createReadStream(_ context.Context, path string) (*tools.ReadStream, error) {
+	id, err := callString(c.call("operations.createReadStream", pathArgs{path}))
+	if err != nil {
+		return nil, err
+	}
+	return tools.NewReadStream(&callbackStream{callbacks: c, id: id}), nil
+}
+
+// callbackStream reads a stream that lives in an extension: one operations.readStream call per chunk, which is empty at the end of the stream.
+type callbackStream struct {
+	callbacks *builtinCallbacks
+	id        string
+	pending   []byte
+	done      bool
+}
+
+type streamArgs struct {
+	Stream string `json:"stream"`
+}
+
+func (s *callbackStream) Read(p []byte) (int, error) {
+	for len(s.pending) == 0 {
+		if s.done {
+			return 0, io.EOF
+		}
+		encoded, err := callString(s.callbacks.call("operations.readStream", streamArgs{s.id}))
+		if err != nil {
+			return 0, err
+		}
+		if encoded == "" {
+			s.done = true
+			continue
+		}
+		if s.pending, err = base64.StdEncoding.DecodeString(encoded); err != nil {
+			return 0, decodeCallbackResult(err)
+		}
+	}
+	n := copy(p, s.pending)
+	s.pending = s.pending[n:]
+	return n, nil
+}
+
+func (s *callbackStream) Close() error {
+	_, err := s.callbacks.call("operations.closeStream", streamArgs{s.id})
+	return err
 }
 
 func (c *builtinCallbacks) writeOperations() *tools.WriteOperations {
@@ -311,16 +411,12 @@ func (c *builtinCallbacks) editOperations() *tools.EditOperations {
 	return &tools.EditOperations{ReadFile: c.readFile, WriteFile: c.writeFile, Access: c.access}
 }
 
-func (c *builtinCallbacks) grepOperations(members []string) *tools.GrepOperations {
-	ops := &tools.GrepOperations{IsDirectory: func(path string) (bool, error) {
+// grepOperations is the isDirectory callback only: Pi takes grep's context lines from ripgrep and never calls the deprecated readFile member, so the host never
+// asks an extension for it and an announced readFile is ignored.
+func (c *builtinCallbacks) grepOperations() *tools.GrepOperations {
+	return &tools.GrepOperations{IsDirectory: func(path string) (bool, error) {
 		return callBool(c.call("operations.isDirectory", pathArgs{path}))
 	}}
-	if slices.Contains(members, "readFile") {
-		ops.ReadFile = func(path string) (string, error) {
-			return callString(c.call("operations.readFile", pathArgs{path}))
-		}
-	}
-	return ops
 }
 
 type findGlobArgs struct {
@@ -425,7 +521,7 @@ func newBuiltinTool(name, cwd string, options *BuiltinToolOptions, binDir string
 		}
 	case "grep":
 		if supplied != nil && callbacks != nil {
-			set.Grep = &tools.GrepToolOptions{Operations: callbacks.grepOperations(supplied)}
+			set.Grep = &tools.GrepToolOptions{Operations: callbacks.grepOperations()}
 		}
 	case "find":
 		if supplied != nil && callbacks != nil {

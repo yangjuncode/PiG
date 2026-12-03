@@ -11,9 +11,19 @@ import (
 	"github.com/MichaelKinsy/PiG/coding/extension"
 )
 
+// carrierModelInput is providerModelInput for the models of a native Provider object registered through a carrier: the provider's base URL stays the provider's (the refresh context's), and the models keep the base URL they declare, or none (Pi composes the Provider object untouched, model-runtime.ts composeProvider).
+func carrierModelInput(id string, config providerConfig) ProviderConfigInput {
+	baseURL := config.BaseURL
+	config.BaseURL = ""
+	input := providerModelInput(id, config)
+	input.BaseURL = baseURL
+	return input
+}
+
 // providerModelInput is the model-bearing part of a registered provider: its name, endpoint, api, models of every type and the implementations of its image and classifier models. Callback and credential fields are added by legacyProviderInput.
 func providerModelInput(id string, config providerConfig) ProviderConfigInput {
-	input := ProviderConfigInput{Name: config.Name, BaseURL: config.BaseURL, API: ai.API(config.API), Images: config.Images, Classifiers: config.Classifiers, Insecure: config.Insecure}
+	input := ProviderConfigInput{Name: config.Name, BaseURL: config.BaseURL, API: ai.API(config.API), Images: config.Images, Classifiers: config.Classifiers}
+	input.SetInsecureSetting(config.Insecure)
 	if config.Models != nil {
 		input.Models = make([]ai.AnyModel, 0, len(config.Models))
 		for _, model := range config.Models {
@@ -80,8 +90,13 @@ func legacyProviderInput(id string, config providerConfig) ProviderConfigInput {
 		if callbacks.GetAPIKey != nil {
 			input.OAuth.GetAPIKey = func(credential ai.Credential) string { return callbacks.GetAPIKey(credential.OAuthCredentials()) }
 		}
+		if callbacks.GetAPIKeyContext != nil {
+			input.OAuth.GetAPIKeyContext = func(ctx context.Context, credential ai.Credential) (string, error) {
+				return callbacks.GetAPIKeyContext(ctx, credential.OAuthCredentials())
+			}
+		}
 		if callbacks.ModifyModels != nil {
-			input.OAuth.ModifyModels = func(models []*ai.Model, credential ai.Credential) []*ai.Model {
+			input.OAuth.ModifyModels = func(models []*ai.Model, credential ai.Credential) ([]*ai.Model, error) {
 				return callbacks.ModifyModels(models, credential.OAuthCredentials())
 			}
 		}

@@ -24,7 +24,7 @@ func sdkPythonTables() string {
 		fmt.Fprintf(&b, "    (0x%x, 0x%x, 0x%x),\n", propRanges[i], propRanges[i+1], propRanges[i+2])
 	}
 	b.WriteString(")\n\n# Multi-code-point RGI emoji sequences.\nRGI_SEQUENCES = frozenset((\n")
-	for _, s := range &rgiSequences {
+	for _, s := range rgiList {
 		fmt.Fprintf(&b, "    %s,\n", pyString(s))
 	}
 	b.WriteString("))\n")
@@ -63,7 +63,7 @@ func sdkRustTables() string {
 		fmt.Fprintf(&b, "    (0x%x, 0x%x, 0x%x),\n", propRanges[i], propRanges[i+1], propRanges[i+2])
 	}
 	b.WriteString("];\n\n")
-	seqs := slices.Clone(rgiSequences[:])
+	seqs := slices.Clone(rgiList)
 	slices.Sort(seqs) // Go compares strings bytewise, as Rust's str ordering does, so the table can be binary searched.
 	fmt.Fprintf(&b, "/// Multi-code-point RGI emoji sequences, sorted bytewise.\npub(crate) static RGI_SEQUENCES: [&str; %d] = [\n", len(seqs))
 	for _, s := range seqs {
@@ -86,10 +86,12 @@ func sdkRustTables() string {
 }
 
 func TestSDKTablesAreCurrent(t *testing.T) {
-	for _, c := range []struct{ path, want string }{
-		{"../../extensions/sdk-py/pig_sdk/tui/_tables.py", sdkPythonTables()},
-		{"../../extensions/sdk-rs/src/tui/tables.rs", sdkRustTables()},
+	// The SDK bundles pack these files from the source tree (automation/gen/packsdk), so the source file is all this test keeps current.
+	for _, c := range []struct{ root, rel, path, want string }{
+		{"../../extensions/sdk-py", "pig_sdk/tui/_tables.py", "", sdkPythonTables()},
+		{"../../extensions/sdk-rs", "src/tui/tables.rs", "", sdkRustTables()},
 	} {
+		c.path = filepath.Join(c.root, filepath.FromSlash(c.rel))
 		if os.Getenv("PIG_UPDATE_SDK_TUI") != "" {
 			if err := os.MkdirAll(filepath.Dir(c.path), 0o755); err != nil {
 				t.Fatal(err)

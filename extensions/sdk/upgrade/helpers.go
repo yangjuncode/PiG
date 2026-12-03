@@ -14,6 +14,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	impl "github.com/MichaelKinsy/PiG/extensions/sdk/upgrade/internal/upgrade"
 )
 
 // helperFileName is the file that holds the getter helpers of a package. The
@@ -59,15 +61,15 @@ func (r *helperRegistry) qualify(pkg *types.Package) string {
 
 // define returns the helper for the getter, reading its signature from the
 // method the call selects.
-func (r *helperRegistry) define(p *filePlanner, g getter, fn *types.Func) *helperDef {
+func (r *helperRegistry) define(p *filePlanner, g impl.Getter, fn *types.Func) *helperDef {
 	if def, ok := r.defs[g.Name]; ok {
 		return def
 	}
 	signature := fn.Signature()
 	r.sdkPath = fn.Pkg().Path()
 	def := &helperDef{name: p.fresh("pigUpgrade" + g.Name), method: g.Name, pointer: g.Pointer}
-	for i := range signature.Params().Len() {
-		def.params = append(def.params, types.TypeString(signature.Params().At(i).Type(), r.qualify))
+	for v := range signature.Params().Variables() {
+		def.params = append(def.params, types.TypeString(v.Type(), r.qualify))
 	}
 	result := signature.Results().At(0).Type()
 	if g.Pointer {

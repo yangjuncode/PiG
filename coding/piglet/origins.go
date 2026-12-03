@@ -153,7 +153,7 @@ func ResolveExtensions(p *Piglet) ([]ResolvedExtension, []error) {
 	for _, ext := range p.Extensions {
 		// Scoping-only entry: name + tools but no origin. The extension is
 		// loaded elsewhere (e.g. agent-server's -e flags) and this entry only
-		// scopes its tools by name in ScopeTools, which never reads origin.
+		// scopes its tools by name in CompileToolScope, which never reads origin.
 		// Skip it here rather than reporting it as an unresolvable load.
 		if len(ext.Origins) == 0 {
 			continue
@@ -183,6 +183,27 @@ func ResolveSkills(p *Piglet) ([]ResolvedSkill, []error) {
 			continue
 		}
 		resolved = append(resolved, ResolvedSkill{Entry: skill, Path: path, Origin: origin})
+	}
+	return resolved, errs
+}
+
+// ResolveThemes resolves all theme origins to concrete filesystem paths.
+func ResolveThemes(p *Piglet) ([]ResolvedTheme, []error) {
+	var resolved []ResolvedTheme
+	var errs []error
+	if p == nil {
+		return nil, nil
+	}
+	for _, th := range p.Themes {
+		if th.Content != "" {
+			continue
+		}
+		path, origin, err := resolveOrigins(p, packagecontent.Themes, th.Name, th.Origins)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("theme %q: %w", th.Name, err))
+			continue
+		}
+		resolved = append(resolved, ResolvedTheme{Entry: th, Path: path, Origin: origin})
 	}
 	return resolved, errs
 }

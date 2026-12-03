@@ -3,7 +3,11 @@
 // 中文导读：Go 扩展 SDK：扩展进程内使用的 API 实现——tool_definition；职责：ToolConstrainedSampling is Pi's tool-level false-or-configuration union。
 package sdk
 
-import "fmt"
+import (
+	"fmt"
+
+	"github.com/MichaelKinsy/PiG/extensions/sdk/json"
+)
 
 // ToolConstrainedSampling is Pi's tool-level false-or-configuration union
 // (ToolDefinition.constrainedSampling). A [ConstrainedSampling] value or
@@ -54,8 +58,19 @@ type ToolDefinition struct {
 	// renderers draw their own framing, else the default tool card.
 	RenderShell ToolRenderShell
 	// PrepareArguments transforms raw arguments before schema validation and
-	// execution.
+	// execution, preserving JSON key order for surviving keys.
 	PrepareArguments ToolPrepareArgumentsFunc
+	// PrepareArgumentsRaw, when non-nil, takes precedence over PrepareArguments
+	// and transforms raw JSON bytes directly without map decode/re-encode.
+	PrepareArgumentsRaw ToolPrepareArgumentsRawFunc
+	// LenientValidation opts this tool out of hard host-side JSON Schema rejection.
+	LenientValidation bool
+	// IntentField names a top-level string argument key (e.g. "i") extracted into
+	// ToolExecutionStartEvent.Intent and stripped from args before execution.
+	IntentField string
+	// OnPartialArgs receives fire-and-forget coalesced partial JSON tool arguments
+	// while the assistant is streaming a call to this tool.
+	OnPartialArgs ToolPartialArgsFunc
 	// ExecutionMode is upstream executionMode: "sequential" or "parallel";
 	// empty uses the agent default.
 	ExecutionMode string
@@ -109,69 +124,126 @@ func (e *Extension) RegisterTool(def ToolDefinition) {
 
 		ConstrainedSampling: constrainedSamplingWire(def.ConstrainedSampling),
 
-		OutputSchema:    def.OutputSchema,
-		Exposure:        def.Exposure,
-		Namespace:       def.Namespace,
-		Annotations:     def.Annotations,
-		DefaultActive:   def.DefaultActive,
-		PreparesLoadout: def.PrepareLoadout != nil,
-		prepareLoadout:  def.PrepareLoadout,
-		ReachesTools:    def.ReachesTools != nil,
-		reachesTools:    def.ReachesTools,
+		OutputSchema:       def.OutputSchema,
+		Exposure:           def.Exposure,
+		Namespace:          def.Namespace,
+		Annotations:        def.Annotations,
+		DefaultActive:      def.DefaultActive,
+		PreparesLoadout:    def.PrepareLoadout != nil,
+		prepareLoadout:     def.PrepareLoadout,
+		ReachesTools:       def.ReachesTools != nil,
+		reachesTools:       def.ReachesTools,
+		LenientValidation:  def.LenientValidation,
+		IntentField:        def.IntentField,
+		StreamsPartialArgs: def.OnPartialArgs != nil,
+		prepareRaw:         def.PrepareArgumentsRaw,
+		onPartialArgs:      def.OnPartialArgs,
 	}
 	e.registerTool(decl, def.Execute, def.PrepareArguments, ToolRenderers{Shell: def.RenderShell, Call: def.RenderCall, Result: def.RenderResult, CallView: def.RenderCallView, ResultView: def.RenderResultView})
 }
 
 func (e *Extension) registerTool(decl toolDef, handler ToolFunc, prepare ToolPrepareArgumentsFunc, renderers ToolRenderers) {
 	e.validateToolSchema(decl.Name, decl.Parameters)
-	e.toolMu.Lock()
-	defer e.toolMu.Unlock()
 	if renderers.Shell == ToolRenderShellSelf {
 		decl.RenderShell = string(ToolRenderShellSelf)
 	}
 	decl.RendersCall, decl.RendersResult = renderers.rendersCall(), renderers.rendersResult()
-	decl.PreparesArguments = prepare != nil
-	replaced := false
-	for i := range e.tools {
-		if e.tools[i].Name == decl.Name {
-			e.tools[i] = decl
-			replaced = true
-			break
+	decl.PreparesArguments = prepare != nil || decl.prepareRaw != nil
+	e.changeTools(func() []toolDef {
+		replaced := false
+		for i := range e.tools {
+			if e.tools[i].Name == decl.Name {
+				e.tools[i] = decl
+				replaced = true
+				break
+			}
 		}
-	}
-	if !replaced {
-		e.tools = append(e.tools, decl)
-	}
-	e.toolFuncs[decl.Name] = handler
-	e.toolPrepareFuncs[decl.Name] = prepare
-	if decl.prepareLoadout != nil {
-		e.toolLoadoutFuncs[decl.Name] = decl.prepareLoadout
-	} else {
-		delete(e.toolLoadoutFuncs, decl.Name)
-	}
-	if decl.reachesTools != nil {
-		e.toolReachFuncs[decl.Name] = decl.reachesTools
-	} else {
-		delete(e.toolReachFuncs, decl.Name)
-	}
-	e.toolRenderMu.Lock()
-	if e.toolRenderers == nil {
-		e.toolRenderers = make(map[string]ToolRenderers)
-	}
-	e.toolRenderers[decl.Name] = renderers
-	e.toolRenderMu.Unlock()
-	e.publishTool(decl)
+		if !replaced {
+			e.tools = append(e.tools, decl)
+		}
+		e.toolFuncs[decl.Name] = handler
+		e.toolPrepareFuncs[decl.Name] = prepare
+		if decl.prepareRaw != nil {
+			if e.toolPrepareRawFuncs == nil {
+				e.toolPrepareRawFuncs = make(map[string]ToolPrepareArgumentsRawFunc)
+			}
+			e.toolPrepareRawFuncs[decl.Name] = decl.prepareRaw
+		} else {
+			delete(e.toolPrepareRawFuncs, decl.Name)
+		}
+		if decl.onPartialArgs != nil {
+			if e.toolPartialFuncs == nil {
+				e.toolPartialFuncs = make(map[string]ToolPartialArgsFunc)
+			}
+			e.toolPartialFuncs[decl.Name] = decl.onPartialArgs
+		} else {
+			delete(e.toolPartialFuncs, decl.Name)
+		}
+		if decl.prepareLoadout != nil {
+			e.toolLoadoutFuncs[decl.Name] = decl.prepareLoadout
+		} else {
+			delete(e.toolLoadoutFuncs, decl.Name)
+		}
+		if decl.reachesTools != nil {
+			e.toolReachFuncs[decl.Name] = decl.reachesTools
+		} else {
+			delete(e.toolReachFuncs, decl.Name)
+		}
+		e.toolRenderMu.Lock()
+		if e.toolRenderers == nil {
+			e.toolRenderers = make(map[string]ToolRenderers)
+		}
+		e.toolRenderers[decl.Name] = renderers
+		e.toolRenderMu.Unlock()
+		return []toolDef{decl}
+	})
 }
 
-func (e *Extension) publishTool(decl toolDef) {
-	if e.toolConn == nil {
+// changeTools applies change to the tool tables under toolMu, then publishes the declarations it returns to a running Session. Pi's registerTool returns once the registry is refreshed, and the refresh asks every tool's prepareLoadout hook, so the host call is made without toolMu: the hook is answered from another goroutine and reads the tables under it. Changes and their publications keep one order (toolPublishMu).
+func (e *Extension) changeTools(change func() []toolDef) {
+	e.toolPublishMu.Lock()
+	defer e.toolPublishMu.Unlock()
+	published, host := func() ([]toolDef, *conn) {
+		e.toolMu.Lock()
+		defer e.toolMu.Unlock()
+		return change(), e.toolConn
+	}()
+	if host == nil {
 		return
 	}
-	result, err := e.toolConn.call("registerTool", decl)
-	if err != nil {
-		panic(fmt.Errorf("registerTool: %w", err))
-	}
-	if result != nil && result.Error != nil {
-		panic(fmt.Errorf("registerTool: %s", result.Error.Message))
+	for _, decl := range published {
+		result, err := host.call("registerTool", decl)
+		if err != nil {
+			panic(fmt.Errorf("registerTool: %w", err))
+		}
+		if result != nil && result.Error != nil {
+			panic(fmt.Errorf("registerTool: %s", result.Error.Message))
+		}
 	}
 }
+
+// ToolPrepareArgumentsRawFunc transforms raw JSON tool arguments directly without map decoding.
+type ToolPrepareArgumentsRawFunc func(raw json.RawMessage) (json.RawMessage, error)
+
+// PrepareArgumentsError is an error returned by PrepareArguments or PrepareArgumentsRaw that
+// carries structured Details into the resulting error AgentToolResult.Details.
+type PrepareArgumentsError struct {
+	Message string
+	Details any
+}
+
+func (e *PrepareArgumentsError) Error() string          { return e.Message }
+func (e *PrepareArgumentsError) ToolResultDetails() any { return e.Details }
+
+// ToolPartialArgsEvent carries coalesced partial JSON tool arguments streamed from the model.
+type ToolPartialArgsEvent struct {
+	ToolCallID   string          `json:"toolCallId"`
+	ToolName     string          `json:"toolName"`
+	ContentIndex int             `json:"contentIndex"`
+	PartialArgs  json.RawMessage `json:"partialArgs"`
+	Complete     bool            `json:"complete,omitempty"`
+	ChildSession string          `json:"childSession,omitempty"`
+}
+
+// ToolPartialArgsFunc receives fire-and-forget partial tool argument previews during streaming.
+type ToolPartialArgsFunc func(ctx Context, evt ToolPartialArgsEvent)

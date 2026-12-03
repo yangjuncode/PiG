@@ -54,7 +54,7 @@ func TestTuiSurfaceStreamingFrameWorkDoesNotGrowWithTheTranscript(t *testing.T) 
 		for i := range msgs {
 			chat.Add(&surfaceRenderCounter{text: fmt.Sprint(i), renders: &renders})
 		}
-		tail := NewAssistantMessageComponent(nil, false, nil, "", nil, nil)
+		tail := NewAssistantMessageComponent(nil, false, nil, "", nil, nil, "", "")
 		tail.SetTextDelta("first")
 		chat.Add(tail)
 		surface, session := startedSurface(t, chat, nil)
@@ -97,7 +97,7 @@ func TestTuiSurfaceMessageFrameWorkDoesNotGrowWithTheTranscript(t *testing.T) {
 		chat := buildSessionChat(msgs)
 		surface, session := startedSurface(t, chat, nil)
 		walks := surface.walks
-		message, spacer := NewUserMessageComponent("One more.", nil, 1, nil), NewSpacer(1)
+		message, spacer := NewUserMessageComponent("One more.", nil, 1, nil, "", ""), NewSpacer(1)
 		for i := range 10 {
 			chat.Add(message)
 			chat.Add(spacer)
@@ -211,11 +211,11 @@ func randomSurfaceEdits(t *testing.T, rng *rand.Rand, positional bool, structura
 		case 2:
 			return &inPlaceComponent{lines: []string{fmt.Sprint("in place ", rng.IntN(100))}}
 		case 3:
-			block := NewAssistantMessageComponent(nil, false, nil, "", nil, nil)
+			block := NewAssistantMessageComponent(nil, false, nil, "", nil, nil, "", "")
 			block.SetTextDelta(fmt.Sprint("reply ", rng.IntN(100)))
 			return block
 		case 4:
-			return NewUserMessageComponent(fmt.Sprint("ask ", rng.IntN(100)), nil, 1, nil)
+			return NewUserMessageComponent(fmt.Sprint("ask ", rng.IntN(100)), nil, 1, nil, "", "")
 		case 5:
 			card := NewToolExecutionComponent("read", "", nil, ToolExecutionOptions{}, nil, nil, "")
 			card.UpdateArgs(json.RawMessage(fmt.Sprintf(`{"path":"f%d"}`, rng.IntN(100))))
@@ -417,7 +417,7 @@ func assertSurfaceIndex(t *testing.T, surface *TuiSurface, step int) {
 // A message that stops streaming without changing sends its last part as no
 // longer streaming.
 func TestTuiSurfaceRebuildsAMessageThatStopsStreaming(t *testing.T) {
-	block := NewAssistantMessageComponent(nil, false, nil, "", nil, nil)
+	block := NewAssistantMessageComponent(nil, false, nil, "", nil, nil, "", "")
 	block.SetTextDelta("Done.")
 	streaming := block
 	surface, session := startedSurface(t, NewContainer(block), nil)
@@ -510,11 +510,16 @@ func TestSurfacePollsEveryIsDirtyOverride(t *testing.T) {
 		"codingagent.CustomEntryComponent":      true, // SurfaceLive
 		"codingagent.SessionSelectorComponent":  true, // SurfaceLive
 		"codingagent.SettingsSelectorComponent": true, // SurfaceLive
-		"tui.ToolExecutionComponent":            true, // the surface tracks its result component
-		"tui.StaticText":                        true, // never dirty, embeds no invalidatable
-		"subprocess.toolRenderProxy":            true, // embeds no invalidatable
-		"subprocess.renderProxyComponent":       true, // embeds no invalidatable
-		"codingagent.specialLinesComponent":     true, // embeds no invalidatable
+		// The surface never calls IsDirty; it reads invalidations and polls what SurfaceLive reports. These three override IsDirty and need neither:
+		"tui.AssistantMessageComponent":     true, // own flag only; its nodes are built from its segments and error state, which every mutator changes through updateContent -> Invalidate, so the surface receives each change
+		"tui.UserMessageComponent":          true, // own flag only; its MarkdownText node is its content and images, which every mutator changes and Invalidates (the inner Markdown's transform never reaches a node)
+		"tui.Container":                     true, // the scan of its children is for a parent container's cache; the surface walks a Container into its children, claims its own flag for structure changes, and polls a Container that is a tool card's result
+		"tui.LoginDialogComponent":          true, // Container.IsDirty under the dialog's lock; the surface never calls IsDirty, and every mutator of the dialog Invalidates its embedded Container, which the surface receives
+		"tui.ToolExecutionComponent":        true, // the surface tracks its result component
+		"tui.StaticText":                    true, // never dirty, embeds no invalidatable
+		"subprocess.toolRenderProxy":        true, // embeds no invalidatable
+		"subprocess.renderProxyComponent":   true, // embeds no invalidatable
+		"codingagent.specialLinesComponent": true, // embeds no invalidatable
 	}
 	root, err := filepath.Abs("..")
 	if err != nil {
@@ -526,7 +531,7 @@ func TestSurfacePollsEveryIsDirtyOverride(t *testing.T) {
 			return err
 		}
 		if d.IsDir() {
-			if name := d.Name(); path != root && (strings.HasPrefix(name, ".") || name == "node_modules" || name == "testdata") {
+			if name := d.Name(); path != root && (strings.HasPrefix(name, ".") || name == "node_modules" || name == "testdata" || name == "tmp") {
 				return filepath.SkipDir
 			}
 			return nil
@@ -565,6 +570,24 @@ func TestSurfacePollsEveryIsDirtyOverride(t *testing.T) {
 	}
 	if _, ok := Component(NewBashExecutionComponent("x", nil, false, 1)).(surfacePolled); !ok {
 		t.Error("BashExecutionComponent is not polled")
+	}
+	// The three types below override IsDirty with a scan or a narrower read, and the surface polls none of them: it receives their
+	// invalidations instead (see the known entries), so each must be a claimed, not-live component of a started surface.
+	user := NewUserMessageComponent("a question", nil, 1, nil, "", "")
+	block := NewAssistantMessageComponent(nil, false, nil, "", nil, nil, "", "")
+	chat := NewContainer(user, block)
+	surface, _ := startedSurface(t, NewContainer(chat), nil)
+	surface.Render()
+	for name, c := range map[string]Component{"UserMessageComponent": user, "AssistantMessageComponent": block} {
+		if state := surface.ids[c]; state == nil || state.inv == nil || state.live {
+			t.Errorf("%s: the surface must receive its invalidations and not poll it: state %+v", name, state)
+		}
+	}
+	if sc := surface.containers[chat]; sc == nil || sc.inv == nil {
+		t.Error("Container: the surface must walk it and receive its invalidations")
+	}
+	if _, ok := Component(chat).(surfacePolled); ok {
+		t.Error("Container is polled")
 	}
 }
 

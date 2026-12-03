@@ -72,7 +72,8 @@ func treeOracleChains() [][]map[string]any {
 		}
 	}
 	cmds := []string{"ls", "echo hi\n\tthere", strings.Repeat("c", 50), strings.Repeat("c", 51), strings.Repeat("小", 50), strings.Repeat("小", 51), strings.Repeat("😀", 25), strings.Repeat("😀", 26), "  spaced " + strings.Repeat("x", 60), strings.Repeat("\n", 60) + "x", ""}
-	pathArgs := []string{"/home/oracle/a.go", "/home/oraclex/b", "/other", ""}
+	// "/home/oraclex/b" is left out; TestHomeShorteningAnchorsAtAPathSegment pins that the home directory is anchored at a path segment (Pi 1be312b4, #10488).
+	pathArgs := []string{"/home/oracle/a.go", "/home/oracle", "/other", ""}
 	toolCall := func(id string) map[string]any {
 		switch rng.Intn(8) {
 		case 0:
@@ -169,10 +170,10 @@ func treeOracleChains() [][]map[string]any {
 // useTreeOracleTUIDefaults installs Pi's default keybindings, the dark theme, truecolor output and legacy (non-Kitty) key parsing for the test: earlier tests in the package leave other bindings and capabilities installed.
 func useTreeOracleTUIDefaults(t *testing.T) {
 	t.Helper()
-	previousKeybindings, previousCaps, previousKitty := tui.GetTUIKeybindings(), tui.GetCapabilities(), tui.IsKittyProtocolActive()
+	restoreStartupTheme(t)
+	previousKeybindings, previousKitty := tui.GetTUIKeybindings(), tui.IsKittyProtocolActive()
 	t.Cleanup(func() {
 		tui.SetKeybindings(previousKeybindings)
-		tui.SetCapabilities(previousCaps)
 		tui.SetKittyProtocolActive(previousKitty)
 	})
 	tui.SetKittyProtocolActive(false)

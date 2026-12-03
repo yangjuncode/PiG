@@ -30,6 +30,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"text/tabwriter"
 	"time"
 
@@ -254,6 +255,11 @@ type pigletShowOutput struct {
 	Records   []pigletRecordJSON `json:"records"`
 	//portlint:allow emptydrop PiG-only format with no Pi counterpart (Pi has no Piglets or runtime slot)
 	StripDelta []string `json:"stripDelta,omitempty"`
+	//portlint:allow emptydrop PiG-only format with no Pi counterpart (Pi has no Piglets)
+	MCPScope string `json:"mcpScope,omitempty"`
+	// Closed is set only for the running Piglet Binary: whether it was built with build.closed.
+	//portlint:allow emptydrop PiG-only format with no Pi counterpart (Pi has no Piglets)
+	Closed *bool `json:"closed,omitempty"`
 }
 
 type pigletRecordJSON struct {
@@ -349,6 +355,10 @@ func cmdShow(args []string, stdout, stderr io.Writer) int {
 		return showRecordFile(recordPath, jsonMode, stdout, stderr)
 	}
 	if nameOrPath == "" {
+		// pig additive (D209): without an argument, show the Piglet the session that started this shell runs.
+		nameOrPath = ActiveSourceFromEnv()
+	}
+	if nameOrPath == "" {
 		_, _ = fmt.Fprintln(stderr, "Usage: pig piglet show <name|path> [--effective] [--workspace <dir>] [--json]")
 		return 2
 	}
@@ -367,8 +377,12 @@ func cmdShow(args []string, stdout, stderr io.Writer) int {
 	}
 	resolved, err := Resolve(nameOrPath)
 	if err != nil {
-		if info != nil && info.Path == "" && len(info.Records) > 0 {
-			return renderBinaryOnlyPiglet(*info, jsonMode, stdout, stderr)
+		closed, running := runningBinaryNamed(nameOrPath)
+		if running && info == nil {
+			info = &PigletInfo{Name: nameOrPath}
+		}
+		if running || (info != nil && info.Path == "" && len(info.Records) > 0) {
+			return renderBinaryOnlyPiglet(*info, binaryClosure(running, closed), jsonMode, stdout, stderr)
 		}
 		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
@@ -419,7 +433,7 @@ func cmdShow(args []string, stdout, stderr io.Writer) int {
 			_, _ = fmt.Fprintf(stderr, "error: encode Piglet JSON: %v\n", err)
 			return 1
 		}
-		return renderPigletShowJSON(pigletShowOutput{Name: p.Name, Source: resolved, Piglet: pigletValue, Effective: effectiveMode, Records: recordJSON(records), StripDelta: stripDelta}, stdout, stderr)
+		return renderPigletShowJSON(pigletShowOutput{Name: p.Name, Source: resolved, Piglet: pigletValue, Effective: effectiveMode, Records: recordJSON(records), StripDelta: stripDelta, MCPScope: MCPScopeLine(p)}, stdout, stderr)
 	}
 
 	// Human-readable output
@@ -435,7 +449,15 @@ func cmdShow(args []string, stdout, stderr io.Writer) int {
 	case len(*p.BuiltinTools) == 0:
 		_, _ = fmt.Fprintln(stdout, "Built-in tools: none")
 	default:
-		_, _ = fmt.Fprintf(stdout, "Built-in tools: %s\n", strings.Join(*p.BuiltinTools, ", "))
+		_, _ = fmt.Fprintf(stdout, "Built-in tools: %s (a limit; it does not activate a tool)\n", strings.Join(*p.BuiltinTools, ", "))
+	}
+	if active := ActiveByDefaultTools(p); len(active) > 0 {
+		_, _ = fmt.Fprintf(stdout, "Active by default: %s\n", strings.Join(active, ", "))
+	} else {
+		_, _ = fmt.Fprintln(stdout, "Active by default: none")
+	}
+	if line := MCPScopeLine(p); line != "" {
+		_, _ = fmt.Fprintln(stdout, line)
 	}
 	// pig additive (D91, D92): slots and strip read as one model; see renderSlots.
 	frontend := ""
@@ -514,7 +536,7 @@ func cmdShow(args []string, stdout, stderr io.Writer) int {
 			_, _ = fmt.Fprintf(stdout, "  source: %s\n", p.AgentEnv.Source)
 		}
 		if p.AgentEnv.PigRuntime != nil {
-			_, _ = fmt.Fprintf(stdout, "  Pig runtime: %s@%s\n", p.AgentEnv.PigRuntime.Mode, p.AgentEnv.PigRuntime.Version)
+			_, _ = fmt.Fprintf(stdout, "  PiG runtime: %s@%s\n", p.AgentEnv.PigRuntime.Mode, p.AgentEnv.PigRuntime.Version)
 		}
 		if p.AgentEnv.Policy != nil {
 			_, _ = fmt.Fprintf(stdout, "  policy: %s\n", p.AgentEnv.Policy.Preset)
@@ -538,6 +560,9 @@ func cmdShow(args []string, stdout, stderr io.Writer) int {
 		}
 		if p.Build.OutputName != "" {
 			_, _ = fmt.Fprintf(stdout, "  output: %s\n", p.Build.OutputName)
+		}
+		if p.Build.Closed {
+			_, _ = fmt.Fprintln(stdout, "  closed: true")
 		}
 	}
 	if p.Release != nil && p.Release.Version != "" {
@@ -668,12 +693,27 @@ func renderPigletShowJSON(output pigletShowOutput, stdout, stderr io.Writer) int
 	return 0
 }
 
-func renderBinaryOnlyPiglet(info PigletInfo, jsonMode bool, stdout, stderr io.Writer) int {
+// binaryClosure is what `pig piglet show` says about the running Piglet Binary: nil when the Binary is not the Piglet shown.
+func binaryClosure(running, closed bool) *bool {
+	if !running {
+		return nil
+	}
+	return &closed
+}
+
+func renderBinaryOnlyPiglet(info PigletInfo, closed *bool, jsonMode bool, stdout, stderr io.Writer) int {
 	stripDelta := StripDeltaReport(info.Name, nil)
 	if jsonMode {
-		return renderPigletShowJSON(pigletShowOutput{Name: info.Name, Records: recordJSON(info.Records), StripDelta: stripDelta}, stdout, stderr)
+		return renderPigletShowJSON(pigletShowOutput{Name: info.Name, Records: recordJSON(info.Records), StripDelta: stripDelta, Closed: closed}, stdout, stderr)
 	}
 	_, _ = fmt.Fprintf(stdout, "Piglet: %s\nSource: none (Piglet Binary only)\n", info.Name)
+	if closed != nil {
+		if *closed {
+			_, _ = fmt.Fprintln(stdout, "Binary: closed (build.closed: true; it refuses --piglet, --system-prompt and ambient discovery)")
+		} else {
+			_, _ = fmt.Fprintln(stdout, "Binary: open (it accepts overlay Piglets; build.closed: true closes it)")
+		}
+	}
 	if len(stripDelta) > 0 {
 		_, _ = fmt.Fprintf(stdout, "\n%s\n", strings.Join(stripDelta, "\n"))
 	}
@@ -878,7 +918,7 @@ func renderPigletValidation(output pigletValidationOutput, jsonMode bool, stdout
 			_, _ = fmt.Fprintf(stdout, "  OK: skill %s (%s)\n", resource.Name, resource.Path)
 		}
 		if environment := output.AgentEnvironment; environment != nil {
-			_, _ = fmt.Fprintf(stdout, "  OK: agent environment %s (%s), Pig runtime %s@%s, policy %s\n", environment.Form, environment.Value, environment.RuntimeMode, environment.RuntimeVersion, environment.PolicyPreset)
+			_, _ = fmt.Fprintf(stdout, "  OK: agent environment %s (%s), PiG runtime %s@%s, policy %s\n", environment.Form, environment.Value, environment.RuntimeMode, environment.RuntimeVersion, environment.PolicyPreset)
 		}
 		_, _ = fmt.Fprintf(stdout, "OK: %s (%s): %d extension(s), %d skill(s)\n", output.Name, output.Source, len(output.Extensions), len(output.Skills))
 	default:
@@ -1163,8 +1203,8 @@ func cmdAddHuman(args []string, allowInstallScripts bool, stdout, stderr io.Writ
 		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
+	destination := filepath.Join(pigletsDir, candidate.piglet.Name+".yaml")
 	if candidate.origin != nil {
-		destination := filepath.Join(pigletsDir, candidate.piglet.Name+".yaml")
 		if _, err := os.Stat(destination); err == nil {
 			_, _ = fmt.Fprintf(stderr, "error: Piglet %q source is already installed; run `pig piglet remove %s --source` before adding a replacement\n", candidate.piglet.Name, candidate.piglet.Name)
 			return 1
@@ -1173,11 +1213,21 @@ func cmdAddHuman(args []string, allowInstallScripts bool, stdout, stderr io.Writ
 			return 1
 		}
 	}
+	// An origin record whose YAML is gone belongs to no registered Piglet, and `piglet remove` has nothing to act on. A remote add would conflict with it (the record carries its add time), and a local add would succeed beside a record that no longer matches its YAML and breaks the inventory, so name the file before add reclaims or writes anything.
+	if _, err := os.Stat(destination); os.IsNotExist(err) { //perf:ok cold: once per piglet add
+		if originPath := originPathForPiglet(destination); fileExists(originPath) {
+			_, _ = fmt.Fprintf(stderr, "error: %s is the origin record of a Piglet whose source is gone, so no registered Piglet owns it and PiG will not delete it; delete that file yourself and add again\n", originPath)
+			return 1
+		}
+	}
+	if err := reclaimOrphanedPigletCopies(pigletsDir, destination, stdout); err != nil {
+		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
 	if err := commitPigletAddFiles(candidate.files, candidate.modes); err != nil {
 		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
-	destination := filepath.Join(pigletsDir, candidate.piglet.Name+".yaml")
 	_, _ = fmt.Fprintf(stdout, "Added %s (%d extensions, %d skills) → %s\n",
 		candidate.piglet.Name, candidate.extensionCount, candidate.skillCount, destination)
 	return 0
@@ -1238,6 +1288,7 @@ func planPigletAdd(source resolvedPigletAddSource, pigletsDir string) (pigletAdd
 	if p.SystemPrompt != nil {
 		refs = append(refs, *p.SystemPrompt)
 	}
+	copies := pigletCopies{Files: map[string]string{}}
 	for i, ref := range refs {
 		if ref.File == "" {
 			continue
@@ -1246,11 +1297,31 @@ func planPigletAdd(source resolvedPigletAddSource, pigletsDir string) (pigletAdd
 		if err != nil {
 			return pigletAddCandidate{}, fmt.Errorf("prompt file %d %q: %w", i, ref.File, err)
 		}
+		recorded := filepath.ToSlash(relative)
+		if err := validCopiedPath(recorded); err != nil {
+			return pigletAddCandidate{}, fmt.Errorf("prompt file %d %q: cannot copy it into the Piglet directory: %w", i, ref.File, err)
+		}
 		target := filepath.Join(pigletsDir, relative)
-		if previous, exists := files[target]; exists && !bytes.Equal(previous, data) {
+		previous, registrationFile := files[target]
+		if registrationFile && !bytes.Equal(previous, data) {
 			return pigletAddCandidate{}, fmt.Errorf("prompt file %q conflicts with destination %s", ref.File, target)
 		}
 		files[target] = data
+		// A prompt that names the registered YAML or origin record is not a separate copy, and remove deletes those itself.
+		if !registrationFile {
+			copies.Files[recorded] = digestPigletData(data)
+		}
+	}
+	if len(copies.Files) > 0 {
+		recordTarget := filepath.Join(pigletsDir, p.Name+".files.json")
+		if _, exists := files[recordTarget]; exists {
+			return pigletAddCandidate{}, fmt.Errorf("prompt file conflicts with the copied-file record %s", recordTarget)
+		}
+		recordData, err := marshalPigletCopies(copies)
+		if err != nil {
+			return pigletAddCandidate{}, err
+		}
+		files[recordTarget] = recordData
 	}
 	return pigletAddCandidate{
 		piglet: p, origin: origin, extensionCount: len(resolvedExtensions), skillCount: len(resolvedSkills), files: files,
@@ -1348,7 +1419,7 @@ func commitPigletAddFiles(files map[string][]byte, modes map[string]os.FileMode)
 		}
 		if existing, err := os.ReadFile(target); err == nil {
 			if !bytes.Equal(existing, files[target]) {
-				return fmt.Errorf("destination %s already exists with different content; remove it explicitly before replacing", target)
+				return fmt.Errorf("destination %s already exists with different content: %s", target, explainPigletDestinationConflict(codingagent.PigletsDir(), target))
 			}
 			delete(files, target)
 		} else if !os.IsNotExist(err) {
@@ -1509,6 +1580,7 @@ func cmdRemoveHuman(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	removals := make([]pigletFacetRemoval, 0, 1+len(records)*2)
+	var keptCopies []string
 	if removeSource {
 		removals = append(removals, pigletFacetRemoval{path: sourceInfo.Path, label: "source"})
 		origin, err := readPigletOrigin(sourceInfo.Path)
@@ -1529,6 +1601,14 @@ func cmdRemoveHuman(args []string, stdout, stderr io.Writer) int {
 			_, _ = fmt.Fprintf(stderr, "error: inspect Piglet origin %s: %v\n", originPath, err)
 			return 1
 		}
+		// pig additive (D18): source removal also owns the files `piglet add` copied for this registration, unless another registration uses them or they changed since.
+		copied, err := planPigletCopiedFiles(sourceInfo.Path)
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
+			return 1
+		}
+		removals = append(removals, copied.removals...)
+		keptCopies = copied.kept
 	}
 	if removeBinary {
 		artifacts := make(map[string]struct{}, len(records))
@@ -1559,9 +1639,7 @@ func cmdRemoveHuman(args []string, stdout, stderr io.Writer) int {
 		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
-	for _, removal := range removals {
-		_, _ = fmt.Fprintf(stdout, "removed %s: %s\n", removal.label, removal.path)
-	}
+	reportPigletRemovals(codingagent.PigletsDir(), removals, keptCopies, stdout)
 	if removeSource {
 		pruneEmptyRecordDirs(filepath.Join(codingagent.PigletsDir(), name+".source"))
 	}
@@ -1660,14 +1738,20 @@ func BuildExtensionWithPiglet(initial *Piglet) extension.Extension {
 // BuildExtensionWithPigletTools is BuildExtensionWithPiglet with the owner of extension-registered tools: owner names
 // the Piglet extension entry whose `tools` allowlist scopes a tool, or "" when no loaded extension registered it.
 func BuildExtensionWithPigletTools(initial *Piglet, owner func(extension.ToolInfo) string) extension.Extension {
-	return buildExtensionWithOwner(initial, owner)
+	return buildExtensionWithOwner(initial, owner, nil)
+}
+
+// BuildExtensionWithToolScope is BuildExtensionWithPigletTools with the compiled scope the Session's registry filter
+// also uses, so the extension reports the tools that very scope removed.
+func BuildExtensionWithToolScope(initial *Piglet, scope *extension.ToolScope) extension.Extension {
+	return buildExtensionWithOwner(initial, nil, scope)
 }
 
 func buildExtension(initial *Piglet) extension.Extension {
-	return buildExtensionWithOwner(initial, nil)
+	return buildExtensionWithOwner(initial, nil, nil)
 }
 
-func buildExtensionWithOwner(initial *Piglet, owner func(extension.ToolInfo) string) extension.Extension {
+func buildExtensionWithOwner(initial *Piglet, owner func(extension.ToolInfo) string, shared *extension.ToolScope) extension.Extension {
 	activePiglet := initial
 	var resolvedSystemPrompt string // cached after first resolution
 
@@ -1730,33 +1814,31 @@ func buildExtensionWithOwner(initial *Piglet, owner func(extension.ToolInfo) str
 		}
 	}
 
-	// Convert extension.ToolInfo (from GetAllTools) to piglet.ToolInfo
-	convertTools := func(tools []extension.ToolInfo) []ToolInfo {
-		out := make([]ToolInfo, len(tools))
-		for i, t := range tools {
-			// ToolInfo.Source is the per-tool source attribution (D23).
-			source := t.Source
-			// The session reports an extension tool's provenance object (path, source, scope, origin), which names no
-			// Piglet entry; the owner resolves the entry that registered the tool.
-			if source == "" && owner != nil {
-				source = owner(t)
-			}
-			// Real extension tools carry codingagent.PiSourceInfo (value or pointer). When no owner names the entry, such a
-			// tool is still an extension's: never govern it by root `tools` as a built-in.
-			if source == "" {
-				if info := t.SourceInfo; info.Source != "builtin" && (info.Source != "" || info.Path != "") {
-					source = info.Source
-					if source == "" {
-						source = info.Path
-					}
-				}
-			}
-			if source == "" {
-				source = "builtin"
-			}
-			out[i] = ToolInfo{Name: t.Name, Source: source}
+	scope := func() *extension.ToolScope {
+		if shared != nil {
+			return shared
 		}
-		return out
+		return CompileToolScope(activePiglet, owner)
+	}
+	// reported is the last notice of hidden tools the user saw; the notice repeats only when it changes.
+	var reported string
+	notifyHidden := func(ctx *extension.Context) {
+		if activePiglet == nil || shared == nil {
+			return
+		}
+		if !quietHiddenNoticeVerbose(ctx) && shouldSuppressHiddenNotice(activePiglet) {
+			return
+		}
+		notice := ToolScopeNotice(activePiglet, shared.Hidden())
+		if notice == "" || notice == reported {
+			return
+		}
+		reported = notice
+		if ui, err := ctx.UI(); err == nil {
+			ui.Notify(notice, "info")
+			return
+		}
+		_, _ = fmt.Fprintln(os.Stderr, notice)
 	}
 
 	applyScoping := func(ctx *extension.Context, reason string) {
@@ -1770,8 +1852,13 @@ func buildExtensionWithOwner(initial *Piglet, owner func(extension.ToolInfo) str
 			return
 		}
 
-		converted := convertTools(allTools)
-		pigletScoped := ScopeTools(activePiglet, converted)
+		compiled := scope()
+		pigletScoped := make([]string, 0, len(allTools))
+		for _, tool := range allTools {
+			if compiled.Keeps(tool) {
+				pigletScoped = append(pigletScoped, tool.Name)
+			}
+		}
 
 		// The Piglet scope only narrows the session's current selection (the startup default, --tools, or an earlier extension's SetActiveTools, including a selection of no tools) and never activates a tool that selection left inactive. A nil list means no tool-scoping action is wired, so the Piglet scope applies alone, in registry order.
 		active := narrowSelection(ctx.GetActiveTools(), pigletScoped)
@@ -1807,54 +1894,62 @@ func buildExtensionWithOwner(initial *Piglet, owner func(extension.ToolInfo) str
 		ExtensionPath: "builtin:piglet",
 	}
 
-	// session_start handler: resolve + apply
-	ext.Handlers["session_start"] = []extension.HandlerFn{
-		func(args ...any) (any, error) {
-			if len(args) < 2 {
-				return nil, nil
-			}
-			ctx, _ := args[1].(context.Context)
-			if ctx == nil {
-				return nil, nil
-			}
-			extCtx := extension.FromContext(ctx)
-			if extCtx == nil {
-				return nil, nil
-			}
-			flagVal := extCtx.GetFlagValue("piglet")
-			resolvePiglet(flagVal)
-			applyScoping(extCtx, "session_start")
+	// session_start handler: resolve + apply. It returns without awaiting: it reads the flag, resolves the Piglet and scopes the tools, so the bind of a session that has no
+	// other session_start handler that can pend takes no turn of the event loop.
+	ext.AddEventHandlerReturningWithoutAwait("session_start", 0, func(args ...any) (any, error) {
+		if len(args) < 2 {
 			return nil, nil
-		},
-	}
+		}
+		ctx, _ := args[1].(context.Context)
+		if ctx == nil {
+			return nil, nil
+		}
+		extCtx := extension.FromContext(ctx)
+		if extCtx == nil {
+			return nil, nil
+		}
+		flagVal := extCtx.GetFlagValue("piglet")
+		resolvePiglet(flagVal)
+		applyScoping(extCtx, "session_start")
+		return nil, nil
+	})
 
 	// before_agent_start handler: reapply in case extensions registered new tools
-	ext.Handlers["before_agent_start"] = []extension.HandlerFn{
-		func(args ...any) (any, error) {
-			if len(args) < 2 {
-				return nil, nil
-			}
-			ctx, _ := args[1].(context.Context)
-			if ctx == nil {
-				return nil, nil
-			}
-			extCtx := extension.FromContext(ctx)
-			if extCtx == nil {
-				return nil, nil
-			}
-			flagVal := extCtx.GetFlagValue("piglet")
-			resolvePiglet(flagVal)
-			applyScoping(extCtx, "before_agent_start")
-
-			// Return system prompt override if the piglet declares one.
-			if resolvedSystemPrompt != "" {
-				return &extension.BeforeAgentStartEventResult{
-					SystemPrompt: new(resolvedSystemPrompt),
-				}, nil
-			}
+	ext.AddEventHandler("before_agent_start", 0, func(args ...any) (any, error) {
+		if len(args) < 2 {
 			return nil, nil
-		},
-	}
+		}
+		ctx, _ := args[1].(context.Context)
+		if ctx == nil {
+			return nil, nil
+		}
+		extCtx := extension.FromContext(ctx)
+		if extCtx == nil {
+			return nil, nil
+		}
+		flagVal := extCtx.GetFlagValue("piglet")
+		resolvePiglet(flagVal)
+		applyScoping(extCtx, "before_agent_start")
+		notifyHidden(extCtx)
+		// The agent learns the Piglet and its tool scope in one line.
+		if activePiglet != nil {
+			if options := extension.BeforeAgentStartOptions(ctx); options != nil {
+				trusted, err := extCtx.IsProjectTrusted()
+				line := AgentToolScopeLine(activePiglet, err == nil && !trusted)
+				if !strings.Contains(options.AppendSystemPrompt, line) {
+					options.AppendSystemPrompt = strings.TrimSpace(options.AppendSystemPrompt + "\n\n" + line)
+				}
+			}
+		}
+
+		// Return system prompt override if the piglet declares one.
+		if resolvedSystemPrompt != "" {
+			return &extension.BeforeAgentStartEventResult{
+				SystemPrompt: new(resolvedSystemPrompt),
+			}, nil
+		}
+		return nil, nil
+	})
 
 	// pig additive (D92): a Piglet that strips /piglet runs without the
 	// command, so no surface derived from the extension's commands offers it
@@ -1903,6 +1998,12 @@ func formatActivePiglet(active *Piglet) string {
 	if source := active.SourcePath(); source != "" {
 		_, _ = fmt.Fprintf(&out, "\nSource: %s", source)
 	}
+	// pig additive (D202): an overlay's lineage starts with the Piglet Binary it is laid over.
+	if len(active.lineage) > 0 {
+		if binary, ok := strings.CutPrefix(active.lineage[0].Source, "binary:"); ok {
+			_, _ = fmt.Fprintf(&out, "\nOverlay of: %s (Piglet Binary)", binary)
+		}
+	}
 	return out.String()
 }
 
@@ -1932,4 +2033,39 @@ func narrowSelection(currentActive, pigletScoped []string) []string {
 		}
 	}
 	return active
+}
+
+// SuppressHiddenNoticeOverride lets the CLI tell the piglet extension whether the effective
+// settings (accounting for user settings.json and --verbose) suppress the hidden-tools notice.
+var quietHiddenNoticeMu sync.RWMutex
+var quietHiddenNoticeActive bool
+
+// SetSuppressHiddenNotice configures whether the piglet extension suppresses the hidden-tools notice.
+func SetSuppressHiddenNotice(suppress bool) {
+	quietHiddenNoticeMu.Lock()
+	quietHiddenNoticeActive = suppress
+	quietHiddenNoticeMu.Unlock()
+}
+
+func quietHiddenNoticeVerbose(ctx *extension.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, ok := ctx.GetFlagValue("verbose").(bool)
+	return ok && v
+}
+
+func shouldSuppressHiddenNotice(p *Piglet) bool {
+	quietHiddenNoticeMu.RLock()
+	active := quietHiddenNoticeActive
+	quietHiddenNoticeMu.RUnlock()
+	if active {
+		return true
+	}
+	if v, ok := p.QuietStartupDefault(); ok {
+		if b, isBool := v.(bool); isBool && b {
+			return true
+		}
+	}
+	return false
 }

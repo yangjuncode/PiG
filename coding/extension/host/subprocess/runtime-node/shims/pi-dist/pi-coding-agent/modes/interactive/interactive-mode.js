@@ -11,7 +11,7 @@ import * as TuiLayouts from "../../../../pi-tui.mjs";
 import { CombinedAutocompleteProvider, Container, fuzzyFilter, getCapabilities, hyperlink, Markdown, matchesKey, Spacer, setCapabilityOverrides, setKeybindings, Text, TruncatedText, TuiAltScreen, TuiMainScreen, visibleWidth, } from "../../../../pi-tui.mjs";
 import chalk from "../../../../chalk/source/index.js";
 import { spawn } from "child_process";
-import { APP_NAME, APP_TITLE, CONFIG_DIR_NAME, detectInstallChange, getAgentDir, getAuthPath, getDebugLogPath, getDocsPath, VERSION, } from "../../config.js";
+import { APP_NAME, APP_TITLE, CONFIG_DIR_NAME, detectInstallChange, getAgentDir, getAuthPath, getDebugLogPath, getDocsPath, usesDefaultAgentDir, VERSION, } from "../../config.js";
 import { parseSkillBlock } from "../../core/agent-session.js";
 import { SessionImportFileNotFoundError } from "../../core/agent-session-runtime.js";
 import { CACHE_TTL_MS, collectCacheMisses, computeCacheWaste, detectCacheMiss, } from "../../core/cache-stats.js";
@@ -25,24 +25,28 @@ import { createCompactionSummaryMessage, createCustomMessage } from "../../core/
 import { defaultModelPerProvider, findExactModelReferenceMatch, resolveModelScopeFromModels, } from "../../core/model-resolver.js";
 import { CredentialSynchronizationError } from "../../core/model-runtime.js";
 import { DefaultPackageManager } from "../../core/package-manager.js";
-import { RADIUS_MCP_URL, RADIUS_PROVIDER_ID } from "../../core/radius.js";
-import { formatMissingSessionCwdPrompt, MissingSessionCwdError } from "../../core/session-cwd.js";
+import { compareProviders } from "../../core/preferred-providers.js";
+import { findMatchingProviders } from "../../core/provider-matching.js";
+import { RADIUS_PROVIDER_ID } from "../../core/radius.js";
+import { planRadiusMcpServer } from "../../core/radius-mcp.js";
+import { formatMissingSessionCwdPrompt, getMissingSessionCwdOptions, MissingSessionCwdError, } from "../../core/session-cwd.js";
 import { SessionManager, sessionEntryToContextMessages, } from "../../core/session-manager.js";
 import { BUILTIN_SLASH_COMMANDS } from "../../core/slash-commands.js";
-import { isInstallTelemetryEnabled } from "../../core/telemetry.js";
+import { getSourcePackageKey } from "../../core/source-info.js";
 import { withBuiltInRenderers } from "../../core/tools/renderers/index.js";
 import { hasTrustRequiringProjectResources, ProjectTrustStore } from "../../core/trust-manager.js";
 import { getUsageCostBreakdown } from "../../core/usage-totals.js";
-import { addMcpServerConfig, loadMcpConfig } from "../../extensions/mcp/config.js";
+import { addMcpServerConfig } from "../../extensions/mcp/config.js";
 import { getChangelogPath, getNewEntries, normalizeChangelogLinks, parseChangelog } from "../../utils/changelog.js";
 import { copyToClipboard, readClipboardFilePaths, readClipboardText } from "../../utils/clipboard.js";
 import { extensionForImageMimeType, readClipboardImage } from "../../utils/clipboard-image.js";
+import { flushStdout } from "../../utils/flush-stdout.js";
 import { parseGitUrl } from "../../utils/git.js";
 import { ensurePngTranscoder } from "../../utils/image-convert.js";
-import { getCwdRelativePath } from "../../utils/paths.js";
-import { getPiUserAgent } from "../../utils/pi-user-agent.js";
+import { getCwdRelativePath, pathsEqual, resolvePath, shortenHomePath } from "../../utils/paths.js";
 import { killTrackedDetachedChildren } from "../../utils/shell.js";
 import { loadAllHighlightLanguages } from "../../utils/syntax-highlight.js";
+import { stripBom } from "../../utils/text.js";
 import { ensureTool } from "../../utils/tools-manager.js";
 import { checkForNewPiVersion } from "../../utils/version-check.js";
 import { reportBug } from "./bug-report.js";
@@ -64,6 +68,7 @@ import { ExtensionSelectorComponent } from "./components/extension-selector.js";
 import { FooterComponent, formatTokens } from "./components/footer.js";
 import { formatKeyText, keyDisplayText, keyHint, keyText, rawKeyHint } from "./components/keybinding-hints.js";
 import { LoginDialogComponent } from "./components/login-dialog.js";
+import { createMarkdownTransform } from "./components/markdown-transform.js";
 import { createMermaidMarkdownTransformer } from "./components/mermaid.js";
 import { ModelSelectorComponent } from "./components/model-selector.js";
 import { formatAuthSelectorProviderStatus, formatAuthSelectorProviderType, OAuthSelectorComponent, } from "./components/oauth-selector.js";
@@ -84,7 +89,8 @@ import { UserMessageSelectorComponent } from "./components/user-message-selector
 import { editInExternalEditor } from "./external-editor.js";
 import { refreshModelCatalogs } from "./model-catalog-refresh.js";
 import { getModelSearchText } from "./model-search.js";
-import { ProgramStatusReporter } from "./program-status-reporter.js";
+import { ProgramResumeReporter } from "./program-resume-reporter.js";
+import { dialogBlockedStatus, ProgramStatusReporter } from "./program-status-reporter.js";
 import { shareSession } from "./session-share.js";
 import { getAvailableThemes, getAvailableThemesWithPaths, getEditorTheme, getMarkdownTheme, getThemeByName, onThemeChange, SYSTEM_THEME_NAME, setRegisteredThemes, stopThemeWatcher, Theme, theme, } from "./theme/theme.js";
 import { InteractiveThemeController } from "./theme/theme-controller.js";
@@ -169,20 +175,44 @@ function quoteIfNeeded(value) {
     }
     return `'${value.replace(/'/g, `'\\''`)}'`;
 }
-export function formatResumeCommand(sessionManager) {
-    if (!process.stdout.isTTY)
-        return undefined;
+/** Arguments that open the session in a new process, or undefined while the session has no file to open. */
+function getResumeArgs(sessionManager) {
     if (!sessionManager.isPersisted())
         return undefined;
     const sessionFile = sessionManager.getSessionFile();
     if (!sessionFile || !fs.existsSync(sessionFile))
         return undefined;
     const args = [APP_NAME];
+    if (!usesDefaultAgentDir()) {
+        args.push("--agent-dir", resolvePath(getAgentDir()));
+    }
     if (!sessionManager.usesDefaultSessionDir()) {
-        args.push("--session-dir", quoteIfNeeded(sessionManager.getSessionDir()));
+        args.push("--session-dir", sessionManager.getSessionDir());
     }
     args.push("--session", sessionManager.getSessionId());
-    return args.join(" ");
+    return args;
+}
+/** The resume command as shell text for the user to copy. */
+export function formatResumeCommand(sessionManager) {
+    if (!process.stdout.isTTY)
+        return undefined;
+    return getResumeArgs(sessionManager)?.map(quoteIfNeeded).join(" ");
+}
+/**
+ * The command a terminal runs to bring this session back (OSC 7577): the command printed on exit plus the
+ * restriction and resource flags pi was started with, run in the session's directory. Undefined, so the terminal
+ * clears it, when there is no session file, or when flags were typed in another directory than the session's:
+ * a relative path in them would point elsewhere, and a session without its restrictions must not come back.
+ */
+export function getProgramResumeCommand(sessionManager, resumeFlags) {
+    const argv = getResumeArgs(sessionManager);
+    if (!argv)
+        return undefined;
+    const cwd = sessionManager.getCwd();
+    // pi never changes its working directory, so it is still the one the flags were typed in.
+    if (resumeFlags.length > 0 && !pathsEqual(cwd, process.cwd()))
+        return undefined;
+    return { argv: [...argv, ...resumeFlags], cwd };
 }
 function hasDefaultModelProvider(providerId) {
     return providerId in defaultModelPerProvider;
@@ -218,7 +248,7 @@ function getLoginProviderCompletionOptions(providerOptions) {
             subscription: provider.subscription,
         });
     }
-    return Array.from(byId.values()).sort((a, b) => a.name.localeCompare(b.name));
+    return Array.from(byId.values()).sort(compareProviders);
 }
 function getLoginProviderSearchText(provider) {
     const authTypes = provider.authTypes
@@ -231,6 +261,41 @@ function formatLoginProviderCompletionDescription(provider) {
         .map((authType) => formatAuthSelectorProviderType(authType, provider.subscription))
         .join("/");
     return provider.name === provider.id ? authTypes : `${provider.name} · ${authTypes}`;
+}
+/** Assistant diagnostics that list reasoning a provider withheld from the model, by diagnostic type. */
+const REASONING_DROP_DIAGNOSTICS = new Map([
+    [
+        "anthropic_input_transformations",
+        { provider: "Anthropic", droppedType: "thinking_dropped", noun: ["thinking block", "thinking blocks"] },
+    ],
+    [
+        "openai_input_transformations",
+        { provider: "OpenAI", droppedType: "reasoning", noun: ["reasoning item", "reasoning items"] },
+    ],
+]);
+/** Count the reasoning blocks a provider reported as withheld from the request that produced `message`. */
+function getDroppedReasoning(message) {
+    for (const diagnostic of message.diagnostics ?? []) {
+        const kind = REASONING_DROP_DIAGNOSTICS.get(diagnostic.type);
+        if (!kind)
+            continue;
+        // Session data: diagnostics details are untyped JSON.
+        const transformations = diagnostic.details?.transformations;
+        if (!Array.isArray(transformations))
+            continue;
+        const dropped = transformations.filter((transformation) => typeof transformation === "object" &&
+            transformation !== null &&
+            transformation.type === kind.droppedType);
+        if (dropped.length === 0)
+            continue;
+        const reasons = new Set();
+        for (const transformation of dropped) {
+            if (typeof transformation.reason === "string")
+                reasons.add(transformation.reason);
+        }
+        return { diagnostic: kind, count: dropped.length, reasons: [...reasons] };
+    }
+    return undefined;
 }
 export class InteractiveMode {
     runtimeHost;
@@ -274,7 +339,10 @@ export class InteractiveMode {
     lastSigintTime = 0;
     lastEscapeTime = 0;
     changelogMarkdown = undefined;
+    extensionChangelogUpdates = [];
     startupNoticesShown = false;
+    /** Last cache-warming notice, extended in place while it is the last chat line. */
+    cacheWarmingNotice;
     anthropicSubscriptionWarningShown = false;
     // Status line tracking (for mutating immediately-sequential status updates)
     lastStatusSpacer = undefined;
@@ -317,6 +385,8 @@ export class InteractiveMode {
     shutdownRequested = false;
     /** Reports working, blocked, done, and error states to terminals that support OSC 7501. */
     programStatus = new ProgramStatusReporter(() => this.ui.terminal, () => this.sessionManager.getSessionName());
+    /** Reports how to resume the session to terminals that support OSC 7577. Undefined without a token. */
+    programResume;
     /** The `/bug` hint is shown at most once per session so error output stays readable. */
     bugReportHintShown = false;
     installChangeWarningShown = false;
@@ -324,6 +394,13 @@ export class InteractiveMode {
     // Extension dialogs shown in the editor slot (select, confirm, input, editor, inline custom).
     // The last entry is visible; see pushExtensionDialog().
     extensionDialogs = [];
+    /** Numbers the program status sources of blocking overlays, so closing one keeps the others. */
+    nextBlockingOverlayId = 0;
+    /**
+     * Open extension overlays (custom with overlay: true) and the function that removes each, in opening
+     * order. Reset removes only these, not pi's own overlays.
+     */
+    extensionOverlays = new Map();
     extensionTerminalInputSubscriptions = new Set();
     // Extension widgets (components rendered above/below the editor)
     extensionWidgetsAbove = new Map();
@@ -363,12 +440,16 @@ export class InteractiveMode {
         const tuiMode = options.tuiMode ?? this.settingsManager.getTuiMode();
         this.options = { ...options, tuiMode };
         this.autoTrustOnReloadCwd = options.autoTrustOnReloadCwd;
+        if (options.programResumeToken) {
+            this.programResume = new ProgramResumeReporter(options.programResumeToken, () => this.ui.terminal, () => getProgramResumeCommand(this.sessionManager, options.programResumeFlags ?? []));
+        }
         this.runtimeHost.setBeforeSessionInvalidate(() => {
             this.resetExtensionUI();
         });
         this.runtimeHost.setRebindSession(async () => {
             await this.rebindCurrentSession({ renderBeforeBind: true });
             this.themeController.applyFromSettings();
+            this.showRuntimeDiagnostics(this.runtimeHost.takeUnreportedDiagnostics());
         });
         this.version = VERSION;
         this.renderer = createInteractiveTui({
@@ -563,24 +644,44 @@ export class InteractiveMode {
             return;
         }
         this.startupNoticesShown = true;
-        if (!this.changelogMarkdown) {
+        if (!this.changelogMarkdown && this.extensionChangelogUpdates.length === 0) {
             return;
         }
         if (this.chatContainer.children.length > 0) {
             this.chatContainer.addChild(new Spacer(1));
         }
         this.chatContainer.addChild(new DynamicBorder());
-        if (this.settingsManager.getCollapseChangelog()) {
-            const versionMatch = this.changelogMarkdown.match(/##\s+\[?(\d+\.\d+\.\d+)\]?/);
-            const latestVersion = versionMatch ? versionMatch[1] : this.version;
-            const condensedText = `Updated to v${latestVersion}. Use ${theme.bold("/changelog")} to view full changelog.`;
-            this.chatContainer.addChild(new Text(condensedText, 1, 0));
+        if (this.changelogMarkdown) {
+            if (this.settingsManager.getCollapseChangelog()) {
+                const versionMatch = this.changelogMarkdown.match(/##\s+\[?(\d+\.\d+\.\d+)\]?/);
+                const latestVersion = versionMatch ? versionMatch[1] : this.version;
+                const condensedText = `Updated to v${latestVersion}. Use ${theme.bold("/changelog")} to view full changelog.`;
+                this.chatContainer.addChild(new Text(condensedText, 1, 0));
+            }
+            else {
+                this.chatContainer.addChild(new ThemedText(() => theme.bold(theme.fg("accent", "What's New")), 1, 0));
+                this.chatContainer.addChild(new Spacer(1));
+                this.chatContainer.addChild(this.createChangelogMarkdown(this.changelogMarkdown.trim(), 1, 0));
+                this.chatContainer.addChild(new Spacer(1));
+            }
         }
-        else {
-            this.chatContainer.addChild(new ThemedText(() => theme.bold(theme.fg("accent", "What's New")), 1, 0));
-            this.chatContainer.addChild(new Spacer(1));
-            this.chatContainer.addChild(new Markdown(this.changelogMarkdown.trim(), 1, 0, this.getMarkdownThemeWithSettings()));
-            this.chatContainer.addChild(new Spacer(1));
+        if (this.extensionChangelogUpdates.length > 0) {
+            if (this.changelogMarkdown) {
+                this.chatContainer.addChild(new Spacer(1));
+            }
+            if (this.settingsManager.getCollapseChangelog()) {
+                const condensedText = this.extensionChangelogUpdates
+                    .map((update) => `Updated ${update.name} to v${update.version}.`)
+                    .join("\n");
+                this.chatContainer.addChild(new Text(condensedText, 1, 0));
+            }
+            else {
+                this.chatContainer.addChild(new ThemedText(() => theme.bold(theme.fg("accent", "Extension Updates")), 1, 0));
+                this.chatContainer.addChild(new Spacer(1));
+                const markdown = this.extensionChangelogUpdates.map((update) => update.markdown).join("\n\n");
+                this.chatContainer.addChild(this.createChangelogMarkdown(markdown, 1, 0));
+                this.chatContainer.addChild(new Spacer(1));
+            }
         }
         this.chatContainer.addChild(new DynamicBorder());
     }
@@ -633,6 +734,7 @@ export class InteractiveMode {
         });
         nextUi.setClearOnShrink(clearOnShrink);
         nextUi.onDebug = onDebug;
+        nextUi.setSuspendSignalHandler(() => this.handleCtrlZ());
         if (nextUi instanceof TuiMainScreen && this.mainScreenRenderState) {
             nextUi.restoreRenderState(this.mainScreenRenderState);
         }
@@ -657,20 +759,15 @@ export class InteractiveMode {
         if (this.isInitialized)
             return;
         this.registerSignalHandlers();
-        // Load changelog (only show new entries, skip for resumed sessions)
+        // Load changelogs (only show new entries, skip for resumed sessions)
         this.changelogMarkdown = this.getChangelogForDisplay();
-        if (this.session.scopedModels.length > 0 && this.shouldShowStartupDetails()) {
-            const modelList = this.session.scopedModels
-                .map((sm) => {
-                const thinkingStr = sm.thinkingLevel ? `:${sm.thinkingLevel}` : "";
-                return `${sm.model.id}${thinkingStr}`;
-            })
-                .join(", ");
-            const cycleKeys = this.keybindings.getKeys("app.model.cycleForward");
-            const cycleHint = cycleKeys.length > 0
-                ? theme.fg("muted", ` (${formatKeyText(cycleKeys.join("/"), { capitalize: true })} to cycle)`)
-                : "";
-            console.log(theme.fg("dim", `Model scope: ${modelList}${cycleHint}`));
+        this.extensionChangelogUpdates = this.getExtensionChangelogUpdates();
+        // Fullscreen renders on the alternate screen, so text printed to stdout here would stay in the shell
+        // after exit. Fullscreen shows the notice in the header instead (#11508).
+        if (this.renderer.mode !== "fullscreen") {
+            const modelScopeNotice = this.getModelScopeNotice();
+            if (modelScopeNotice)
+                console.log(modelScopeNotice);
         }
         // Keep one component tree and remount it when changing renderers.
         this.renderWidgets(); // Initialize with default spacer
@@ -702,10 +799,13 @@ export class InteractiveMode {
         this.defaultEditor.onCtrlD = () => this.handleCtrlD();
         this.defaultEditor.onSubmit = (text) => this.handleStartupSubmit(text);
         this.ui.setFocus(this.editor);
+        // An external SIGTSTP (kill -TSTP) restores the terminal like Ctrl+Z (#12272).
+        this.ui.setSuspendSignalHandler(() => this.handleCtrlZ());
         // Start the UI before initializing extensions so session_start handlers can use interactive dialogs
         this.ui.start();
         this.isInitialized = true;
         this.programStatus.report();
+        this.programResume?.report();
         this.ensurePngTranscoder();
         this.themeController.applyFromSettings();
         // The header and startup notices bake theme colors into their text, so build them once the terminal
@@ -770,6 +870,8 @@ export class InteractiveMode {
             this.builtInHeader = new Text("", 0, 0);
             this.headerContainer.addChild(this.builtInHeader);
         }
+        if (this.renderer.mode === "fullscreen")
+            this.showFullscreenModelScopeNotice();
         this.ui.requestRender();
         // Ensure fd and rg are available after mounting the TUI (downloads if missing, adds to PATH via getBinDir)
         // so slow downloads do not make startup appear frozen.
@@ -863,23 +965,9 @@ export class InteractiveMode {
         });
         // Show startup warnings
         const { migratedProviders, startupDiagnostics, modelFallbackMessage, initialMessage, initialImages, initialMessages, } = this.options;
-        for (const diagnostic of startupDiagnostics ?? []) {
-            if (diagnostic.type === "error") {
-                this.showError(diagnostic.message);
-            }
-            else if (diagnostic.type === "warning") {
-                this.showWarning(diagnostic.message);
-            }
-            else {
-                this.showStatus(diagnostic.message);
-            }
-        }
+        this.showRuntimeDiagnostics(startupDiagnostics ?? []);
         if (migratedProviders && migratedProviders.length > 0) {
             this.showWarning(`Migrated credentials to auth.json: ${migratedProviders.join(", ")}`);
-        }
-        const modelsJsonError = this.session.modelRuntime.getError();
-        if (modelsJsonError) {
-            this.showError(`models.json error: ${modelsJsonError}`);
         }
         if (modelFallbackMessage) {
             this.showWarning(modelFallbackMessage);
@@ -994,34 +1082,78 @@ export class InteractiveMode {
         const changelogPath = getChangelogPath();
         const entries = parseChangelog(changelogPath);
         if (!lastVersion) {
-            // Fresh install - record the version, send telemetry, don't show changelog
+            // Fresh install - record the version, don't show changelog
             this.settingsManager.setLastChangelogVersion(VERSION);
-            this.reportInstallTelemetry(VERSION);
             return undefined;
         }
         const newEntries = getNewEntries(entries, lastVersion);
+        if (!newEntries) {
+            // Unreadable saved version: show nothing and record the current one so later updates compare again
+            this.settingsManager.setLastChangelogVersion(VERSION);
+            return undefined;
+        }
         if (newEntries.length > 0) {
             this.settingsManager.setLastChangelogVersion(VERSION);
-            this.reportInstallTelemetry(VERSION);
             return newEntries.map((e) => normalizeChangelogLinks(e.content, e)).join("\n\n");
         }
         return undefined;
     }
-    reportInstallTelemetry(version) {
-        if (process.env.PI_OFFLINE) {
-            return;
+    getExtensionChangelogUpdates() {
+        // Skip changelog for resumed/continued sessions (already have messages)
+        if (this.session.state.messages.length > 0) {
+            return [];
         }
-        if (!isInstallTelemetryEnabled(this.settingsManager)) {
-            return;
+        const seenKeys = new Set();
+        const updates = [];
+        for (const { sourceInfo } of this.session.resourceLoader.getExtensions().extensions) {
+            if (sourceInfo.origin !== "package" || !sourceInfo.baseDir || !sourceInfo.changelogPath) {
+                continue;
+            }
+            const key = getSourcePackageKey(sourceInfo);
+            if (seenKeys.has(key)) {
+                continue;
+            }
+            seenKeys.add(key);
+            const pkg = this.readPackageJson(sourceInfo.baseDir);
+            if (!pkg?.version) {
+                continue;
+            }
+            const lastVersion = this.settingsManager.getExtensionChangelogVersion(key);
+            if (!lastVersion) {
+                // Fresh install - record the version, don't show changelog
+                this.settingsManager.setExtensionChangelogVersion(key, pkg.version);
+                continue;
+            }
+            const newEntries = getNewEntries(parseChangelog(sourceInfo.changelogPath), lastVersion);
+            if (!newEntries) {
+                // Unreadable saved version: show nothing and record the current one so later updates compare again
+                this.settingsManager.setExtensionChangelogVersion(key, pkg.version);
+                continue;
+            }
+            if (newEntries.length > 0) {
+                this.settingsManager.setExtensionChangelogVersion(key, pkg.version);
+                const name = pkg.name || sourceInfo.source;
+                // Prefix each "## [x.y.z]" heading with the package name so entries render like Pi's own.
+                const markdown = newEntries
+                    .map((entry) => entry.content.replace(/^##\s+/, `## ${name} `))
+                    .join("\n\n")
+                    .trim();
+                updates.push({ name, version: pkg.version, markdown });
+            }
         }
-        void fetch(`https://pi-in-go.dev/api/report-install?version=${encodeURIComponent(version)}`, {
-            headers: {
-                "User-Agent": getPiUserAgent(version),
-            },
-            signal: AbortSignal.timeout(5000),
-        })
-            .then(() => undefined)
-            .catch(() => undefined);
+        return updates;
+    }
+    readPackageJson(packageRoot) {
+        try {
+            const pkg = JSON.parse(stripBom(fs.readFileSync(path.join(packageRoot, "package.json"), "utf-8")));
+            return {
+                name: typeof pkg.name === "string" ? pkg.name : undefined,
+                version: typeof pkg.version === "string" ? pkg.version : undefined,
+            };
+        }
+        catch {
+            return undefined;
+        }
     }
     getMarkdownThemeWithSettings() {
         return {
@@ -1033,13 +1165,7 @@ export class InteractiveMode {
     // Extension System
     // =========================================================================
     formatDisplayPath(p) {
-        const home = os.homedir();
-        let result = p;
-        // Replace home directory with ~
-        if (result.startsWith(home)) {
-            result = `~${result.slice(home.length)}`;
-        }
-        return result;
+        return shortenHomePath(p);
     }
     formatExtensionDisplayPath(path) {
         let result = this.formatDisplayPath(path);
@@ -1063,6 +1189,27 @@ export class InteractiveMode {
         return this.options.verbose === true || this.settingsManager.getQuietStartup() !== true;
     }
     /** Startup details (model scope, loaded resources). Hidden by quietStartup: true or "header". */
+    getModelScopeNotice() {
+        if (this.session.scopedModels.length === 0 || !this.shouldShowStartupDetails())
+            return undefined;
+        const modelList = this.session.scopedModels
+            .map((sm) => {
+            const thinkingStr = sm.thinkingLevel ? `:${sm.thinkingLevel}` : "";
+            return `${sm.model.id}${thinkingStr}`;
+        })
+            .join(", ");
+        const cycleKeys = this.keybindings.getKeys("app.model.cycleForward");
+        const cycleHint = cycleKeys.length > 0
+            ? theme.fg("muted", ` (${formatKeyText(cycleKeys.join("/"), { capitalize: true })} to cycle)`)
+            : "";
+        return theme.fg("dim", `Model scope: ${modelList}${cycleHint}`);
+    }
+    showFullscreenModelScopeNotice() {
+        if (!this.getModelScopeNotice())
+            return;
+        this.headerContainer.addChild(new ThemedText(() => this.getModelScopeNotice() ?? "", 1, 0));
+        this.headerContainer.addChild(new Spacer(1));
+    }
     shouldShowStartupDetails() {
         return this.options.verbose === true || this.settingsManager.getQuietStartup() === false;
     }
@@ -1433,7 +1580,7 @@ export class InteractiveMode {
             const skillDiagnostics = skillsResult.diagnostics;
             if (skillDiagnostics.length > 0) {
                 const warningLines = () => this.formatDiagnostics(skillDiagnostics, sourceInfos);
-                this.loadedResourcesContainer.addChild(new ThemedText(() => `${theme.fg("warning", "[Skill conflicts]")}\n${warningLines()}`, 0, 0));
+                this.loadedResourcesContainer.addChild(new ThemedText(() => `${theme.fg("warning", "[Skill warnings]")}\n${warningLines()}`, 0, 0));
                 this.loadedResourcesContainer.addChild(new Spacer(1));
             }
             const promptDiagnostics = promptsResult.diagnostics;
@@ -1585,11 +1732,25 @@ export class InteractiveMode {
             this.editor.setAutocompleteMaxVisible?.(autocompleteMaxVisible);
         }
     }
+    showRuntimeDiagnostics(diagnostics) {
+        for (const diagnostic of diagnostics) {
+            if (diagnostic.type === "error") {
+                this.showError(diagnostic.message);
+            }
+            else if (diagnostic.type === "warning") {
+                this.showWarning(diagnostic.message);
+            }
+            else {
+                this.showStatus(diagnostic.message);
+            }
+        }
+    }
     async rebindCurrentSession(options = {}) {
         const session = this.session;
         this.unsubscribe?.();
         this.unsubscribe = undefined;
         this.programStatus.reset();
+        this.programResume?.report();
         this.applyRuntimeSettings();
         if (options.renderBeforeBind) {
             this.renderCurrentSessionState();
@@ -1619,6 +1780,7 @@ export class InteractiveMode {
         }
         stopThemeWatcher();
         this.stop("transcript");
+        await flushStdout();
         process.exit(1);
     }
     getCrashExtensionHint(error) {
@@ -1651,7 +1813,7 @@ export class InteractiveMode {
         if (this.bugReportHintShown)
             return;
         this.bugReportHintShown = true;
-        this.chatContainer.addChild(new ThemedText(() => theme.fg("muted", `If this looks like a ${APP_NAME} bug, /bug sends a report to the developers.`), this.outputPad, 0));
+        this.chatContainer.addChild(new ThemedText(() => theme.fg("muted", `If this looks like a ${APP_NAME} bug, use /bug to send a report to the developers.`), this.outputPad, 0));
         this.ui.requestRender();
     }
     maybeSuggestBugReport(message) {
@@ -1689,6 +1851,7 @@ export class InteractiveMode {
         this.loadedResourcesContainer.clear();
         this.chatContainer.clear();
         this.pendingMessagesContainer.clear();
+        this.pendingBashComponents = [];
         this.compactionQueuedMessages = [];
         this.streamingComponent = undefined;
         this.streamingMessage = undefined;
@@ -1707,6 +1870,12 @@ export class InteractiveMode {
     }
     getMarkdownTransformers() {
         return [this.mermaidMarkdownTransformer, ...this.session.extensionRunner.getMarkdownTransformers()];
+    }
+    /** Markdown of a changelog or release note that runs the Markdown transformers of the `changelog` type. */
+    createChangelogMarkdown(markdown, paddingX, paddingY, defaultTextStyle) {
+        return new Markdown(markdown, paddingX, paddingY, this.getMarkdownThemeWithSettings(), defaultTextStyle, {
+            transform: createMarkdownTransform("changelog", () => false, this.getMarkdownTransformers()),
+        });
     }
     /**
      * Set up keyboard shortcuts registered by extensions.
@@ -1903,7 +2072,10 @@ export class InteractiveMode {
             this.extensionDialogs = [];
             this.showTopExtensionDialog();
         }
-        this.ui.hideOverlay();
+        // Reload and session switches replace every extension without calling done(): remove their overlays,
+        // newest first, the same way done() does, but leave the promises pending as for inline dialogs.
+        for (const removeOverlay of [...this.extensionOverlays.values()].reverse())
+            removeOverlay();
         this.clearExtensionTerminalInputListeners();
         this.setExtensionFooter(undefined);
         this.setExtensionHeader(undefined);
@@ -2070,8 +2242,14 @@ export class InteractiveMode {
             setHeader: (factory) => this.setExtensionHeader(factory),
             setTitle: (title) => this.ui.terminal.setTitle(title),
             custom: (factory, options) => this.showExtensionCustom(factory, options),
-            pasteToEditor: (text) => this.editor.handleInput(`\x1b[200~${text}\x1b[201~`),
-            setEditorText: (text) => this.editor.setText(text),
+            pasteToEditor: (text) => {
+                this.editor.handleInput(`\x1b[200~${text}\x1b[201~`);
+                this.ui.requestRender();
+            },
+            setEditorText: (text) => {
+                this.editor.setText(text);
+                this.ui.requestRender();
+            },
             getEditorText: () => this.editor.getExpandedText?.() ?? this.editor.getText(),
             editor: (title, prefill) => this.showExtensionEditor(title, prefill),
             addAutocompleteProvider: (factory) => {
@@ -2133,7 +2311,7 @@ export class InteractiveMode {
     /**
      * Show a selector for extensions.
      */
-    showExtensionSelector(title, options, opts, blocked = { kind: "question", message: title }) {
+    showExtensionSelector(title, options, opts) {
         return new Promise((resolve) => {
             if (opts?.signal?.aborted) {
                 resolve(undefined);
@@ -2148,22 +2326,23 @@ export class InteractiveMode {
             const onAbort = () => finish(undefined);
             opts?.signal?.addEventListener("abort", onAbort, { once: true });
             const selector = new ExtensionSelectorComponent(title, options, (option) => finish(option), () => finish(undefined), { tui: this.ui, timeout: opts?.timeout, onToggleToolsExpanded: () => this.toggleToolOutputExpansion() });
-            this.pushExtensionDialog(selector, blocked);
+            this.pushExtensionDialog(selector, dialogBlockedStatus(opts?.blockedKind ?? "question", title));
         });
     }
     /**
      * Show a confirmation dialog for extensions.
      */
     async showExtensionConfirm(title, message, opts) {
-        const result = await this.showExtensionSelector(`${title}\n${message}`, ["Yes", "No"], opts, {
-            kind: "permission",
-            message: title,
+        const result = await this.showExtensionSelector(`${title}\n${message}`, ["Yes", "No"], {
+            ...opts,
+            blockedKind: opts?.blockedKind ?? "permission",
         });
         return result === "Yes";
     }
     async promptForMissingSessionCwd(error) {
-        const confirmed = await this.showExtensionConfirm("Session cwd not found", formatMissingSessionCwdPrompt(error.issue));
-        return confirmed ? error.issue.fallbackCwd : undefined;
+        const options = getMissingSessionCwdOptions(error.issue);
+        const label = await this.showExtensionSelector(formatMissingSessionCwdPrompt(error.issue), options.map((option) => option.label));
+        return options.find((option) => option.label === label)?.value;
     }
     /**
      * Show a text input for extensions.
@@ -2183,7 +2362,7 @@ export class InteractiveMode {
             const onAbort = () => finish(undefined);
             opts?.signal?.addEventListener("abort", onAbort, { once: true });
             const input = new ExtensionInputComponent(title, placeholder, (value) => finish(value), () => finish(undefined), { tui: this.ui, timeout: opts?.timeout });
-            this.pushExtensionDialog(input, { kind: "question", message: title });
+            this.pushExtensionDialog(input, dialogBlockedStatus(opts?.blockedKind ?? "question", title));
         });
     }
     /**
@@ -2196,7 +2375,7 @@ export class InteractiveMode {
                 resolve(value);
             };
             const editor = new ExtensionEditorComponent(this.ui, this.keybindings, title, prefill, (value) => finish(value), () => finish(undefined), undefined, this.settingsManager.getExternalEditorCommand());
-            this.pushExtensionDialog(editor, { kind: "question", message: title });
+            this.pushExtensionDialog(editor, dialogBlockedStatus("question", title));
         });
     }
     /**
@@ -2206,9 +2385,13 @@ export class InteractiveMode {
     setCustomEditorComponent(factory) {
         this.editorComponentFactory = factory;
         // Save text from current editor before switching
-        const currentText = this.editor.getText();
-        this.disposeActiveSelector();
-        this.editorContainer.clear();
+        const currentText = this.editor.getExpandedText?.() ?? this.editor.getText();
+        // An open extension dialog keeps the editor slot; the new editor is shown when the last dialog closes.
+        const dialogOpen = this.extensionDialogs.length > 0;
+        if (!dialogOpen) {
+            this.disposeActiveSelector();
+            this.editorContainer.clear();
+        }
         if (factory) {
             // Create the custom editor with tui, theme, and keybindings
             const newEditor = factory(this.ui, getEditorTheme(), this.keybindings);
@@ -2259,7 +2442,8 @@ export class InteractiveMode {
             this.defaultEditor.setText(currentText);
             this.editor = this.defaultEditor;
         }
-        this.editorContainer.addChild(this.editor);
+        if (!dialogOpen)
+            this.editorContainer.addChild(this.editor);
         if (this.activeStatusIndicator) {
             this.statusContainer.clear();
             this.activeWorkingIndicatorEmbedded = this.setEditorWorkingStatusIndicator(this.activeStatusIndicator);
@@ -2267,7 +2451,8 @@ export class InteractiveMode {
                 this.statusContainer.addChild(this.activeStatusIndicator);
             }
         }
-        this.ui.setFocus(this.editor);
+        if (!dialogOpen)
+            this.ui.setFocus(this.editor);
         this.ui.requestRender();
     }
     /**
@@ -2286,11 +2471,13 @@ export class InteractiveMode {
     }
     /** Show a custom component with keyboard focus. Overlay mode renders on top of existing content. */
     async showExtensionCustom(factory, options) {
-        const savedText = this.editor.getText();
+        const savedText = this.editor.getExpandedText?.() ?? this.editor.getText();
         const isOverlay = options?.overlay ?? false;
         return new Promise((resolve, reject) => {
             let component;
             let overlayHandle;
+            // An overlay stays blocked until its interaction ends, also while setHidden() hides it.
+            const overlayStatusSource = isOverlay && options?.blocked ? `extension-overlay:${this.nextBlockingOverlayId++}` : undefined;
             let closed = false;
             const restoreEditor = () => {
                 if (component)
@@ -2298,22 +2485,36 @@ export class InteractiveMode {
                 this.editor.setText(savedText);
                 this.ui.requestRender();
             };
-            const close = (result) => {
-                if (closed)
-                    return;
-                closed = true;
-                // Remove this overlay, not the topmost one: another overlay may have opened above it.
-                if (isOverlay)
-                    overlayHandle?.hide();
-                else
-                    restoreEditor();
-                // Note: both branches above already call requestRender
-                resolve(result);
+            const disposeComponent = () => {
                 try {
                     component?.dispose?.();
                 }
                 catch {
                     /* ignore dispose errors */
+                }
+            };
+            // Shared by done() and resetExtensionUI(). Removing the map entry first makes a second call a no-op.
+            const removeOverlay = () => {
+                if (!overlayHandle || !this.extensionOverlays.delete(overlayHandle))
+                    return;
+                // Remove this overlay, not the topmost one: another overlay may have opened above it.
+                overlayHandle.hide();
+                if (overlayStatusSource)
+                    this.programStatus.setBlocked(overlayStatusSource, undefined);
+                disposeComponent();
+            };
+            const close = (result) => {
+                if (closed)
+                    return;
+                closed = true;
+                if (isOverlay) {
+                    removeOverlay();
+                    resolve(result);
+                }
+                else {
+                    restoreEditor();
+                    resolve(result);
+                    disposeComponent();
                 }
             };
             Promise.resolve(factory(this.ui, theme, this.keybindings, close))
@@ -2335,11 +2536,14 @@ export class InteractiveMode {
                         return w ? { width: w } : undefined;
                     };
                     overlayHandle = this.ui.showOverlay(c, resolveOptions());
+                    this.extensionOverlays.set(overlayHandle, removeOverlay);
+                    if (overlayStatusSource)
+                        this.programStatus.setBlocked(overlayStatusSource, options?.blocked);
                     // Expose handle to caller for visibility control
                     options?.onHandle?.(overlayHandle);
                 }
                 else {
-                    this.pushExtensionDialog(c);
+                    this.pushExtensionDialog(c, options?.blocked);
                 }
             })
                 .catch((err) => {
@@ -2650,7 +2854,7 @@ export class InteractiveMode {
                 const command = isExcluded ? text.slice(2).trim() : text.slice(1).trim();
                 if (command) {
                     if (this.session.isBashRunning) {
-                        this.showWarning("A bash command is already running. Press Esc to cancel it first.");
+                        this.showWarning(`A bash command is already running. Press ${keyText("app.interrupt")} to cancel it first.`);
                         this.editor.setText(text);
                         return;
                     }
@@ -2706,6 +2910,10 @@ export class InteractiveMode {
         }
         this.footer.invalidate();
         this.programStatus.handleEvent(event);
+        // The session file, and with it the resume command, appears when the first prompt is written, which
+        // happens after its message_end reaches listeners. The reply's message_start or the run's end sees it.
+        if (event.type === "message_start" || event.type === "agent_settled")
+            this.programResume?.reportIfNone();
         switch (event.type) {
             case "agent_start":
                 this.pendingTools.clear();
@@ -2925,6 +3133,9 @@ export class InteractiveMode {
                 this.ui.requestRender();
                 break;
             case "agent_settled":
+                // The session records deferred user bash results when the run settles; show them there too.
+                this.flushPendingBashComponents();
+                this.ui.requestRender();
                 await this.checkShutdownRequested();
                 break;
             case "compaction_start": {
@@ -3116,14 +3327,15 @@ export class InteractiveMode {
                 if (message.output) {
                     component.appendOutput(message.output);
                 }
-                component.setComplete(message.exitCode, message.cancelled, message.truncated ? { truncated: true } : undefined, message.fullOutputPath);
+                component.setComplete(message.exitCode, message.cancelled, message.truncated ? { truncated: true } : undefined, message.fullOutputPath, message.fullOutputError);
+                component.setExpanded(this.toolOutputExpanded);
                 this.chatContainer.addChild(component);
                 break;
             }
             case "custom": {
                 if (message.display) {
                     const renderer = this.session.extensionRunner.getMessageRenderer(message.customType);
-                    const component = new CustomMessageComponent(message, renderer, this.getMarkdownThemeWithSettings(), this.outputPad);
+                    const component = new CustomMessageComponent(message, renderer, this.getMarkdownThemeWithSettings(), this.outputPad, this.getMarkdownTransformers(), options?.messageId, options?.timestamp);
                     component.setExpanded(this.toolOutputExpanded);
                     this.chatContainer.addChild(component);
                 }
@@ -3131,14 +3343,14 @@ export class InteractiveMode {
             }
             case "compactionSummary": {
                 this.chatContainer.addChild(new Spacer(1));
-                const component = new CompactionSummaryMessageComponent(message, this.getMarkdownThemeWithSettings(), this.outputPad);
+                const component = new CompactionSummaryMessageComponent(message, this.getMarkdownThemeWithSettings(), this.outputPad, this.getMarkdownTransformers(), options?.messageId, options?.timestamp);
                 component.setExpanded(this.toolOutputExpanded);
                 this.chatContainer.addChild(component);
                 break;
             }
             case "branchSummary": {
                 this.chatContainer.addChild(new Spacer(1));
-                const component = new BranchSummaryMessageComponent(message, this.getMarkdownThemeWithSettings(), this.outputPad);
+                const component = new BranchSummaryMessageComponent(message, this.getMarkdownThemeWithSettings(), this.outputPad, this.getMarkdownTransformers(), options?.messageId, options?.timestamp);
                 component.setExpanded(this.toolOutputExpanded);
                 this.chatContainer.addChild(component);
                 break;
@@ -3154,18 +3366,18 @@ export class InteractiveMode {
                     const skillBlock = parseSkillBlock(textContent);
                     if (skillBlock) {
                         // Render skill block (collapsible)
-                        const component = new SkillInvocationMessageComponent(skillBlock, this.getMarkdownThemeWithSettings(), this.outputPad);
+                        const component = new SkillInvocationMessageComponent(skillBlock, this.getMarkdownThemeWithSettings(), this.outputPad, this.getMarkdownTransformers(), options?.messageId, options?.timestamp);
                         component.setExpanded(this.toolOutputExpanded);
                         this.chatContainer.addChild(component);
                         // Render user message separately if present
                         if (skillBlock.userMessage) {
                             this.chatContainer.addChild(new Spacer(1));
-                            const userComponent = new UserMessageComponent(skillBlock.userMessage, this.getMarkdownThemeWithSettings(), this.outputPad, this.getMarkdownTransformers());
+                            const userComponent = new UserMessageComponent(skillBlock.userMessage, this.getMarkdownThemeWithSettings(), this.outputPad, this.getMarkdownTransformers(), options?.messageId, options?.timestamp);
                             this.chatContainer.addChild(userComponent);
                         }
                     }
                     else {
-                        const userComponent = new UserMessageComponent(textContent, this.getMarkdownThemeWithSettings(), this.outputPad, this.getMarkdownTransformers());
+                        const userComponent = new UserMessageComponent(textContent, this.getMarkdownThemeWithSettings(), this.outputPad, this.getMarkdownTransformers(), options?.messageId, options?.timestamp);
                         this.chatContainer.addChild(userComponent);
                     }
                     if (options?.populateHistory) {
@@ -3175,7 +3387,7 @@ export class InteractiveMode {
                 break;
             }
             case "assistant": {
-                const assistantComponent = new AssistantMessageComponent(message, this.hideThinkingBlock, this.getMarkdownThemeWithSettings(), this.hiddenThinkingLabel, this.outputPad, this.getMarkdownTransformers());
+                const assistantComponent = new AssistantMessageComponent(message, this.hideThinkingBlock, this.getMarkdownThemeWithSettings(), this.hiddenThinkingLabel, this.outputPad, this.getMarkdownTransformers(), options?.messageId, options?.timestamp);
                 this.chatContainer.addChild(assistantComponent);
                 break;
             }
@@ -3188,12 +3400,12 @@ export class InteractiveMode {
             }
         }
     }
-    renderSessionItems(items, options = {}) {
+    renderSessionItems(items, messageMeta, options = {}) {
         this.pendingTools.clear();
         const renderedPendingTools = new Map();
         // Cache misses are not persisted, unlike successful cache-warming usage.
         // Re-derive them and inject them after the assistant messages that paid for them.
-        const cacheMisses = this.settingsManager.getShowCacheMissNotices()
+        const cacheMisses = this.settingsManager.getNotices().cacheMisses
             ? collectCacheMisses(this.sessionManager.getEntries(), this.session.modelRuntime)
             : new Map();
         if (options.updateFooter) {
@@ -3216,7 +3428,11 @@ export class InteractiveMode {
             const message = item;
             // Assistant messages need special handling for tool calls
             if (message.role === "assistant") {
-                this.addMessageToChat(message);
+                const meta = messageMeta?.get(message);
+                this.addMessageToChat(message, {
+                    messageId: meta?.id,
+                    timestamp: meta?.timestamp,
+                });
                 // Render tool call components
                 for (const content of message.content) {
                     if (content.type === "toolCall") {
@@ -3262,7 +3478,12 @@ export class InteractiveMode {
             }
             else {
                 // All other messages use standard rendering
-                this.addMessageToChat(message, options);
+                const meta = messageMeta?.get(message);
+                this.addMessageToChat(message, {
+                    ...options,
+                    messageId: meta?.id,
+                    timestamp: meta?.timestamp,
+                });
             }
         }
         for (const [toolCallId, component] of renderedPendingTools) {
@@ -3280,31 +3501,44 @@ export class InteractiveMode {
         // Selection coordinates point into the transcript being replaced (#9311).
         if (this.renderer instanceof TuiAltScreen)
             this.renderer.resetTextSelection();
+        const messageMeta = new Map();
         const items = entries.flatMap((entry) => {
             if (entry.type === "custom" || (entry.type === "usage" && entry.kind === "cache_warm")) {
                 return [entry];
             }
             const messages = sessionEntryToContextMessages(entry);
+            for (const msg of messages) {
+                messageMeta.set(msg, { id: entry.id, timestamp: entry.timestamp });
+            }
             if ((entry.type === "compaction" || entry.type === "branch_summary") && entry.usage && messages.length > 0) {
                 return [...messages, { type: "compaction_cost", kind: entry.type, usage: entry.usage }];
             }
             return messages;
         });
-        this.renderSessionItems(items, options);
+        this.renderSessionItems(items, messageMeta, options);
     }
     addCacheWarmingUsage(entry) {
-        if (!this.settingsManager.getShowCacheMissNotices())
+        if (!this.settingsManager.getNotices().cacheWarming)
             return;
+        // Back-to-back warms collapse into one line with the cumulative cost.
+        const previous = this.cacheWarmingNotice;
+        if (previous && this.chatContainer.children.at(-1) === previous.component && previous.note === entry.note) {
+            previous.total.cost += entry.usage.cost.total;
+            previous.component.invalidate();
+            return;
+        }
+        const total = { cost: entry.usage.cost.total };
+        const component = new ThemedText(() => theme.fg("dim", formatCacheWarmingUsage(total.cost, entry.note)), 1, 0);
+        this.cacheWarmingNotice = { component, total, note: entry.note };
         this.chatContainer.addChild(new Spacer(1));
-        const usage = formatCacheWarmingUsage(entry);
-        this.chatContainer.addChild(new ThemedText(() => theme.fg("dim", usage), 1, 0));
+        this.chatContainer.addChild(component);
     }
     /**
      * Render billing usage for a compaction or branch summary. The notice is derived
      * from persisted summary usage and is not stored as a separate session entry.
      */
     addCompactionCostNotice(notice) {
-        if (!this.settingsManager.getShowCacheMissNotices())
+        if (!this.settingsManager.getNotices().compactionCosts)
             return;
         const { usage } = notice;
         const tokens = usage.input + usage.output + usage.cacheRead + usage.cacheWrite;
@@ -3313,42 +3547,30 @@ export class InteractiveMode {
         this.chatContainer.addChild(new Spacer(1));
         this.chatContainer.addChild(new ThemedText(() => theme.fg("warning", `${label}: ${formatTokens(tokens)} tokens billed${cost}`), 1, 0));
     }
-    static countDroppedThinkingBlocks(message) {
-        let count = 0;
-        for (const diagnostic of message.diagnostics ?? []) {
-            if (diagnostic.type !== "anthropic_input_transformations")
-                continue;
-            const transformations = diagnostic.details?.transformations;
-            if (!Array.isArray(transformations))
-                continue;
-            count += transformations.filter((transformation) => typeof transformation === "object" &&
-                transformation !== null &&
-                transformation.type === "thinking_dropped").length;
-        }
-        return count;
-    }
     maybeShowThinkingDropNotice(message) {
-        if (!this.settingsManager.getShowCacheMissNotices())
+        if (!this.settingsManager.getNotices().reasoningDrops)
             return;
-        const droppedCount = InteractiveMode.countDroppedThinkingBlocks(message);
-        if (droppedCount === 0)
+        const dropped = getDroppedReasoning(message);
+        if (!dropped)
             return;
-        let previousDroppedCount = 0;
-        // message_end reaches the UI before the current message is persisted,
-        // so the branch's last assistant message is the previous response.
+        // Providers report a withheld block again on every later request that replays it, so only
+        // a count above the previous response's means new losses. message_end reaches the UI before
+        // the current message is persisted, so the branch's last assistant message is the previous response.
         const branch = this.sessionManager.getBranch();
         for (let i = branch.length - 1; i >= 0; i--) {
             const entry = branch[i];
             if (entry.type === "message" && entry.message.role === "assistant") {
-                previousDroppedCount = InteractiveMode.countDroppedThinkingBlocks(entry.message);
+                const previous = getDroppedReasoning(entry.message);
+                if (previous?.diagnostic === dropped.diagnostic && dropped.count <= previous.count)
+                    return;
                 break;
             }
         }
-        if (droppedCount <= previousDroppedCount)
-            return;
-        const noun = droppedCount === 1 ? "thinking block" : "thinking blocks";
+        const { provider, noun: nouns } = dropped.diagnostic;
+        const noun = nouns[dropped.count === 1 ? 0 : 1];
+        const reasons = dropped.reasons.length > 0 ? `: ${dropped.reasons.join(", ")}` : "";
         this.chatContainer.addChild(new Spacer(1));
-        this.chatContainer.addChild(new ThemedText(() => theme.fg("warning", `Anthropic dropped ${droppedCount} ${noun} (details in session)`), 1, 0));
+        this.chatContainer.addChild(new ThemedText(() => theme.fg("warning", `${provider} dropped ${dropped.count} ${noun}${reasons} (details in session)`), 1, 0));
     }
     /**
      * Show a transcript notice when a completed assistant message paid for a
@@ -3356,7 +3578,7 @@ export class InteractiveMode {
      * a model switch, or an idle gap past the cache TTL.
      */
     maybeShowCacheMissNotice(message) {
-        if (!this.settingsManager.getShowCacheMissNotices())
+        if (!this.settingsManager.getNotices().cacheMisses)
             return;
         // Entries don't contain `message` yet: message_end fires before persistence.
         const miss = detectCacheMiss(this.sessionManager.getEntries(), message, this.session.modelRuntime);
@@ -3449,7 +3671,7 @@ export class InteractiveMode {
         // `signal-exit` checks the listener list during the same SIGTERM/SIGHUP
         // dispatch and re-sends the signal if only its own listeners remain.
         if (options?.fromSignal) {
-            // Signal-triggered shutdown (SIGTERM/SIGHUP). Emit extension cleanup
+            // Signal-triggered shutdown (SIGTERM/SIGHUP, SIGBREAK on Windows). Emit extension cleanup
             // (session_shutdown) BEFORE touching the terminal. Extension teardown
             // such as removing sockets does not write to the tty, so it must not be
             // skipped if a later terminal-restore write fails on a dead or stalled
@@ -3460,6 +3682,8 @@ export class InteractiveMode {
             this.themeController.disableAutoSync();
             await this.ui.terminal.drainInput(1000);
             this.stop();
+            await flushStdout();
+            killTrackedDetachedChildren();
             process.exit(0);
         }
         // Interactive quit (Ctrl+D, Ctrl+C, /quit, extension shutdown()). Stop the
@@ -3469,12 +3693,19 @@ export class InteractiveMode {
         // This prevents escape sequences from leaking to the parent shell over slow SSH.
         this.themeController.disableAutoSync();
         await this.ui.terminal.drainInput(1000);
+        // The user ended pi, so the terminal must not bring it back. Signal shutdowns above keep the command.
+        this.programResume?.clear();
         this.stop();
         await this.runtimeHost.dispose();
         const resumeCommand = formatResumeCommand(this.sessionManager);
         if (resumeCommand) {
-            process.stdout.write(`${chalk.dim("To resume this session:")} ${resumeCommand}\n`);
+            // Own line so the command can be selected with a triple-click (#12237).
+            process.stdout.write(`${chalk.dim("To resume this session:")}\n${resumeCommand}\n`);
         }
+        await flushStdout();
+        // dispose() only starts killing a running `!` command, which on Windows loses the race with
+        // exit. After the last await, so it also catches a shell spawned after the abort.
+        killTrackedDetachedChildren();
         process.exit(0);
     }
     emergencyTerminalExit() {
@@ -3537,10 +3768,13 @@ export class InteractiveMode {
     }
     registerSignalHandlers() {
         this.unregisterSignalHandlers();
-        const signals = ["SIGTERM"];
-        if (process.platform !== "win32") {
-            signals.push("SIGHUP");
-        }
+        const signals = ["SIGTERM", "SIGHUP"];
+        // Without a listener, a console Ctrl+Break ends the process without running any JavaScript,
+        // leaving the alternate screen, mouse reporting and keyboard modes on (#12133). Raw mode does
+        // not block it, and a console child calling GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT) on a
+        // process that is not a group leader sends it to every process in the console.
+        if (process.platform === "win32")
+            signals.push("SIGBREAK");
         for (const signal of signals) {
             const handler = () => {
                 // SIGHUP no longer hard-exits: graceful shutdown emits session_shutdown
@@ -3597,6 +3831,7 @@ export class InteractiveMode {
             clearInterval(suspendKeepAlive);
             process.removeListener("SIGINT", ignoreSigint);
             this.ui.start();
+            this.programResume?.reportAgain();
             this.ui.requestRender(true);
         });
         try {
@@ -3703,7 +3938,7 @@ export class InteractiveMode {
         if (isExpandable(activeHeader)) {
             activeHeader.setExpanded(expanded);
         }
-        for (const container of [this.loadedResourcesContainer, this.chatContainer]) {
+        for (const container of [this.loadedResourcesContainer, this.chatContainer, this.pendingMessagesContainer]) {
             for (const child of container.children) {
                 if (isExpandable(child)) {
                     child.setExpanded(expanded);
@@ -3738,6 +3973,9 @@ export class InteractiveMode {
             });
             if (result.status === "complete") {
                 this.editor.setText(result.content);
+            }
+            else {
+                this.showStatus(result.message);
             }
         }
         finally {
@@ -3778,9 +4016,7 @@ export class InteractiveMode {
         this.chatContainer.addChild(new ThemedText(() => `${theme.bold(theme.fg("warning", "Update Available"))}\n${updateInstruction()}`, 1, 0));
         if (note) {
             this.chatContainer.addChild(new Spacer(1));
-            this.chatContainer.addChild(new Markdown(note, 1, 0, this.getMarkdownThemeWithSettings(), {
-                color: (text) => theme.fg("muted", text),
-            }));
+            this.chatContainer.addChild(this.createChangelogMarkdown(note, 1, 0, { color: (text) => theme.fg("muted", text) }));
             this.chatContainer.addChild(new Spacer(1));
         }
         this.chatContainer.addChild(new ThemedText(changelogLine, 1, 0));
@@ -3833,6 +4069,10 @@ export class InteractiveMode {
     }
     updatePendingMessagesDisplay() {
         this.pendingMessagesContainer.clear();
+        // User bash output shown while the agent works lives here until it moves to the chat.
+        for (const component of this.pendingBashComponents) {
+            this.pendingMessagesContainer.addChild(component);
+        }
         const { steering: steeringMessages, followUp: followUpMessages } = this.getAllQueuedMessages();
         if (steeringMessages.length > 0 || followUpMessages.length > 0) {
             this.pendingMessagesContainer.addChild(new Spacer(1));
@@ -3860,7 +4100,7 @@ export class InteractiveMode {
             return 0;
         }
         const queuedText = allQueued.join("\n\n");
-        const currentText = options?.currentText ?? this.editor.getText();
+        const currentText = options?.currentText ?? this.editor.getExpandedText?.() ?? this.editor.getText();
         const combinedText = [queuedText, currentText].filter((t) => t.trim()).join("\n\n");
         this.editor.setText(combinedText);
         this.updatePendingMessagesDisplay();
@@ -4030,11 +4270,9 @@ export class InteractiveMode {
                 hideThinkingBlock: this.hideThinkingBlock,
                 mermaidRenderingMode: this.settingsManager.getMermaidRenderingMode(),
                 collapseChangelog: this.settingsManager.getCollapseChangelog(),
-                enableInstallTelemetry: this.settingsManager.getEnableInstallTelemetry(),
                 doubleEscapeAction: this.settingsManager.getDoubleEscapeAction(),
                 treeFilterMode: this.settingsManager.getTreeFilterMode(),
                 showHardwareCursor: this.settingsManager.getShowHardwareCursor(),
-                showCacheMissNotices: this.settingsManager.getShowCacheMissNotices(),
                 defaultProjectTrust: this.settingsManager.getDefaultProjectTrust(),
                 editorPaddingX: this.settingsManager.getEditorPaddingX(),
                 outputPad: this.settingsManager.getOutputPad(),
@@ -4048,6 +4286,7 @@ export class InteractiveMode {
                 fullscreenCopyOnSelect: this.settingsManager.getFullscreenCopyOnSelect(),
                 fullscreenWheelScrollLines: this.settingsManager.getFullscreenWheelScrollLines(),
                 warnings: this.settingsManager.getWarnings(),
+                notices: this.settingsManager.getNotices(),
             }, {
                 onAutoCompactChange: (enabled) => {
                     this.session.setAutoCompactionEnabled(enabled);
@@ -4137,15 +4376,8 @@ export class InteractiveMode {
                     this.chatContainer.invalidate();
                     this.ui.requestRender();
                 },
-                onShowCacheMissNoticesChange: (shown) => {
-                    this.settingsManager.setShowCacheMissNotices(shown);
-                    this.rebuildChatFromMessages();
-                },
                 onCollapseChangelogChange: (collapsed) => {
                     this.settingsManager.setCollapseChangelog(collapsed);
-                },
-                onEnableInstallTelemetryChange: (enabled) => {
-                    this.settingsManager.setEnableInstallTelemetry(enabled);
                 },
                 onQuietStartupChange: (quiet) => {
                     this.settingsManager.setQuietStartup(quiet);
@@ -4229,6 +4461,11 @@ export class InteractiveMode {
                 },
                 onWarningsChange: (warnings) => {
                     this.settingsManager.setWarnings(warnings);
+                },
+                onNoticeChange: (key, shown) => {
+                    this.settingsManager.setNotice(key, shown);
+                    // Cache miss, cache warming and compaction notices are derived when the transcript renders.
+                    this.rebuildChatFromMessages();
                 },
                 onCancel: () => {
                     done();
@@ -4762,35 +4999,55 @@ export class InteractiveMode {
         }
         catch (error) {
             if (error instanceof MissingSessionCwdError) {
-                const selectedCwd = await this.promptForMissingSessionCwd(error);
-                if (!selectedCwd) {
-                    this.showStatus("Resume cancelled");
-                    return { cancelled: true };
+                switch (await this.promptForMissingSessionCwd(error)) {
+                    case "continue": {
+                        const result = await this.runtimeHost.switchSession(sessionPath, {
+                            cwdOverride: error.issue.fallbackCwd,
+                            withSession: options?.withSession,
+                            projectTrustContextFactory: (cwd) => this.createProjectTrustContext(cwd),
+                        });
+                        if (!result.cancelled)
+                            this.showStatus(`Resumed session in ${error.issue.fallbackCwd}`);
+                        return result;
+                    }
+                    case "fork":
+                        return this.switchToForkedSession(sessionPath, error.issue.fallbackCwd, options);
+                    case undefined:
+                        this.showStatus("Resume cancelled");
+                        return { cancelled: true };
                 }
-                const result = await this.runtimeHost.switchSession(sessionPath, {
-                    cwdOverride: selectedCwd,
-                    withSession: options?.withSession,
-                    projectTrustContextFactory: (cwd) => this.createProjectTrustContext(cwd),
-                });
-                if (result.cancelled) {
-                    return result;
-                }
-                this.showStatus("Resumed session in current cwd");
-                return result;
             }
             return this.handleFatalRuntimeError("Failed to resume session", error);
         }
+    }
+    /** Fork a session whose stored cwd is gone into `cwd` and switch to the fork, like `--session <id>` from another project (#11060). */
+    async switchToForkedSession(sourcePath, cwd, options) {
+        const fork = SessionManager.forkFrom(sourcePath, cwd, this.sessionManager.getSessionDir());
+        const forkPath = fork.getSessionFile();
+        const result = await this.runtimeHost.switchSession(forkPath, {
+            withSession: options?.withSession,
+            projectTrustContextFactory: (cwd) => this.createProjectTrustContext(cwd),
+        });
+        if (result.cancelled) {
+            // An extension vetoed the switch; drop the fork so cancelling leaves no copy behind.
+            fs.rmSync(forkPath, { force: true });
+            return result;
+        }
+        this.showStatus(`Forked into new session ${fork.getSessionId()} in ${cwd}`);
+        return result;
     }
     getLoginProviderOptions(authType) {
         const options = [];
         for (const provider of this.session.modelRuntime.getProviders()) {
             const authStatus = this.session.modelRuntime.getProviderAuthStatus(provider.id);
-            const status = authStatus.configured
-                ? {
-                    type: this.session.modelRuntime.isUsingOAuth(provider.id) ? "oauth" : "api_key",
-                    source: authStatus.label ?? authStatus.source,
-                }
-                : undefined;
+            let status;
+            if (authStatus.configured) {
+                const type = this.session.modelRuntime.isUsingOAuth(provider.id) ? "oauth" : "api_key";
+                status = { kind: "configured", type, source: authStatus.label ?? authStatus.source };
+            }
+            else if (authStatus.source === "stored") {
+                status = { kind: "unresolved" };
+            }
             const subscription = provider.auth.oauth?.isSubscription === true;
             if ((!authType || authType === "oauth") && provider.auth.oauth) {
                 options.push({
@@ -4813,7 +5070,8 @@ export class InteractiveMode {
                 });
             }
         }
-        return options.sort((a, b) => a.name.localeCompare(b.name));
+        // The sort is stable, so a provider's account option stays above its API key option.
+        return options.sort(compareProviders);
     }
     async getLogoutProviderOptions() {
         return (await this.session.modelRuntime.listCredentials({ signal: AbortSignal.timeout(15_000) }))
@@ -4823,26 +5081,18 @@ export class InteractiveMode {
                 id: providerId,
                 name: provider?.name ?? providerId,
                 authType: type,
-                status: { type, source: "stored credential" },
+                status: { kind: "configured", type, source: "stored credential" },
                 subscription: provider?.auth.oauth?.isSubscription === true,
             };
         })
-            .sort((a, b) => a.name.localeCompare(b.name));
-    }
-    findLoginProviderOptions(providerRef) {
-        const normalizedProviderRef = providerRef.trim().toLowerCase();
-        if (!normalizedProviderRef) {
-            return [];
-        }
-        return this.getLoginProviderOptions().filter((provider) => provider.id.toLowerCase() === normalizedProviderRef ||
-            provider.name.toLowerCase() === normalizedProviderRef);
+            .sort(compareProviders);
     }
     async handleLoginCommand(providerRef) {
         if (!providerRef) {
             this.showLoginAuthTypeSelector();
             return;
         }
-        const providerOptions = this.findLoginProviderOptions(providerRef);
+        const providerOptions = findMatchingProviders(this.getLoginProviderOptions(), providerRef);
         if (providerOptions.length === 1) {
             await this.startProviderLogin(providerOptions[0]);
             return;
@@ -4959,8 +5209,8 @@ export class InteractiveMode {
                 else {
                     this.ui.requestRender();
                 }
-            }, initialSearchInput);
-            return { component: selector, focus: selector };
+            }, initialSearchInput, this.ui);
+            return { component: selector, focus: selector, dispose: () => selector.dispose() };
         });
     }
     async showOAuthSelector(mode) {
@@ -5006,8 +5256,8 @@ export class InteractiveMode {
             }, () => {
                 done();
                 this.ui.requestRender();
-            });
-            return { component: selector, focus: selector };
+            }, undefined, this.ui);
+            return { component: selector, focus: selector, dispose: () => selector.dispose() };
         });
     }
     async completeProviderAuthentication(providerId, providerName, authType, previousModel) {
@@ -5283,24 +5533,10 @@ export class InteractiveMode {
      * when missing. Nothing is asked when a global server already uses this login.
      */
     offerRadiusMcpServer(providerId, providerName) {
-        const mcpPath = path.join(getAgentDir(), "mcp.json");
-        const normalizeUrl = (url) => url.replace(/\/+$/u, "");
-        const { servers } = loadMcpConfig({
-            agentDir: getAgentDir(),
-            cwd: this.sessionManager.getCwd(),
-            projectTrusted: false,
-        });
-        const existing = servers.find((server) => "url" in server.config && normalizeUrl(server.config.url) === normalizeUrl(RADIUS_MCP_URL));
-        if (existing && "url" in existing.config && existing.config.auth?.provider === providerId)
+        const plan = planRadiusMcpServer(providerId, getAgentDir(), this.sessionManager.getCwd());
+        if (!plan)
             return;
-        let name = existing?.name ?? "radius";
-        if (!existing && servers.some((server) => server.name === name))
-            name = "radius-mcp";
-        const config = existing && "url" in existing.config
-            ? { ...existing.config, auth: { provider: providerId } }
-            : { url: RADIUS_MCP_URL, auth: { provider: providerId } };
-        // `auth` replaces the MCP OAuth sign-in.
-        delete config.oauth;
+        const { mcpPath, name, config } = plan;
         this.showSelector((done) => {
             const selector = new ExtensionSelectorComponent(`Configure ${providerName} MCP in ${mcpPath}?`, ["Yes", "No"], (option) => {
                 done();
@@ -5386,7 +5622,7 @@ export class InteractiveMode {
             const savedImplicitProjectTrust = this.maybeSaveImplicitProjectTrustAfterReload();
             const modelsJsonError = this.session.modelRuntime.getError();
             if (modelsJsonError) {
-                this.showError(`models.json error: ${modelsJsonError}`);
+                this.showWarning(`models.json error: ${modelsJsonError}`);
             }
             this.showStatus(savedImplicitProjectTrust
                 ? "Reloaded keybindings, extensions, skills, prompts, themes, and context files; saved project trust"
@@ -5466,18 +5702,22 @@ export class InteractiveMode {
         }
         catch (error) {
             if (error instanceof MissingSessionCwdError) {
-                const selectedCwd = await this.promptForMissingSessionCwd(error);
-                if (!selectedCwd) {
-                    this.showStatus("Import cancelled");
-                    return;
+                switch (await this.promptForMissingSessionCwd(error)) {
+                    case "continue": {
+                        const result = await this.runtimeHost.importFromJsonl(inputPath, error.issue.fallbackCwd);
+                        this.showStatus(result.cancelled ? "Import cancelled" : `Session imported from: ${inputPath}`);
+                        return;
+                    }
+                    case "fork": {
+                        const result = await this.switchToForkedSession(inputPath, error.issue.fallbackCwd);
+                        if (result.cancelled)
+                            this.showStatus("Import cancelled");
+                        return;
+                    }
+                    case undefined:
+                        this.showStatus("Import cancelled");
+                        return;
                 }
-                const result = await this.runtimeHost.importFromJsonl(inputPath, selectedCwd);
-                if (result.cancelled) {
-                    this.showStatus("Import cancelled");
-                    return;
-                }
-                this.showStatus(`Session imported from: ${inputPath}`);
-                return;
             }
             if (error instanceof SessionImportFileNotFoundError) {
                 this.showError(`Failed to import session: ${error.message}`);
@@ -5644,7 +5884,7 @@ export class InteractiveMode {
         this.chatContainer.addChild(new DynamicBorder());
         this.chatContainer.addChild(new ThemedText(() => theme.bold(theme.fg("accent", "What's New")), 1, 0));
         this.chatContainer.addChild(new Spacer(1));
-        this.chatContainer.addChild(new Markdown(changelogMarkdown, 1, 1, this.getMarkdownThemeWithSettings()));
+        this.chatContainer.addChild(this.createChangelogMarkdown(changelogMarkdown, 1, 1));
         this.chatContainer.addChild(new DynamicBorder());
         this.ui.requestRender();
     }
@@ -5685,6 +5925,7 @@ export class InteractiveMode {
         const yankPop = this.getEditorKeyDisplay("tui.editor.yankPop");
         const undo = this.getEditorKeyDisplay("tui.editor.undo");
         const tab = this.getEditorKeyDisplay("tui.input.tab");
+        const cancelAutocomplete = this.getEditorKeyDisplay("tui.select.cancel");
         // App keybindings
         const interrupt = this.getAppKeyDisplay("app.interrupt");
         const clear = this.getAppKeyDisplay("app.clear");
@@ -5730,7 +5971,8 @@ export class InteractiveMode {
 | Key | Action |
 |-----|--------|
 | \`${tab}\` | Path completion / accept autocomplete |
-| \`${interrupt}\` | Cancel autocomplete / abort streaming |
+| \`${cancelAutocomplete}\` | Cancel autocomplete |
+| \`${interrupt}\` | Abort streaming or running bash command |
 | \`${clear}\` | Clear editor (first) / exit (second) |
 | \`${exit}\` | Exit (when editor is empty) |
 | \`${suspend}\` | Suspend to background |
@@ -5846,6 +6088,7 @@ export class InteractiveMode {
             const result = eventResult.result;
             // Create UI component for display
             this.bashComponent = new BashExecutionComponent(command, this.ui, excludeFromContext, this.outputPad);
+            this.bashComponent.setExpanded(this.toolOutputExpanded);
             if (this.session.isStreaming) {
                 this.pendingMessagesContainer.addChild(this.bashComponent);
                 this.pendingBashComponents.push(this.bashComponent);
@@ -5857,7 +6100,7 @@ export class InteractiveMode {
             if (result.output) {
                 this.bashComponent.appendOutput(result.output);
             }
-            this.bashComponent.setComplete(result.exitCode, result.cancelled, result.truncated ? { truncated: true, content: result.output } : undefined, result.fullOutputPath);
+            this.bashComponent.setComplete(result.exitCode, result.cancelled, result.truncated ? { truncated: true, content: result.output } : undefined, result.fullOutputPath, result.fullOutputError);
             // Record the result in session
             this.session.recordBashResult(command, result, { excludeFromContext });
             this.bashComponent = undefined;
@@ -5867,6 +6110,7 @@ export class InteractiveMode {
         // Normal execution path (possibly with custom operations)
         const isDeferred = this.session.isStreaming;
         this.bashComponent = new BashExecutionComponent(command, this.ui, excludeFromContext, this.outputPad);
+        this.bashComponent.setExpanded(this.toolOutputExpanded);
         if (isDeferred) {
             // Show in pending area when agent is streaming
             this.pendingMessagesContainer.addChild(this.bashComponent);
@@ -5885,7 +6129,7 @@ export class InteractiveMode {
                 }
             }, { excludeFromContext, operations: eventResult?.operations });
             if (this.bashComponent) {
-                this.bashComponent.setComplete(result.exitCode, result.cancelled, result.truncated ? { truncated: true, content: result.output } : undefined, result.fullOutputPath);
+                this.bashComponent.setComplete(result.exitCode, result.cancelled, result.truncated ? { truncated: true, content: result.output } : undefined, result.fullOutputPath, result.fullOutputError);
             }
         }
         catch (error) {

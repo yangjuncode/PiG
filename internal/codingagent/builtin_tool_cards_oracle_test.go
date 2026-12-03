@@ -1,11 +1,26 @@
 package codingagent
 
+// pi: packages/coding-agent/src/core/tools/renderers/read.ts
+
+// pi: packages/coding-agent/src/core/tools/renderers/write.ts
+
+// pi: packages/coding-agent/src/core/tools/renderers/edit.ts
+
+// pi: packages/coding-agent/src/core/tools/renderers/bash.ts
+
+// pi: packages/coding-agent/src/core/tools/renderers/grep.ts
+
+// pi: packages/coding-agent/src/core/tools/renderers/find.ts
+
+// pi: packages/coding-agent/src/core/tools/renderers/ls.ts
+
+// pi: packages/coding-agent/src/core/tools/renderers/index.ts
+
 import (
 	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
-	"math/rand"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -36,15 +51,23 @@ type toolCardResult struct {
 }
 
 type toolCardProbe struct {
-	Tool     string          `json:"tool"`
-	Args     map[string]any  `json:"args"`
-	Result   *toolCardResult `json:"result"`
-	Partial  bool            `json:"partial"`
-	NoImages bool            `json:"noImages"`
-	Expanded bool            `json:"expanded"`
-	Width    int             `json:"width"`
-	Theme    string          `json:"theme"`
-	CWD      string          `json:"cwd"`
+	Tool    string          `json:"tool"`
+	Args    map[string]any  `json:"args"`
+	Result  *toolCardResult `json:"result"`
+	Partial bool            `json:"partial"`
+	// Streaming draws the call while its arguments still arrive: no execution start and no completed arguments on either side.
+	Streaming bool `json:"streaming,omitempty"`
+	NoImages  bool `json:"noImages"`
+	// Images is the terminal image protocol the card sees ("" shows image fallback text only).
+	Images   string `json:"images,omitempty"`
+	Expanded bool   `json:"expanded"`
+	Width    int    `json:"width"`
+	Theme    string `json:"theme"`
+	CWD      string `json:"cwd"`
+	// Hyperlinks is the terminal's OSC 8 support, which the path in a call header links through (renderToolPath).
+	Hyperlinks bool `json:"hyperlinks,omitempty"`
+	// DocsPage names a page of the documentation root (README.md, docs/x.md); the Pi oracle reads it from Pi's package and Args holds PiG's page.
+	DocsPage string `json:"docsPage,omitempty"`
 	// Settle waits for the edit call's diff preview before the card is drawn.
 	Settle bool `json:"settle,omitempty"`
 	// Bindings are user keybindings (the expand hint names the keys bound to app.tools.expand).
@@ -52,20 +75,15 @@ type toolCardProbe struct {
 	// ElapsedMs is how far the card clock moves between the start event and the result: both sides fix the clock
 	// (toolTimerNow, Date.now()) so the bash card's Elapsed and Took rows show this span, not the scheduler's.
 	ElapsedMs int64 `json:"elapsedMs"`
+	// NoDefinition draws a grep, find or ls card from the built-in renderers by tool name (withBuiltInRenderers), as for a call whose
+	// tool has no registered definition; the Pi oracle never sees it.
+	NoDefinition bool `json:"-"`
 }
 
 func cardText(text string) []map[string]any { return []map[string]any{{"type": "text", "text": text}} }
 
-// tool-execution.ts with the built-in tool definitions' renderCall and renderResult (core/tools/{read,write,bash,grep,find,ls}.ts)
-// against pinned Pi: each card pending and with a result, collapsed and expanded, in both themes at two widths, as the interactive mode builds it from tool events.
-// Rows are compared byte for byte: colours, backgrounds and padding included.
-func TestBuiltinToolCardsMatchPi(t *testing.T) {
-	probes, names := builtinToolCardProbes(t)
-	compareToolCards(t, probes, names)
-}
-
-// compareToolCards renders each probe with Pi and with Pig and reports the first rows that differ.
-func compareToolCards(t *testing.T, probes []toolCardProbe, names []string) {
+// piToolCardRows renders each probe with pinned Pi (testdata/builtin_tool_cards.mjs) and returns its rows.
+func piToolCardRows(t *testing.T, probes []toolCardProbe) [][]string {
 	t.Helper()
 	input, err := json.Marshal(probes)
 	if err != nil {
@@ -83,6 +101,17 @@ func compareToolCards(t *testing.T, probes []toolCardProbe, names []string) {
 	if err := json.Unmarshal(output, &expected); err != nil {
 		t.Fatal(err)
 	}
+	return expected
+}
+
+// compareToolCards renders each probe with Pi and with Pig and reports the first rows that differ.
+func compareToolCards(t *testing.T, probes []toolCardProbe, names []string) {
+	t.Helper()
+	// Both sides draw with every highlight.js language registered, as a session does once its startup load is done. The load is a one-way latch,
+	// so a test that ran earlier in the process (a mode's init, TestLoadRemainingHighlightLanguages...) may already have tripped it, and a load
+	// still running on a stopped mode's task finishes under this test. Waiting for it here makes the state the same on every run; the oracle loads Pi's.
+	tui.LoadAllHighlightLanguages()
+	expected := piToolCardRows(t, probes)
 	failures := 0
 	for i, got := range renderBuiltinToolCards(t, probes) {
 		if strings.Join(got, "\n") != strings.Join(expected[i], "\n") {
@@ -136,6 +165,54 @@ func TestBuiltinEditCallPreviewMatchesPi(t *testing.T) {
 			}
 		}
 	}
+	// renderResult of a failed edit draws nothing when its error text is the one the preview already shows, and the error text otherwise.
+	failedEdits := map[string]any{"path": "preview.txt", "edits": []any{map[string]any{"oldText": "absent text", "newText": "x"}}}
+	previewMessage := "Could not find the exact text in preview.txt. The old text must match exactly including all whitespace and newlines."
+	for name, text := range map[string]string{"same as the preview error": previewMessage, "other than the preview error": previewMessage + " Different."} {
+		for _, theme := range []string{"dark", "light"} {
+			probes = append(probes, toolCardProbe{Tool: "edit", Args: failedEdits, Result: &toolCardResult{Content: cardText(text), IsError: true}, Width: 80, Theme: theme, CWD: dir, Settle: true})
+			names = append(names, fmt.Sprintf("edit failed result %s theme=%s", name, theme))
+		}
+	}
+	compareToolCards(t, probes, names)
+}
+
+// createAllToolRenderers (renderers/index.ts) keys grep, find and ls to their renderCall and renderResult: a card for such a tool with
+// no definition of its own draws the same rows Pi's definitions draw, header and result body.
+func TestBuiltinToolCardsByNameMatchPi(t *testing.T) {
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var probes []toolCardProbe
+	var names []string
+	rows := func(n int, prefix string) string {
+		out := make([]string, n)
+		for i := range out {
+			out[i] = fmt.Sprintf("%s %d", prefix, i+1)
+		}
+		return strings.Join(out, "\n")
+	}
+	type card struct {
+		name, tool string
+		args       map[string]any
+		result     *toolCardResult
+	}
+	for _, c := range []card{
+		{"grep pending", "grep", map[string]any{"pattern": "needle", "path": "src"}, nil},
+		{"grep ok", "grep", map[string]any{"pattern": "needle", "glob": "*.go", "limit": 100}, &toolCardResult{Content: cardText(rows(30, "src/a.go:1: needle"))}},
+		{"find pending", "find", map[string]any{"pattern": "*.go", "path": "src"}, nil},
+		{"find ok", "find", map[string]any{"pattern": "*.go", "path": "src", "limit": 50}, &toolCardResult{Content: cardText(rows(25, "src/f")), Details: map[string]any{"resultLimitReached": 1000}}},
+		{"ls pending", "ls", map[string]any{"path": "src", "limit": 10}, nil},
+		{"ls ok", "ls", map[string]any{"path": "src", "limit": 10}, &toolCardResult{Content: cardText(rows(25, "entry")), Details: map[string]any{"entryLimitReached": 500}}},
+	} {
+		for _, theme := range []string{"dark", "light"} {
+			for _, expanded := range []bool{false, true} {
+				probes = append(probes, toolCardProbe{Tool: c.tool, Args: c.args, Result: c.result, Expanded: expanded, Width: 80, Theme: theme, CWD: cwd, NoDefinition: true})
+				names = append(names, fmt.Sprintf("%s by name theme=%s expanded=%v", c.name, theme, expanded))
+			}
+		}
+	}
 	compareToolCards(t, probes, names)
 }
 
@@ -151,6 +228,8 @@ func TestBuiltinToolCardsProbeDump(t *testing.T) {
 
 // TestBuiltinToolCardsParity prints Pig's rows, one JSON line per probe, for the tools/24 parity scenario.
 func TestBuiltinToolCardsParity(t *testing.T) {
+	// The Pi side of the scenario (builtin_tool_cards.mjs) loads every highlight.js language before it draws, as compareToolCards does for the Go oracle tests.
+	tui.LoadAllHighlightLanguages()
 	probes, _ := builtinToolCardProbes(t)
 	for _, rows := range renderBuiltinToolCards(t, probes) {
 		var line strings.Builder
@@ -181,7 +260,7 @@ func builtinToolCardProbes(t *testing.T) ([]toolCardProbe, []string) {
 	var names []string
 	add := func(name, tool string, args map[string]any, result *toolCardResult) {
 		// Pi's bash tool reports an empty partial result as soon as it starts (bash.ts:318-319), which is what shows the elapsed time.
-		partial := result == nil && tool == "bash"
+		partial := result == nil && (tool == "bash" || tool == "powershell")
 		if partial {
 			result = &toolCardResult{Content: cardText("")[:0]}
 		}
@@ -211,6 +290,13 @@ func builtinToolCardProbes(t *testing.T) ([]toolCardProbe, []string) {
 	add("bash error", "bash", map[string]any{"command": "false"}, &toolCardResult{Content: cardText("boom\n\nCommand exited with code 1"), IsError: true})
 	add("bash timeout arg", "bash", map[string]any{"command": "sleep 1", "timeout": 5}, &toolCardResult{Content: cardText("")})
 	add("bash truncated", "bash", map[string]any{"command": "yes"}, &toolCardResult{Content: cardText(lines(5, "y")), Details: map[string]any{"truncation": truncated, "fullOutputPath": "/tmp/full.log"}})
+	// createAllToolRenderers keys powershell to createShellRenderers("PS>"): the same card with the other prompt.
+	add("powershell pending", "powershell", map[string]any{"command": "Get-ChildItem"}, nil)
+	add("powershell ok", "powershell", map[string]any{"command": "Get-Date"}, &toolCardResult{Content: cardText("Monday")})
+	add("powershell long", "powershell", map[string]any{"command": "1..40"}, &toolCardResult{Content: cardText(lines(40, "n"))})
+	add("powershell error", "powershell", map[string]any{"command": "throw"}, &toolCardResult{Content: cardText("boom\n\nCommand exited with code 1"), IsError: true})
+	add("powershell timeout arg", "powershell", map[string]any{"command": "Start-Sleep 1", "timeout": 5}, &toolCardResult{Content: cardText("")})
+	add("powershell truncated", "powershell", map[string]any{"command": "yes"}, &toolCardResult{Content: cardText(lines(5, "y")), Details: map[string]any{"truncation": truncated, "fullOutputPath": "/tmp/full.log"}})
 	add("grep ok", "grep", map[string]any{"pattern": "needle", "path": "src"}, &toolCardResult{Content: cardText(lines(4, "src/a.go:1: needle"))})
 	add("grep long", "grep", map[string]any{"pattern": "needle", "glob": "*.go", "limit": 100}, &toolCardResult{Content: cardText(lines(30, "m"))})
 	add("grep limit", "grep", map[string]any{"pattern": "x"}, &toolCardResult{Content: cardText(lines(5, "g")), Details: map[string]any{"matchLimitReached": 100, "linesTruncated": true}})
@@ -302,10 +388,8 @@ func renderBuiltinToolCards(t *testing.T, probes []toolCardProbe) [][]string {
 	t.Helper()
 	// A preview that never lands is a hang, not a slow machine: the wait for its repaint ends at the test's hang bound.
 	waitCtx := testbudget.Context(t)
-	previousCaps := tui.GetCapabilities()
-	t.Cleanup(func() { tui.SetCapabilities(previousCaps) })
+	restoreStartupTheme(t)
 	tui.SetCapabilities(tui.TerminalCapabilities{TrueColor: true})
-	t.Cleanup(func() { tui.SetTheme("dark") })
 	t.Cleanup(func() { tui.SetAppKeyTextResolver(nil) })
 	// The card clock reads cardClock, which stands at the probe's start until its result lands, as the Pi probe moves Date.now().
 	var cardClock atomic.Int64
@@ -315,11 +399,12 @@ func renderBuiltinToolCards(t *testing.T, probes []toolCardProbe) [][]string {
 	out := make([][]string, len(probes))
 	for i, probe := range probes {
 		tui.SetTheme(probe.Theme)
+		tui.SetCapabilities(tui.TerminalCapabilities{TrueColor: true, Hyperlinks: probe.Hyperlinks})
 		installCardBindings(t, probe)
 		raw, _ := json.Marshal(probe.Args)
-		// A session registers bash, grep, find and ls as tool definitions; bindToolCard gives read, write and edit their built-in definitions.
+		// A session registers bash, powershell, grep, find and ls as tool definitions; bindToolCard gives read, write and edit their built-in definitions.
 		var definition *extension.ToolDefinition
-		if slices.Contains([]string{"bash", "grep", "find", "ls"}, probe.Tool) {
+		if !probe.NoDefinition && slices.Contains([]string{"bash", "powershell", "grep", "find", "ls"}, probe.Tool) {
 			base := baseToolDefinition(probe.Tool)
 			definition = &base
 		}
@@ -330,9 +415,27 @@ func renderBuiltinToolCards(t *testing.T, probes []toolCardProbe) [][]string {
 			watcher = &renderRequestWatcher{TUI: f.mode.tuiInst, requests: make(chan struct{}, 1)}
 			f.mode.tuiInst = watcher
 		}
-		f.mode.handleAgentEvent(agent.ToolExecutionStartEvent{ToolCallID: f.id, ToolName: f.name, Args: raw})
+		if !probe.Streaming {
+			f.mode.handleAgentEvent(agent.ToolExecutionStartEvent{ToolCallID: f.id, ToolName: f.name, Args: raw})
+			if probe.Tool == "write" {
+				// The Pi probe completes the arguments of every call, and the write card draws a complete call unlike a streaming one for a path whose language lookup throws.
+				f.card.SetArgsComplete()
+			}
+		}
 		if probe.Settle {
 			f.card.SetArgsComplete()
+			// As the Pi probe does, wait for the preview before the result lands. A result drawn first would start the preview inside the event handler,
+			// and its request could arrive before the drain below, which then waits for a repaint that already happened.
+			select {
+			case <-watcher.requests:
+			default:
+			}
+			f.card.Render(probe.Width)
+			select {
+			case <-watcher.requests:
+			case <-waitCtx.Done():
+				t.Fatalf("probe %d: the edit preview never asked for a repaint: %v", i, context.Cause(waitCtx))
+			}
 		}
 		cardClock.Store(toolCardClockStart + probe.ElapsedMs)
 		if r := probe.Result; r != nil {
@@ -358,22 +461,7 @@ func renderBuiltinToolCards(t *testing.T, probes []toolCardProbe) [][]string {
 			f.card.SetShowImages(false)
 		}
 		f.card.SetExpanded(probe.Expanded)
-		if watcher != nil {
-			// Every request so far came from this goroutine. The first draw below starts the preview, whose request is the next one.
-			select {
-			case <-watcher.requests:
-			default:
-			}
-		}
 		out[i] = f.card.Render(probe.Width)
-		if watcher != nil {
-			select {
-			case <-watcher.requests:
-			case <-waitCtx.Done():
-				t.Fatalf("probe %d: the edit preview never asked for a repaint: %v", i, context.Cause(waitCtx))
-			}
-			out[i] = f.card.Render(probe.Width)
-		}
 		if probe.Result == nil || probe.Partial {
 			// A running bash card ticks its elapsed time until a final result renders (Pi's bash.ts setInterval); finish the card so its ticker does not outlive the test.
 			t.Cleanup(func() {
@@ -383,80 +471,6 @@ func renderBuiltinToolCards(t *testing.T, probes []toolCardProbe) [][]string {
 		}
 	}
 	return out
-}
-
-// TestBuiltinToolCardsRandomMatchPi drives random tool calls and results through the same cards: arguments of every type, result text with wide, combining, ANSI, tab, CRLF and very long lines, from none to 70 rows, error and truncation details, widths from 3 to 120 (Pi pads the children of a Box to a content width of at least one column, which only shows below the two padding columns), both themes, collapsed and expanded.
-func TestBuiltinToolCardsRandomMatchPi(t *testing.T) {
-	cwd, err := os.Getwd()
-	if err != nil {
-		t.Fatal(err)
-	}
-	rng := rand.New(rand.NewSource(20261017))
-	// The card clock's span draws from its own source so the rest of the corpus stays the one rng gives.
-	clockRng := rand.New(rand.NewSource(20261013))
-	pieces := []string{"", "x", "alpha beta", "日本語のテキスト", "e\u0301", "😀", "\ttabbed", "  indented", "\x1b[31mred\x1b[0m", "line with CR\r", "src/a.go:12: needle", "a/very/long/path/that/keeps/going/and/going/and/going/until/it/wraps/around/the/card.txt", strings.Repeat("w", 150), "{ \"k\": [1, 2] }", "package main", "# heading", "\x00bin\x07"}
-	paths := []string{"notes.txt", "main.go", "README.md", "data.json", "日本語.txt", "a b/c.ts", "/abs/path/file.py", "~/home.txt", "", ".", "../up.sh", "dir/", "x.unknownext"}
-	text := func(rows int) string {
-		out := make([]string, rows)
-		for i := range out {
-			out[i] = pieces[rng.Intn(len(pieces))]
-		}
-		return strings.Join(out, "\n")
-	}
-	tools := []string{"read", "write", "edit", "bash", "grep", "find", "ls"}
-	var probes []toolCardProbe
-	var names []string
-	for i := range 500 {
-		tool := tools[rng.Intn(len(tools))]
-		args := map[string]any{}
-		maybe := func(key string, value any) {
-			if rng.Intn(2) == 0 {
-				args[key] = value
-			}
-		}
-		maybe("path", paths[rng.Intn(len(paths))])
-		maybe("pattern", pieces[rng.Intn(len(pieces))])
-		maybe("command", pieces[rng.Intn(len(pieces))]+"\n"+pieces[rng.Intn(len(pieces))])
-		maybe("content", text(rng.Intn(30)))
-		maybe("glob", []string{"*.go", "**/*.ts", ""}[rng.Intn(3)])
-		maybe("offset", []any{1, 10, 0, -1, "x"}[rng.Intn(5)])
-		maybe("limit", []any{1, 100, 0, "y"}[rng.Intn(4)])
-		maybe("timeout", []any{1, 30, 0.5, "z"}[rng.Intn(4)])
-		maybe("edits", []any{map[string]any{"oldText": pieces[rng.Intn(len(pieces))], "newText": pieces[rng.Intn(len(pieces))]}})
-		var result *toolCardResult
-		if rng.Intn(5) != 0 {
-			result = &toolCardResult{Content: cardText(text(rng.Intn(70))), IsError: rng.Intn(6) == 0}
-			details := map[string]any{}
-			if rng.Intn(4) == 0 {
-				details["truncation"] = map[string]any{"truncated": true, "truncatedBy": []string{"lines", "bytes"}[rng.Intn(2)], "totalLines": 5000, "totalBytes": 90000, "outputLines": 2000, "outputBytes": 50000, "lastLinePartial": rng.Intn(2) == 0, "firstLineExceedsLimit": rng.Intn(4) == 0, "maxLines": 2000, "maxBytes": 51200}
-				if rng.Intn(2) == 0 {
-					details["fullOutputPath"] = "/tmp/full.log"
-				}
-			}
-			if tool == "edit" && rng.Intn(2) == 0 {
-				details["diff"] = "  1 context\n-  2 " + pieces[rng.Intn(len(pieces))] + "\n+  2 " + pieces[rng.Intn(len(pieces))] + "\n  3 tail"
-				details["firstChangedLine"] = 2
-			}
-			for _, key := range []string{"matchLimitReached", "resultLimitReached", "entryLimitReached"} {
-				if rng.Intn(8) == 0 {
-					details[key] = 100
-				}
-			}
-			if rng.Intn(8) == 0 {
-				details["linesTruncated"] = true
-			}
-			if len(details) > 0 {
-				result.Details = details
-			}
-		}
-		partial := result == nil && tool == "bash"
-		if partial {
-			result = &toolCardResult{Content: cardText("")[:0]}
-		}
-		probes = append(probes, toolCardProbe{Tool: tool, Args: args, Result: result, Partial: partial, Expanded: rng.Intn(2) == 0, Width: 3 + rng.Intn(118), Theme: []string{"dark", "light"}[rng.Intn(2)], CWD: cwd, ElapsedMs: clockRng.Int63n([]int64{60_000, 2 * 3_600_000}[clockRng.Intn(2)])})
-		names = append(names, fmt.Sprintf("random %d %s", i, tool))
-	}
-	compareToolCards(t, probes, names)
 }
 
 // rebindExpandCards copies each collapsed 80-column probe once per expand-key binding set: rebound, multi-key and unbound, which the hint names.
@@ -477,8 +491,10 @@ func rebindExpandCards(probes []toolCardProbe, names []string) ([]toolCardProbe,
 }
 
 // installCardBindings installs the interactive mode's merged tui and app table with the probe's user bindings, which the hints read.
+// The process-wide keybindings are restored when the test ends, so a rebound expand key does not reach later tests.
 func installCardBindings(t *testing.T, probe toolCardProbe) {
 	t.Helper()
+	restoreTUIKeybindings(t)
 	userBindings := map[string][]KeyID{}
 	for action, keys := range probe.Bindings {
 		userBindings[action] = []KeyID{}

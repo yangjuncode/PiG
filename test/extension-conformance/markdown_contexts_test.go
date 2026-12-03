@@ -13,7 +13,7 @@ import (
 func TestMarkdownContextsAcrossSDKs(t *testing.T) {
 	t.Parallel()
 	cases := allHarnessCases()
-	for _, language := range []string{"go", "python", "rust"} {
+	for _, language := range []string{"go", "python", "rust", "lisp"} {
 		cases = append(cases, harnessCase{name: "packed-" + language, make: func(t *testing.T) *harness { return makePackedUIHarness(t, language) }})
 	}
 	for _, tc := range cases {
@@ -39,6 +39,17 @@ func TestMarkdownContextsAcrossSDKs(t *testing.T) {
 						if got := transform(text, ctx); got != want {
 							t.Fatalf("registerMarkdownTransformer transform%d input bytes=%d context=%+v: got %q; want %q", j, len(text), ctx, got, want)
 						}
+					}
+				}
+			}
+			// Pi eebd5d90: the fixture lists the custom, summary and changelog surfaces in options.messageTypes. An SDK that ignores the option leaves them
+			// to the default types, and the wrapper passes the Markdown of those surfaces through unchanged.
+			for _, messageType := range []extension.MarkdownMessageType{extension.MarkdownMessageCustom, extension.MarkdownMessageSummary, extension.MarkdownMessageChangelog} {
+				ctx := extension.MarkdownTransformContext{Context: t.Context(), MessageType: messageType, AvailableWidth: 40}
+				want := fmt.Sprintf("md:surface *text*:%s:streaming=false:width=40", messageType)
+				for j, transform := range transforms {
+					if got := transform("surface *text*", ctx); got != want {
+						t.Fatalf("registerMarkdownTransformer options.messageTypes transform%d on %s: got %q; want %q (the SDK ignored the option)", j, messageType, got, want)
 					}
 				}
 			}

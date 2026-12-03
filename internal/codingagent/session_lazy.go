@@ -11,6 +11,7 @@ import (
 	"os"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/MichaelKinsy/PiG/extensions/sdk/json"
@@ -29,13 +30,14 @@ func recordHash(record []byte) uint64 { return uint64(uint32(maphash.Bytes(recor
 
 // locateLocked records that slot's record is line, at off in the backing file. The caller holds s.mu for writing.
 func (s *Session) locateLocked(slot *entrySlot, off int64, line []byte) {
-	s.locateHashedLocked(slot, off, len(line), recordHash(line))
+	s.locateHashedLocked(slot, off, int64(len(line)), recordHash(line))
 }
 
 // locateHashedLocked is locateLocked of a line of size bytes whose recordHash is hash.
-func (s *Session) locateHashedLocked(slot *entrySlot, off int64, size int, hash uint64) {
+func (s *Session) locateHashedLocked(slot *entrySlot, off, size int64, hash uint64) {
 	cold := s.coldLocked(slot)
-	cold.off, cold.size, cold.hash, cold.block = off, int32(size), uint32(hash), 0
+	cold.off, cold.hash = off, uint32(hash)
+	s.setColdSizeLocked(slot, cold, size)
 }
 
 // errRecordChanged is the reason a read gives for a record whose bytes are not the indexed ones.
@@ -76,17 +78,23 @@ func readRecordsAt(file io.ReaderAt, ats []sessionentry.RecordAt, out []json.Raw
 	slices.SortFunc(order, func(a, b int) int { return cmp.Compare(ats[a].Off, ats[b].Off) })
 	for start := 0; start < len(order); {
 		first := ats[order[start]]
-		end := first.Off + int64(first.Size) + 1
+		if first.Size < 0 || first.Size > int64(math.MaxInt)-1 {
+			return order[start], errRecordChanged
+		}
+		end := first.Off + first.Size + 1
 		stop := start + 1
 		for ; stop < len(order); stop++ {
 			next := ats[order[stop]]
-			nextEnd := max(end, next.Off+int64(next.Size)+1)
+			if next.Size < 0 || next.Size > int64(math.MaxInt)-1 {
+				break
+			}
+			nextEnd := max(end, next.Off+next.Size+1)
 			if next.Off-end > fileRunGap || nextEnd-first.Off > fileRunMax {
 				break
 			}
 			end = nextEnd
 		}
-		buf := make([]byte, end-first.Off)
+		buf := make([]byte, int(end-first.Off))
 		n, err := file.ReadAt(buf, first.Off)
 		if err != nil && !errors.Is(err, io.EOF) {
 			return order[start], err
@@ -94,7 +102,7 @@ func readRecordsAt(file io.ReaderAt, ats []sessionentry.RecordAt, out []json.Raw
 		buf = buf[:n]
 		for _, k := range order[start:stop] {
 			at := ats[k]
-			from, to := at.Off-first.Off, at.Off-first.Off+int64(at.Size)
+			from, to := at.Off-first.Off, at.Off-first.Off+at.Size
 			// The record ends its line, or the file when its line has no newline.
 			if to > int64(len(buf)) || to < int64(len(buf)) && buf[to] != '\n' && buf[to] != '\r' || recordHash(buf[from:to]) != at.Hash {
 				return k, errRecordChanged
@@ -129,7 +137,10 @@ func (b *recordBlock) ReadRecords(ats []sessionentry.RecordAt, out []json.RawMes
 	}
 	b.cache.mu.Unlock()
 	for k, at := range ats {
-		end := at.Off + int64(at.Size)
+		if at.Size < 0 {
+			return k, errRecordChanged
+		}
+		end := at.Off + at.Size
 		if end > int64(len(plain)) || recordHash(plain[at.Off:end]) != at.Hash {
 			return k, errRecordChanged
 		}
@@ -190,12 +201,18 @@ func (s *Session) noteTimestampLocked(i int, timestamp string) {
 func (s *Session) lazyAtLocked(i int) bool {
 	slot := &s.slots[i]
 	cold := s.coldPart(slot)
-	return slot.typ() == typeMessage && slot.entry == nil && (cold.block != 0 || cold.off >= 0 && s.backing != "")
+	return slot.typ() == typeMessage && s.resident.get(i) == nil && (cold.blockOf() != 0 || cold.off >= 0 && s.backing != "")
 }
 
 // entryHandlesLocked returns the entries of the given slots for a whole-history read: a resident entry as it is, a message that is not
 // resident as a LazyEntry, and any other entry read from its record. The caller holds s.mu.
 func (s *Session) entryHandlesLocked(indexes []int32) []SessionEntry {
+	return s.entryHandlesStaleLocked(indexes, nil)
+}
+
+// entryHandlesStaleLocked is entryHandlesLocked that reports, as readSlotsStaleLocked does, an entry read from its record that the record no
+// longer holds.
+func (s *Session) entryHandlesStaleLocked(indexes []int32, stale *atomic.Int64) []SessionEntry {
 	out := make([]SessionEntry, len(indexes))
 	s.handleMu.Lock()
 	if grow := len(s.slots) - len(s.handles); grow > 0 {
@@ -204,10 +221,10 @@ func (s *Session) entryHandlesLocked(indexes []int32) []SessionEntry {
 	var missing []int
 	var need []int32
 	for k, i := range indexes {
-		slot := &s.slots[i]
+		resident := s.resident.get(int(i))
 		switch {
-		case slot.entry != nil:
-			out[k] = slot.entry
+		case resident != nil:
+			out[k] = resident
 		case s.lazyAtLocked(int(i)):
 			handle := &s.handles[i]
 			if !handle.Indexed() {
@@ -220,31 +237,37 @@ func (s *Session) entryHandlesLocked(indexes []int32) []SessionEntry {
 	}
 	s.handleMu.Unlock()
 	if len(need) > 0 {
-		for j, entry := range s.readSlotsLocked(need) {
+		for j, entry := range s.readSlotsStaleLocked(need, stale) {
 			out[missing[j]] = entry
 		}
 	}
 	return out
 }
 
+// timestampLocked is the timestamp of the entry of slot i as its record carries it. The caller holds s.mu.
+func (s *Session) timestampLocked(i int) string {
+	if timestamp, odd := s.oddTimestamps[i]; odd {
+		return timestamp
+	}
+	timestamp, _ := dateISOString(s.slots[i].ts)
+	return timestamp
+}
+
 // newHandleLocked is the LazyEntry of slot i, which lazyAtLocked accepts. The caller holds s.mu.
 func (s *Session) newHandleLocked(i int) sessionentry.LazyEntry {
 	slot := &s.slots[i]
-	timestamp, odd := s.oddTimestamps[i]
-	if !odd {
-		timestamp, _ = dateISOString(slot.ts)
-	}
+	timestamp := s.timestampLocked(i)
 	cold := s.coldPart(slot)
-	at := sessionentry.RecordAt{Off: cold.off, Size: cold.size, Hash: uint64(cold.hash)}
-	if cold.block != 0 {
+	at := sessionentry.RecordAt{Off: cold.off, Size: s.coldSizeLocked(slot), Hash: uint64(cold.hash)}
+	if blockNo := cold.blockOf(); blockNo != 0 {
 		at.Off = cold.blockAt()
-		return sessionentry.NewLazyEntry(slot.id, s.parentPtrLocked(i), timestamp, s.blockList[cold.block-1], at)
+		return sessionentry.NewLazyEntry(s.idOf(slot), s.parentPtrLocked(i), timestamp, s.blockList[blockNo-1], at)
 	}
 	if s.records == nil || s.records.path != s.backing || s.records.snapshot != s.snapshot {
 		// A handle keeps the source it was made with; a new backing file gets a new source.
 		s.records = &fileRecords{path: s.backing, snapshot: s.snapshot}
 	}
-	return sessionentry.NewLazyEntry(slot.id, s.parentPtrLocked(i), timestamp, s.records, at)
+	return sessionentry.NewLazyEntry(s.idOf(slot), s.parentPtrLocked(i), timestamp, s.records, at)
 }
 
 // mustMessage is sessionentry.AsMessage for code that has no error to return. No LazyEntry reaches it: lazy entries leave the Session only
